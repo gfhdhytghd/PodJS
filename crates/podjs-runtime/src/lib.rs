@@ -841,6 +841,7 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
     if matches!(target_id, "android-watch" | "wearos-watch") {
         surface.with_ui(|ui| {
             ui.set_rounded_clip_supported(true);
+            ui.set_continuous_corners_supported(true);
             ui.set_subpixel_glyphs_supported(true);
             ui.set_subpixel_images_supported(true);
             ui.set_fractional_layout(true);

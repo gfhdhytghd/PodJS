@@ -9,6 +9,7 @@ RoundedClipData makeRoundedClipData(const GpuRoundedClip& clip) {
   out.rect[3] = clip.y1;
   out.radii[0] = clip.radiusX;
   out.radii[1] = clip.radiusY;
+  out.radii[2] = static_cast<float>(clip.curve);
   return out;
 }
 PrimitivePush makePrimitivePush(const GpuPrimitive& p, uint32_t rasterWidth,

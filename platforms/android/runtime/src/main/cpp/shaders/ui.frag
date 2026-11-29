@@ -34,10 +34,46 @@ uvec4 sampleImage(vec2 uv) {
     uvec4 bot=(fetch(base+ivec2(0,1))*(256u-frac.x)+fetch(base+ivec2(1,1))*frac.x)>>8;
     return (top*(256u-frac.y)+bot*frac.y)>>8;
 }
+float cornerCubic(vec4 p,float t) {
+    precise float u=1.0-t;
+    precise float result=u*u*u*p.x+3.0*u*u*t*p.y+3.0*u*t*t*p.z+t*t*t*p.w;
+    return result;
+}
+float continuousInset(vec2 size,vec2 radius,float y) {
+    const float extent=1.5286649;
+    vec2 e=min(extent*radius,size*0.5);
+    float dy=max(min(y,size.y-y),0.0);
+    if(dy>=e.y)return 0.0;
+    if(dy<=0.0)return e.x;
+    vec2 s=e/radius;
+    vec2 a=clamp((s-1.0)/(extent-1.0),0.0,1.0);
+    float q=dy/radius.y;
+    vec4 px,py;
+    if(q<0.0749114) {
+      px=vec4(s.x,0.96+0.12849*a.x,0.82+0.048407*a.x,0.631494);
+      py=vec4(0,0,0,0.0749114);
+    } else if(q<0.631494) {
+      px=vec4(0.631494,0.372824,0.16906,0.0749114);
+      py=vec4(0.0749114,0.16906,0.372824,0.631494);
+    } else {
+      px=vec4(0.0749114,0,0,0);
+      py=vec4(0.631494,0.82+0.048407*a.y,0.96+0.12849*a.y,s.y);
+    }
+    float lo=0.0,hi=1.0;
+    for(int j=0;j<16;j++) {float t=(lo+hi)*0.5;if(cornerCubic(py,t)<q)lo=t;else hi=t;}
+    return radius.x*cornerCubic(px,(lo+hi)*0.5);
+}
 bool insideRoundedClip(RoundedClip clip, vec2 q) {
     if(any(lessThan(q,clip.rect.xy)) || any(greaterThanEqual(q,clip.rect.zw))) return false;
     vec2 radius=clip.radii.xy;
     if(radius.x<=0.0 || radius.y<=0.0) return true;
+    if(clip.radii.z==1.0) {
+      vec2 size=clip.rect.zw-clip.rect.xy;
+      vec2 local=q-clip.rect.xy;
+      float dx=min(local.x,size.x-local.x);
+      if(dx>=min(1.5286649*radius.x,size.x*0.5))return true;
+      return dx>=continuousInset(size,radius,local.y);
+    }
     vec2 center=clamp(q,clip.rect.xy+radius,clip.rect.zw-radius);
     vec2 delta=(q-center)/radius;
     return dot(delta,delta)<=1.0;

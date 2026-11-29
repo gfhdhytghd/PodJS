@@ -1,0 +1,32 @@
+{
+  "entry": "src/main.tsx",
+  "appId": "dev.podjs.preview.capsulemagnifier",
+  "versionName": "0.1.0-magnifier",
+  "versionCode": 11,
+  "name": "Capsule Magnifier",
+  "capabilities": [
+    "input.touch"
+  ],
+  "android": {
+    "bleProvisioning": false
+  },
+  "resources": {
+    "preloadFontSlots": [
+      2,
+      33,
+      35
+    ],
+    "fontSlots": [
+      {
+        "slot": 33,
+        "px": 10,
+        "path": "../../assets/fonts/NotoSansCJKSC-Regular-subset.ttf"
+      },
+      {
+        "slot": 35,
+        "px": 18,
+        "path": "../../assets/fonts/NotoSansCJKSC-Bold-subset.ttf"
+      }
+    ]
+  }
+}
