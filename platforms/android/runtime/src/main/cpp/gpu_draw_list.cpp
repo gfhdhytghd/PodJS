@@ -1,4 +1,5 @@
 #include "gpu_draw_list.h"
+#include "continuous_corner.h"
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -116,12 +117,12 @@ bool gpuRoundedClipContainsPixel(const GpuRoundedClip &c, float x, float y) {
   const float ry = c.radiusY;
   if (rx <= 0.0f || ry <= 0.0f)
     return true;
+  if(c.curve==1) return podjs_geometry::continuousContains(c.x1-c.x0,c.y1-c.y0,rx,ry,x-c.x0,y-c.y0);
   const float centerX = std::clamp(x, c.x0 + rx, c.x1 - rx);
   const float centerY = std::clamp(y, c.y0 + ry, c.y1 - ry);
   const float dx = (x - centerX) / rx;
   const float dy = (y - centerY) / ry;
-  const float xx = dx * dx, yy = dy * dy;
-  return c.curve == 1 ? xx * xx + yy * yy <= 1.0f : xx + yy <= 1.0f;
+  return dx*dx+dy*dy<=1.0f;
 }
 
 void GpuDecodeCache::pinFrame(uint32_t slot,

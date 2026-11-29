@@ -37,7 +37,7 @@ struct GpuRoundedClip {
   // Original world-space bounds, before intersection with ancestor clips.
   float x0{}, y0{}, x1{}, y1{};
   float radiusX{}, radiusY{};
-  uint32_t curve{}; // 0 circular, 1 continuous quartic
+  uint32_t curve{}; // 0 circular, 1 continuous Bezier
 };
 struct GpuVertex {
   int32_t x{}, y{};

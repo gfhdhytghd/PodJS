@@ -11,7 +11,7 @@ function Preview() {
   const box=(curve:"circular"|"continuous",x:number,y:number,w:number,h:number,r:number,color="#ab98ff")=><View style={{posType:1,insetL:x,insetT:y,width:w,height:h,radius:r,cornerCurve:curve,bgColor:color}}/>;
   return <View style={{width:240,height:400,bgColor:"#15151d"}}>
     {text("Continuous corners",14,12,35,"#ffffff")}
-    {text("Android Vulkan / quartic curve / local preview",14,38)}
+    {text("Android Vulkan / Bezier curve / local preview",14,38)}
     {["Shape","Paint","Clip","Input"].map((label,index)=><View focusable accessibilityLabel={`page-${index}`} onPress={()=>setPage(index)} style={{posType:1,insetL:12+index*57,insetT:61,width:51,height:28,radius:8,bgColor:page()===index?"#6954d1":"#2a2a38"}}>{text(label,9,6)}</View>)}
     <Show when={page()===0}>
       {text("circular   132 x 44, radius 22",26,105)}
@@ -21,7 +21,7 @@ function Preview() {
       {text("square + vertical: circular / continuous",14,267)}
       {box("circular",16,290,44,44,22)}{box("continuous",72,290,44,44,22)}
       {box("circular",145,284,28,64,14)}{box("continuous",190,284,28,64,14)}
-      {text("u^4 + v^4 <= 1; not an Apple curve clone",14,369)}
+      {text("Three Bezier segments / continuous joins",14,369)}
     </Show>
     <Show when={page()===1}>
       {text("gradient + semi-transparent border",18,105)}

@@ -2,7 +2,7 @@
   "entry": "src/main.tsx",
   "appId": "dev.podjs.preview.continuousbuttons",
   "versionName": "0.1.0-buttons",
-  "versionCode": 1,
+  "versionCode": 3,
   "name": "Continuous Buttons",
   "capabilities": [
     "input.touch"

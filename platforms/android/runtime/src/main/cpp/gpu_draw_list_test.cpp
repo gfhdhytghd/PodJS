@@ -1,6 +1,7 @@
 #include "unused_snapshot_stubs.h"
 #include "gpu_draw_list.h"
 #include "vulkan_gpu.h"
+#include "continuous_corner_reference.h"
 #include <bit>
 #include <cmath>
 #include <cassert>
@@ -247,14 +248,14 @@ int main() {
   assert(sizeof(continuousData) == 32 && continuousData.radii[2] == 1.0f);
   const GpuRoundedClip continuous{0,0,132,44,22,22,1};
   const GpuRoundedClip circular{0,0,132,44,22,22,0};
-  assert(gpuRoundedClipContainsPixel(continuous,5.5f,5.5f));
+  assert(!gpuRoundedClipContainsPixel(continuous,5.5f,5.5f));
+  assert(!gpuRoundedClipContainsPixel(continuous,113.04f,0.35f));
+  assert(gpuRoundedClipContainsPixel(circular,113.04f,0.35f));
   assert(!gpuRoundedClipContainsPixel(circular,5.5f,5.5f));
-  for (int y=0;y<44;y++) for (int x=0;x<132;x++) {
-    const double dx=std::max(0.0, std::abs(x+0.5-66.0)-44.0)/22.0;
-    const double dy=std::abs(y+0.5-22.0)/22.0;
-    const double field=std::pow(dx,4)+std::pow(dy,4);
-    if (std::abs(field-1.0)>1e-5)
-      assert(gpuRoundedClipContainsPixel(continuous,x+0.5f,y+0.5f)==(field<=1.0));
+  for(const auto &p:continuousReference) for(const auto &scale: {std::pair{1.0f,1.0f},std::pair{0.5f,1.3f},std::pair{2.0f,0.7f}}) {
+    GpuRoundedClip c{0,0,p.w*scale.first,p.h*scale.second,p.r*scale.first,p.r*scale.second,1};
+    assert(gpuRoundedClipContainsPixel(c,(p.x-0.03f)*scale.first,p.y*scale.second));
+    assert(!gpuRoundedClipContainsPixel(c,(p.x+0.03f)*scale.first,p.y*scale.second));
   }
   assert(!decode({15,xy(0,0),xy(10,10),f32(2),f32(2)}));
   assert(!decode({15,xy(0,0),xy(10,10),f32(2),f32(2),2}));

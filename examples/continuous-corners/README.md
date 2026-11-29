@@ -6,7 +6,7 @@ This isolated local sample uses `dev.podjs.preview.continuouscorners`. It has no
 <View style={{ width: 132, height: 44, radius: 22, cornerCurve: "continuous", bgColor: "#ab98ff" }} />
 ```
 
-`cornerCurve` accepts `"circular"` (default) and `"continuous"`. Continuous corners use the normalized quartic equation `u^4 + v^4 <= 1`: straight edges join with zero curvature. This is a specified superellipse approximation, not Apple's private continuous curve. `radius` clamps to half the smaller local dimension before transforms. The property is local, not inherited, and switches discretely.
+`cornerCurve` accepts `"circular"` (default) and `"continuous"`. Continuous corners use three cubic Bezier segments calibrated against native SwiftUI path samples. Their straight-edge transitions have zero endpoint curvature; the transition extents also account for adjacent corners meeting. Radius keeps its half-short-edge convention. `radius` clamps to half the smaller local dimension before transforms. The property is local, not inherited, and switches discretely.
 
 Android/Wear Vulkan and the CPU reference decoder support this opt-in. Other hosts retain circular decoration and must not emit opcode 15. Rotated/3D rounded decoration and bevels retain their existing limitations. Precise `hitTest` follows continuous decoration and explicit continuous overflow clips; `hitTestBounds` keeps rectangular control targets. A clipped-out descendant cannot receive a hit.
 
