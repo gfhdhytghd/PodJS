@@ -8,7 +8,7 @@ Each lens draws another instance of the same live Capsule at 32x scale, clipped 
 
 The visible Capsule difference is small at normal size. The 32x lenses show the transition without substituting the previous quartic shape. Native path samples are test references; the app bundle contains fonts and executable UI code.
 
-Package: `dev.podjs.preview.capsulemagnifier`, versionCode 10. The screenshot target is the rectangular WatchRSS_API30 emulator, Android 30, 480 x 800 physical pixels at 320 dpi (240 x 400 logical pixels). Physical watches and other OS/runtime versions remain separate checks.
+Package: `dev.podjs.preview.capsulemagnifier`, versionCode 11. The screenshot target is the rectangular WatchRSS_API30 emulator, Android 30, 480 x 800 physical pixels at 320 dpi (240 x 400 logical pixels). Physical watches and other OS/runtime versions remain separate checks.
 
 From the framework root:
 
