@@ -29,12 +29,12 @@ function Capsule(props: CapsuleProps) {
   </View>;
 }
 
-function Magnifier(props: { curve: Curve; buttonY: number; lensY: number; lensX?: number }) {
+function Magnifier(props: { curve: Curve; buttonY: number; lensY: number; lensX?: number; sampleX?: number }) {
   const size = 70, zoom = 32;
   const lensX = props.lensX ?? 156;
   // Focus near the straight/curved transition. Quantize to 1/zoom so the
   // enlarged bounds stay integral in the existing clip command format.
-  const sampleX = 113.03125, sampleY = 0.375;
+  const sampleX = props.sampleX ?? 113.03125, sampleY = 0.375;
   const markerX = 18+sampleX, markerY = props.buttonY+sampleY;
   const lineX = markerX+4, lineY = markerY;
   const dx = lensX-lineX, dy = props.lensY+35-lineY;
@@ -75,7 +75,7 @@ function Comparison() {
     <View style={{ posType: 1, insetL: 12, insetT: 70, width: 216, height: 108, radius: 16, cornerCurve: "continuous", bgColor: "#211e28" }} />
     <Text style={{ posType: 1, insetL: 20, insetT: 79, fontSlot: 33, textColor: "#c8bdce" }}>CIRCULAR · 标准圆弧</Text>
     <Capsule curve="circular" x={18} y={104} onPress={() => clicked("circular")} />
-    <Magnifier curve="circular" buttonY={104} lensY={93} lensX={146} />
+    <Magnifier curve="circular" buttonY={104} lensY={93} lensX={146} sampleX={112.53125} />
 
     <View style={{ posType: 1, insetL: 12, insetT: 195, width: 216, height: 108, radius: 16, cornerCurve: "continuous", bgColor: "#211e28" }} />
     <Text style={{ posType: 1, insetL: 20, insetT: 204, fontSlot: 33, textColor: "#c8bdce" }}>CONTINUOUS · 连续曲率</Text>
