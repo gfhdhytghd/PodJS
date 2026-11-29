@@ -1,9 +1,11 @@
+#include "process_memory_budget.h"
 #include "vulkan_renderer.h"
 
 #include <android/log.h>
 #include <vulkan/vulkan_android.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstring>
 #include <limits>
@@ -14,6 +16,19 @@
 #include "gpu_shaders.h"
 #include "vulkan_gpu.h"
 
+
+static VkResult budgetAllocate(VkDevice device,const VkMemoryAllocateInfo& info,VkDeviceMemory* memory,uint64_t& bytes,uint64_t& generation,podjs_memory::Owner owner=podjs_memory::Graphics){
+  if(!podjs_memory::process.reserve(owner,info.allocationSize))return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+  VkResult result=vkAllocateMemory(device,&info,nullptr,memory);
+  if(result==VK_SUCCESS){bytes=info.allocationSize;generation=podjs_memory::process.commit(owner,bytes);}
+  else podjs_memory::process.cancel(owner,info.allocationSize);
+  return result;
+}
+static void budgetFree(VkDevice device,VkDeviceMemory memory,uint64_t& bytes,uint64_t& generation,podjs_memory::Owner owner=podjs_memory::Graphics){
+  if(memory)vkFreeMemory(device,memory,nullptr);
+  if(bytes)podjs_memory::process.release(owner,bytes,generation);
+  bytes=0;generation=0;
+}
 namespace {
 constexpr VkFormat kRasterFormat = VK_FORMAT_R8G8B8A8_UNORM;
 constexpr char kLogTag[] = "PodJS";
@@ -213,17 +228,7 @@ bool VulkanRenderer::ensureStagingCapacity(FrameSlot &slot,
   if (slot.stagingBuffer && slot.stagingCapacity >= required)
     return true;
 
-  if (slot.stagingMapped) {
-    vkUnmapMemory(device_, slot.stagingMemory);
-    slot.stagingMapped = nullptr;
-  }
-  if (slot.stagingBuffer)
-    vkDestroyBuffer(device_, slot.stagingBuffer, nullptr);
-  if (slot.stagingMemory)
-    vkFreeMemory(device_, slot.stagingMemory, nullptr);
-  slot.stagingBuffer = VK_NULL_HANDLE;
-  slot.stagingMemory = VK_NULL_HANDLE;
-  slot.stagingCapacity = 0;
+  destroyStaging(slot);
 
   VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
   buffer.size = required;
@@ -243,13 +248,26 @@ bool VulkanRenderer::ensureStagingCapacity(FrameSlot &slot,
   VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocation.allocationSize = requirements.size;
   allocation.memoryTypeIndex = memoryType;
-  POD_VK(vkAllocateMemory(device_, &allocation, nullptr, &slot.stagingMemory));
+  POD_VK(budgetAllocate(device_, allocation, &slot.stagingMemory,slot.stagingBudget,slot.stagingGeneration,podjs_memory::GraphicsStaging));
   POD_VK(
       vkBindBufferMemory(device_, slot.stagingBuffer, slot.stagingMemory, 0));
   POD_VK(vkMapMemory(device_, slot.stagingMemory, 0, required, 0,
                      &slot.stagingMapped));
   slot.stagingCapacity = required;
   return true;
+}
+
+void VulkanRenderer::destroyStaging(FrameSlot& slot) {
+  if (slot.stagingMapped)
+    vkUnmapMemory(device_, slot.stagingMemory);
+  if (slot.stagingBuffer)
+    vkDestroyBuffer(device_, slot.stagingBuffer, nullptr);
+  if (slot.stagingMemory)
+    budgetFree(device_, slot.stagingMemory, slot.stagingBudget, slot.stagingGeneration, podjs_memory::GraphicsStaging);
+  slot.stagingMapped = nullptr;
+  slot.stagingBuffer = VK_NULL_HANDLE;
+  slot.stagingMemory = VK_NULL_HANDLE;
+  slot.stagingCapacity = 0;
 }
 
 bool VulkanRenderer::createUploadResources() {
@@ -260,7 +278,7 @@ bool VulkanRenderer::createUploadResources() {
 }
 
 bool VulkanRenderer::createFrameUploadResources(FrameSlot &slot) {
-  if (!ensureStagingCapacity(slot, rasterBytes()))
+  if (!podjs_memory::process.limit() && !ensureStagingCapacity(slot, rasterBytes()))
     return false;
 
   VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -289,7 +307,7 @@ bool VulkanRenderer::createFrameUploadResources(FrameSlot &slot) {
   VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocation.allocationSize = requirements.size;
   allocation.memoryTypeIndex = memoryType;
-  POD_VK(vkAllocateMemory(device_, &allocation, nullptr, &slot.rasterMemory));
+  POD_VK(budgetAllocate(device_, allocation, &slot.rasterMemory,slot.rasterBudget,slot.rasterGeneration));
   POD_VK(vkBindImageMemory(device_, slot.rasterImage, slot.rasterMemory, 0));
 
   VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
@@ -302,14 +320,16 @@ bool VulkanRenderer::createFrameUploadResources(FrameSlot &slot) {
 }
 
 bool VulkanRenderer::createClipResources() {
+  const uint32_t capacity = podjs_memory::process.limit()
+      ? kInitialRoundedClipCapacity : kRoundedClipCapacity;
   for (auto &slot : frames_)
-    if (!createFrameClipResources(slot))
+    if (!createClipStorage(slot.clips, capacity))
       return false;
   return true;
 }
 
-bool VulkanRenderer::createFrameClipResources(FrameSlot &slot) {
-  const VkDeviceSize bytes = VkDeviceSize{kRoundedClipCapacity} *
+bool VulkanRenderer::createClipStorage(ClipStorage& storage, uint32_t capacity) {
+  const VkDeviceSize bytes = VkDeviceSize{capacity} *
                              sizeof(podjs_gpu::RoundedClipData);
   VkPhysicalDeviceProperties properties{};
   vkGetPhysicalDeviceProperties(physical_, &properties);
@@ -320,9 +340,9 @@ bool VulkanRenderer::createFrameClipResources(FrameSlot &slot) {
   buffer.size = bytes;
   buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
   buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-  POD_VK(vkCreateBuffer(device_, &buffer, nullptr, &slot.clipBuffer));
+  POD_VK(vkCreateBuffer(device_, &buffer, nullptr, &storage.buffer));
   VkMemoryRequirements requirements{};
-  vkGetBufferMemoryRequirements(device_, slot.clipBuffer, &requirements);
+  vkGetBufferMemoryRequirements(device_, storage.buffer, &requirements);
   const uint32_t memoryType = findMemoryType(
       requirements.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                                        VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
@@ -332,9 +352,32 @@ bool VulkanRenderer::createFrameClipResources(FrameSlot &slot) {
   VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocation.allocationSize = requirements.size;
   allocation.memoryTypeIndex = memoryType;
-  POD_VK(vkAllocateMemory(device_, &allocation, nullptr, &slot.clipMemory));
-  POD_VK(vkBindBufferMemory(device_, slot.clipBuffer, slot.clipMemory, 0));
-  POD_VK(vkMapMemory(device_, slot.clipMemory, 0, bytes, 0, &slot.clipMapped));
+  POD_VK(budgetAllocate(device_, allocation, &storage.memory, storage.budget, storage.generation));
+  POD_VK(vkBindBufferMemory(device_, storage.buffer, storage.memory, 0));
+  POD_VK(vkMapMemory(device_, storage.memory, 0, bytes, 0, &storage.mapped));
+  storage.capacity = capacity;
+  return true;
+}
+
+bool VulkanRenderer::ensureClipCapacity(uint32_t required) {
+  if (required <= frame().clips.capacity) return true;
+  ClipStorage replacement{};
+  OnExit cleanup{[&] { destroyClipStorage(replacement); }};
+  if (!createClipStorage(replacement, std::bit_ceil(required))) return false;
+  std::swap(frame().clips, replacement);
+  // The slot's fence has been waited. Other slots still reference their own
+  // clip buffers and descriptor sets while their GPU work remains in flight.
+  const VkDescriptorBufferInfo buffer{frame().clips.buffer, 0,
+      VkDeviceSize{frame().clips.capacity} * sizeof(podjs_gpu::RoundedClipData)};
+  VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+  write.dstBinding = 1;
+  write.descriptorCount = 1;
+  write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+  write.pBufferInfo = &buffer;
+  for (auto& entry : textureCache_) {
+    write.dstSet = entry.second.descriptors[frameIndex_];
+    vkUpdateDescriptorSets(device_, 1, &write, 0, nullptr);
+  }
   return true;
 }
 
@@ -620,7 +663,10 @@ bool VulkanRenderer::createSurfaceAndSwapchain() {
                                        capabilities.minImageExtent.height,
                                        capabilities.maxImageExtent.height)}
                 : capabilities.currentExtent;
-  uint32_t imageCount = capabilities.minImageCount + 1;
+  // Keep the FIFO surface's required images. Budgeted hosts skip the
+  // optional image while retaining the independent command slots.
+  uint32_t imageCount = capabilities.minImageCount;
+  if (!podjs_memory::process.limit()) ++imageCount;
   if (capabilities.maxImageCount) {
     imageCount = std::min(imageCount, capabilities.maxImageCount);
   }
@@ -726,7 +772,7 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
   VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocation.allocationSize = requirements.size;
   allocation.memoryTypeIndex = memoryType;
-  result = vkAllocateMemory(device_, &allocation, nullptr, &texture.memory);
+  result = budgetAllocate(device_, allocation, &texture.memory,texture.budgetBytes,texture.budgetGeneration);
   if (result == VK_SUCCESS) {
     result = vkBindImageMemory(device_, texture.image, texture.memory, 0);
   }
@@ -765,9 +811,9 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
   imageInfo.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
   for (uint32_t i = 0; i < kFramesInFlight; ++i) {
     VkDescriptorBufferInfo bufferInfo{};
-    bufferInfo.buffer = frames_[i].clipBuffer;
+    bufferInfo.buffer = frames_[i].clips.buffer;
     bufferInfo.range =
-        VkDeviceSize{kRoundedClipCapacity} * sizeof(podjs_gpu::RoundedClipData);
+        VkDeviceSize{frames_[i].clips.capacity} * sizeof(podjs_gpu::RoundedClipData);
     VkWriteDescriptorSet writes[2]{};
     writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     writes[0].dstSet = texture.descriptors[i];
@@ -860,14 +906,28 @@ bool VulkanRenderer::prepareImageUploads(
     stagingBytes += expected;
     pendingTextureBytes += expected;
   }
+  collectRetiredTextures();
+  if (podjs_memory::process.limit()) {
+    for (auto it = textureCache_.begin(); it != textureCache_.end();) {
+      if (!requestedKeys.count(it->first) && !textureInFlight(it->second)) {
+        destroyTexture(&it->second);
+        it = textureCache_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    // The slot's fence has completed. Reuse small uploads but return the
+    // high-water allocation from a large image or CPU fallback frame.
+    if (frame().stagingCapacity > kRetainedStagingBytes &&
+        stagingBytes <= kRetainedStagingBytes)
+      destroyStaging(frame());
+  }
   if (pending.empty()) {
     lastSubmitPerf_.uploadMs = 0;
     return true;
   }
   lastSubmitPerf_.uploadBytes = pendingTextureBytes;
   lastSubmitPerf_.uploadCount = static_cast<uint32_t>(pending.size());
-
-  collectRetiredTextures();
   size_t cachedTextureBytes = 0;
   for (const auto &texture : retiredTextures_)
     cachedTextureBytes += size_t{texture.width} * texture.height * 4;
@@ -1285,6 +1345,8 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   if (decodedFrame.roundedClips.size() > kRoundedClipCapacity) {
     return gpuFailureOnce("rounded clip table exceeds Vulkan buffer capacity");
   }
+  if (!ensureClipCapacity(static_cast<uint32_t>(decodedFrame.roundedClips.size())))
+    return false;
   for (const auto &primitive : decodedFrame.primitives) {
     if (primitive.type != GpuPrimitiveType::Tri &&
         primitive.type != GpuPrimitiveType::TexTri) {
@@ -1320,7 +1382,7 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
     frame().uploadKeys.push_back(upload.key);
   }
   auto *clipData =
-      static_cast<podjs_gpu::RoundedClipData *>(frame().clipMapped);
+      static_cast<podjs_gpu::RoundedClipData *>(frame().clips.mapped);
   for (size_t i = 0; i < decodedFrame.roundedClips.size(); ++i) {
     clipData[i] = podjs_gpu::makeRoundedClipData(decodedFrame.roundedClips[i]);
   }
@@ -1403,7 +1465,7 @@ void VulkanRenderer::destroyTexture(TextureResource* texture) {
       vkFreeDescriptorSets(device_, descriptorPool_, 1, &descriptor);
   if (texture->view) vkDestroyImageView(device_, texture->view, nullptr);
   if (texture->image) vkDestroyImage(device_, texture->image, nullptr);
-  if (texture->memory) vkFreeMemory(device_, texture->memory, nullptr);
+  if (texture->memory) budgetFree(device_,texture->memory,texture->budgetBytes,texture->budgetGeneration);
   *texture = {};
 }
 
@@ -1457,42 +1519,29 @@ void VulkanRenderer::destroyGraphicsResources() {
 void VulkanRenderer::destroyUploadResources() {
   if (!device_) return;
   for (auto &slot : frames_) {
-    if (slot.stagingMapped) {
-      vkUnmapMemory(device_, slot.stagingMemory);
-      slot.stagingMapped = nullptr;
-    }
+    destroyStaging(slot);
     if (slot.rasterView)
       vkDestroyImageView(device_, slot.rasterView, nullptr);
     if (slot.rasterImage)
       vkDestroyImage(device_, slot.rasterImage, nullptr);
     if (slot.rasterMemory)
-      vkFreeMemory(device_, slot.rasterMemory, nullptr);
-    if (slot.stagingBuffer)
-      vkDestroyBuffer(device_, slot.stagingBuffer, nullptr);
-    if (slot.stagingMemory)
-      vkFreeMemory(device_, slot.stagingMemory, nullptr);
+      budgetFree(device_,slot.rasterMemory,slot.rasterBudget,slot.rasterGeneration);
     slot.rasterView = VK_NULL_HANDLE;
     slot.rasterImage = VK_NULL_HANDLE;
     slot.rasterMemory = VK_NULL_HANDLE;
-    slot.stagingBuffer = VK_NULL_HANDLE;
-    slot.stagingMemory = VK_NULL_HANDLE;
-    slot.stagingCapacity = 0;
   }
 }
 
 void VulkanRenderer::destroyClipResources() {
   if (!device_) return;
-  for (auto &slot : frames_) {
-    if (slot.clipMapped)
-      vkUnmapMemory(device_, slot.clipMemory);
-    if (slot.clipBuffer)
-      vkDestroyBuffer(device_, slot.clipBuffer, nullptr);
-    if (slot.clipMemory)
-      vkFreeMemory(device_, slot.clipMemory, nullptr);
-    slot.clipMapped = nullptr;
-    slot.clipBuffer = VK_NULL_HANDLE;
-    slot.clipMemory = VK_NULL_HANDLE;
-  }
+  for (auto &slot : frames_) destroyClipStorage(slot.clips);
+}
+
+void VulkanRenderer::destroyClipStorage(ClipStorage& storage) {
+  if (storage.mapped) vkUnmapMemory(device_, storage.memory);
+  if (storage.buffer) vkDestroyBuffer(device_, storage.buffer, nullptr);
+  if (storage.memory) budgetFree(device_, storage.memory, storage.budget, storage.generation);
+  storage = {};
 }
 
 VulkanRenderer::~VulkanRenderer() {
@@ -1548,7 +1597,7 @@ VulkanRenderer::MemoryStats VulkanRenderer::memoryStats() const {
     stats.inFlightSlots += slot.pending;
     stats.stagingCapacityBytes += slot.stagingCapacity;
     if (slot.stagingMemory) stats.stagingAllocatedBytes += bufferBytes(slot.stagingBuffer);
-    if (slot.clipMemory) stats.clipAllocatedBytes += bufferBytes(slot.clipBuffer);
+    if (slot.clips.memory) stats.clipAllocatedBytes += bufferBytes(slot.clips.buffer);
     if (slot.rasterMemory) stats.rasterAllocatedBytes += imageBytes(slot.rasterImage);
     stats.slotImageRefs += slot.images.size();
     stats.slotSnapshotCapacityBytes += slot.images.capacity() * sizeof(GpuImage)
@@ -1561,4 +1610,17 @@ VulkanRenderer::MemoryStats VulkanRenderer::memoryStats() const {
   stats.glyphPages = decodeCache_.glyphPageCount();
   stats.glyphPageBytes = decodeCache_.glyphPageBytes();
   return stats;
+}
+
+void VulkanRenderer::trimMemory(){
+  if(!drain())return;
+  for(auto& entry:textureCache_)destroyTexture(&entry.second);
+  textureCache_.clear();collectRetiredTextures();
+  decodeCache_=GpuDecodeCache{};
+  for (auto& slot : frames_) {
+    destroyStaging(slot);
+    slot.images.clear();
+    slot.images.shrink_to_fit();
+  }
+  lastHash_=0;
 }

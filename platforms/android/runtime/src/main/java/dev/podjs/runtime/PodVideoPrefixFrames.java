@@ -34,10 +34,17 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
     private final java.util.function.Consumer<String> ready;
     private final ExecutorService worker=Executors.newSingleThreadExecutor(r->{Thread t=new Thread(r,"PodPrefixFrame");t.setDaemon(true);return t;});
     private final LinkedHashMap<PodMediaPrefixCache.Entry, Long> wanted=new LinkedHashMap<>();
-    // Owned by worker. Entries are trimmed to the current window on each pass.
-    private final Map<PodMediaPrefixCache.Entry, Long> attempted=new HashMap<>();
+    // Main clears a rejected publication so the same bytes can be retried after admission.
+    private final Map<PodMediaPrefixCache.Entry, Long> attempted=new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<PodMediaPrefixCache.Entry, String> bindings=new HashMap<>();
+    private final Map<PodMediaPrefixCache.Entry,Long> deniedFrames=new HashMap<>();
+    private final Runnable retryAdmission=this::retryDeniedFrames;
+    private boolean retryPosted;
+    private long retryDelayMs=1000;
+    private final Runnable unsubscribeMemory;
     private volatile boolean closed;
+    private final java.util.concurrent.atomic.AtomicBoolean waitingForDecoder=new java.util.concurrent.atomic.AtomicBoolean();
+    private final AutoCloseable codecLifecycle;
     private boolean scheduled,dirty,hasWindow;
     static final long MAX_PENDING_BYTES=(long)PodVideoKeyframes.MAX_EDGE*PodVideoKeyframes.MAX_EDGE*4;
     private long pendingBytes;
@@ -47,7 +54,38 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
     PodVideoPrefixFrames(PodMediaPrefixCache cache,Handler main,PodVideoKeyframes frames,java.util.function.Consumer<String> ready,PodVideoDecoderBudget budget){
         this.cache=cache;this.main=main;this.frames=frames;this.ready=ready;this.decoderBudget=budget;
         disk=new PodVideoKeyframeDisk(new java.io.File(cache.root,"decoded-keyframes"));
+        codecLifecycle=PodVideoCodecGate.PROCESS.observe(new PodVideoCodecGate.LifecycleListener(){
+            public void reserved(PodVideoCodecGate.Allocation allocation){}
+            public void released(PodVideoCodecGate.Allocation allocation){
+                if(waitingForDecoder.getAndSet(false))main.post(PodVideoPrefixFrames.this::signal);
+            }
+        });
+        unsubscribeMemory=PodProcessMemoryBudget.observe(level->{if(level==0)retryDeniedFrames();});
         frames.onStored(this::persist);cache.setFrameListener(this);
+    }
+    private synchronized void deferFrame(PodMediaPrefixCache.Entry entry,long bytes){
+        if(!current(entry))return;
+        attempted.remove(entry);
+        deniedFrames.put(entry,bytes);
+        scheduleAdmissionRetry();
+    }
+    private void scheduleAdmissionRetry(){
+        if(retryPosted||closed||deniedFrames.isEmpty())return;
+        retryPosted=true;
+        main.postDelayed(retryAdmission,retryDelayMs);
+    }
+    private synchronized void retryDeniedFrames(){
+        main.removeCallbacks(retryAdmission);retryPosted=false;
+        if(closed||deniedFrames.isEmpty())return;
+        boolean available=deniedFrames.entrySet().removeIf(item->{
+            AutoCloseable lease=PodMediaMemoryAccounting.reserveResource(frames,0,PodVideoCodecGate.OTHER,PodMediaMemoryBudget.Kind.KEYFRAME,item.getValue()*2);
+            if(lease==null)return false;
+            PodMediaMemoryAccounting.close(lease);
+            return true;
+        });
+        retryDelayMs=available?1000:Math.min(8000,retryDelayMs*2);
+        if(available)signal();
+        scheduleAdmissionRetry();
     }
     private void persist(String binding,PodVideoKeyframes.Frame frame){
         if(closed)return;
@@ -63,7 +101,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
         });}catch(java.util.concurrent.RejectedExecutionException busy){frames.unpin(frame);}
     }
     @Override public synchronized void clear(){
-        wanted.clear();
+        wanted.clear();deniedFrames.clear();
         if(!closed)diskWorker.execute(disk::clear);
     }
     @Override public synchronized void window(List<PodMediaPrefixCache.Entry> entries){
@@ -73,6 +111,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
             for(PodMediaPrefixCache.Entry entry:entries)android.util.Log.i("PodMediaCache","frame_window entry="+entry.ordinal+" rank="+(rank++)+" count="+entries.size()+" mono_ms="+at);
             if(entries.isEmpty())android.util.Log.i("PodMediaCache","frame_window entry=0 rank=0 count=0 mono_ms="+at);
         }
+        deniedFrames.keySet().retainAll(entries);
         LinkedHashMap<PodMediaPrefixCache.Entry,Long> next=new LinkedHashMap<>();
         for(PodMediaPrefixCache.Entry entry:entries)next.put(entry,wanted.getOrDefault(entry,SystemClock.uptimeMillis()));
         wanted.clear();wanted.putAll(next);signal();
@@ -107,7 +146,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                 PodMediaPrefixCache.Entry entry=item.getKey();
                 // One staged RGBA frame bounds the main-thread handoff even
                 // when a blocked UI cannot consume worker results promptly.
-                synchronized(this){if(pendingBytes>0)break;}
+                synchronized(this){if(pendingBytes>0)break;if(deniedFrames.containsKey(entry))continue;}
                 if(!current(entry)||publishing.contains(entry))continue;
                 long available=entry.file.length()+entry.tail().length();
                 String binding=bindings.get(entry);
@@ -144,7 +183,11 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                     try{
                         if(!current(entry)){if(pixels!=null)pixels.recycle();trace(entry,5,requested,started,ended,available);}
                         else {
-                            if(pixels!=null){PodVideoKeyframes.Frame frame=frames.put(key,pixels,outcome!=6,entry.ordinal);if(frame!=null)ready.accept(key);}
+                            if(pixels!=null){
+                                PodVideoKeyframes.Frame frame=frames.put(key,pixels,outcome!=6,entry.ordinal);
+                                if(frame!=null)ready.accept(key);
+                                else deferFrame(entry,staged);
+                            }
                             trace(entry,outcome,requested,started,ended,available);
                         }
                     }finally{
@@ -173,7 +216,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
             }
             public void close(){}
         }){
-            MediaExtractor extractor=new MediaExtractor();MediaCodec codec=null;android.media.ImageReader reader=null;boolean hardware=false,decoded=false,backend=false;
+            MediaExtractor extractor=new MediaExtractor();MediaCodec codec=null;android.media.ImageReader reader=null;boolean hardware=false,decoded=false,backend=false;PodVideoCodecGate.Permit physical=null;
             try{
                 extractor.setDataSource(bytes);MediaFormat format=null;
                 for(int i=0;i<extractor.getTrackCount();i++){
@@ -182,6 +225,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                 }
                 if(format==null||!current(entry))return null;
                 int width=format.getInteger(MediaFormat.KEY_WIDTH),height=format.getInteger(MediaFormat.KEY_HEIGHT);
+                if(PodVideoShortEdge.exceeds(entry.maxVideoShortEdge,width,height)){cache.rejectResolution(entry);return null;}
                 if(width<1||height<1||(long)width*height>1920L*1080)return null;
                 String mime=format.getString(MediaFormat.KEY_MIME),name=null;
                 if(!softwareOnly&&!hardwareFailed&&android.os.Build.VERSION.SDK_INT>=29&&decoderBudget!=null){
@@ -193,7 +237,14 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                 if(hardware)reader=android.media.ImageReader.newInstance(width,height,ImageFormat.PRIVATE,2,android.hardware.HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE);
                 else format.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
                 android.util.Log.i("PodMediaCache","frame_backend entry="+entry.ordinal+" hardware="+(hardware?1:0)+" live="+(decoderBudget==null?0:decoderBudget.inUse()));
-                backend=true;codec=MediaCodec.createByCodecName(name);codec.configure(format,reader==null?null:reader.getSurface(),null,0);codec.start();
+                PodVideoCodecGate gate=PodVideoCodecGate.PROCESS;
+                synchronized(gate){
+                    physical=hardware?gate.acquireCancellablePrefix(entry,PodProcessMemoryBudget.limit())
+                        :gate.acquire(entry,0,"prefix",PodVideoCodecGate.OTHER);
+                    if(physical==null)waitingForDecoder.set(true);
+                }
+                if(physical==null){decodeCancelled=true;return null;}
+                backend=true;codec=MediaCodec.createByCodecName(name);codec.configure(format,reader==null?null:reader.getSurface(),null,0);codec.start();physical.created();
                 long deadline=SystemClock.uptimeMillis()+800;boolean sample=false,eos=false;
                 MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
                 while(current(entry)&&!(hardware&&decoderBudget.spareCancelled())&&SystemClock.uptimeMillis()<deadline){
@@ -207,6 +258,10 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                     }}
                     int output=codec.dequeueOutputBuffer(info,10_000);
                     if(output>=0){
+                        MediaFormat decodedFormat=codec.getOutputFormat(output);
+                        if(PodVideoShortEdge.exceeds(entry.maxVideoShortEdge,decodedFormat.getInteger(MediaFormat.KEY_WIDTH,0),decodedFormat.getInteger(MediaFormat.KEY_HEIGHT,0))){
+                            codec.releaseOutputBuffer(output,false);cache.rejectResolution(entry);return null;
+                        }
                         Bitmap pixels=null;
                         if(reader==null){
                             try(Image image=codec.getOutputImage(output)){if(image!=null&&info.size>0)pixels=bitmap(image);}
@@ -230,11 +285,12 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                 if(hardware){if(!current(entry)||decoderBudget.spareCancelled())return null;throw new PodVideoHardwarePixels.Unavailable(error);}
                 throw error;
             }finally{
-                try{if(codec!=null){try{codec.stop();}finally{codec.release();}}}
+                boolean codecReleased=codec==null;
+                try{if(codec!=null){try{codec.stop();}finally{codec.release();codecReleased=true;}}}
                 finally{
                     try{if(reader!=null)reader.close();}finally{
-                        boolean cancelled=hardware&&decoderBudget.spareCancelled();decodeCancelled=cancelled;
-                        try{if(hardware)decoderBudget.releaseSpare();}finally{extractor.release();}
+                        boolean cancelled=hardware&&decoderBudget.spareCancelled();decodeCancelled|=cancelled;
+                        try{if(codecReleased&&physical!=null)physical.close();if(hardware)decoderBudget.releaseSpare();}finally{extractor.release();}
                         if(backend)android.util.Log.i("PodMediaCache","frame_decode entry="+entry.ordinal+" hardware="+(hardware?1:0)+" success="+(decoded?1:0)+" cancelled="+(cancelled?1:0)+" duration_ms="+(SystemClock.uptimeMillis()-decodeStarted));
                     }
                 }
@@ -277,5 +333,5 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
             .put("pendingBytes",pendingBytes).put("pendingMaxBytes",MAX_PENDING_BYTES)
             .put("hardwareDisabled",hardwareFailed).put("diskMaxBytes",PodVideoKeyframeDisk.MAX_BYTES);
     }
-    @Override public void close(){closed=true;frames.onStored(null);cache.setFrameListener(null);synchronized(this){wanted.clear();}worker.shutdownNow();diskWorker.shutdown();}
+    @Override public void close(){closed=true;unsubscribeMemory.run();main.removeCallbacks(retryAdmission);try{codecLifecycle.close();}catch(Exception ignored){}frames.onStored(null);cache.setFrameListener(null);synchronized(this){wanted.clear();deniedFrames.clear();}worker.shutdownNow();diskWorker.shutdown();}
 }

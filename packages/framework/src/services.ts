@@ -1,6 +1,6 @@
 import {materializeSqlPrograms} from './sql-program';
 import type {VideoBenchmarkAction} from './benchmark.ts';
-import { bytesToBase64 as portableBytesToBase64 } from "../../../vendor/pocketjs/framework/src/bytes.ts";
+import { base64ToBytes, bytesToBase64 as portableBytesToBase64 } from "../../../vendor/pocketjs/framework/src/bytes.ts";
 import { __onHostEvent, hasCapability } from "./watch.ts";
 import type { PodCapabilityId } from "./targets.ts";
 import { platformMethods } from "./platform-contract.ts";
@@ -14,29 +14,43 @@ export function bytesToBase64(bytes:Uint8Array):string {
   return typeof encoded==='string'?encoded:portableBytesToBase64(bytes);
 }
 
-type NativeTextureFileHost = {uploadTextureFile?:(path:string,width:number,height:number,psm:number)=>number};
-function nativeTextureFileHost():NativeTextureFileHost|undefined {
-  return (globalThis as {pod?:NativeTextureFileHost}).pod;
+type NativeTextureHost = {
+  uploadTextureFile?:(path:string,width:number,height:number,psm:number)=>number;
+  textureAllocationBytes?:(handle:number)=>number|undefined;
+};
+function nativeTextureHost():NativeTextureHost|undefined {
+  return (globalThis as {pod?:NativeTextureHost}).pod;
 }
 /** Whether this host can consume a bounded decoder/raster RGBA file without
  * sending its pixels through JSON/Base64 and the JS heap. */
 export function hasTextureFileUpload():boolean {
-  return typeof nativeTextureFileHost()?.uploadTextureFile === "function";
+  return typeof nativeTextureHost()?.uploadTextureFile === "function";
 }
 /** Consume one host-generated RGBA file and return its native texture handle.
  * `null` means the optional fast path is unavailable; negative means rejected.
  * A supporting host owns cleanup as soon as this function is called. */
 export function uploadTextureFile(path:string,width:number,height:number,psm:number):number|null {
-  const upload=nativeTextureFileHost()?.uploadTextureFile;
+  const upload=nativeTextureHost()?.uploadTextureFile;
   if(typeof upload!=="function")return null;
   const handle=upload(path,width,height,psm);
   return typeof handle==="number"&&Number.isInteger(handle)?handle:-1;
 }
 
+/** Live host pixel backing, excluding decoder bitmaps and temporary uploads. */
+export function textureAllocationBytes(handle:number):number|undefined {
+  const bytes=nativeTextureHost()?.textureAllocationBytes?.(handle);
+  return typeof bytes==="number"&&Number.isSafeInteger(bytes)&&bytes>0?bytes:undefined;
+}
+
 export type SqlValue = string | number | null;
 export interface SqlStatement { sql: string; params?: readonly SqlValue[] }
 export class HostServiceError extends Error {
-  constructor(readonly code: string, message: string) { super(message); this.name = "HostServiceError"; }
+  readonly nativeTransportFailure?:true;
+  constructor(readonly code: string, message: string, readonly mirrorIndex?:0|1, nativeTransportFailure?:true) {
+    super(message);
+    this.name = "HostServiceError";
+    if(nativeTransportFailure===true)this.nativeTransportFailure=true;
+  }
 }
 export interface HostOperation<T> { result: Promise<T>; cancel(reason?: string): void }
 const pending = new Map<number, { method:string;diagnosticSite:number;resolve(value: unknown): void; reject(error: Error): void; status?:(value:unknown)=>void }>();
@@ -49,15 +63,19 @@ const methods: Record<string, PodCapabilityId> = {
   "acoustic.requestPermission":"debug.acoustic", "acoustic.pcm.open":"debug.acoustic", "acoustic.pcm.read":"debug.acoustic", "acoustic.pcm.write":"debug.acoustic", "acoustic.pcm.drain":"debug.acoustic", "acoustic.pcm.stop":"debug.acoustic",
   "acoustic.wifi.connect":"debug.acoustic", "acoustic.wifi.request":"debug.acoustic", "acoustic.wifi.close":"debug.acoustic",
   "app.finishTask": "host.lifecycle",
+  "settings.openWifi": "host.lifecycle",
   "takeover.status": "host.takeover",
+  "takeover.openSupport": "host.lifecycle",
   "debug.external.subscribe":"host.lifecycle", "debug.external.unsubscribe":"host.lifecycle", "debug.external.reply":"host.lifecycle",
   "app.buildInfo": "host.lifecycle",
+  "shell.diagnostics": "host.lifecycle",
   "splash.hold": "host.lifecycle", "splash.release": "host.lifecycle",
   "cloud.enqueue":"host.lifecycle", "cloud.localTransfer":"host.lifecycle", "cloud.workState":"host.lifecycle",
   // cloud.acquire accepts localTransferOwner:true only for this host's sole active
   // cloud.localTransfer pause; the process-independent writer lock still applies.
   "cloud.schedule":"host.lifecycle", "cloud.cancel":"host.lifecycle", "cloud.acquire":"host.lifecycle", "cloud.release":"host.lifecycle",
-  "sql.notify":"data.sqlite", "file.publishBytes":"data.fs",
+  "sql.notify":"data.sqlite", "file.publishBytes":"data.fs", "file.publishUtf8":"data.fs", "file.syncDirectory":"data.fs", "file.copyRanges":"data.fs",
+  "file.resumable.stage":"data.files.resumable", "file.resumable.status":"data.files.resumable", "file.resumable.missing":"data.files.resumable", "file.resumable.finalize":"data.files.resumable", "file.resumable.release":"data.files.resumable",
   "secure.keys":"data.secure",
   "secure.acquire":"data.secure", "secure.release":"data.secure",
   "debug.memoryStats": "host.lifecycle",
@@ -69,7 +87,13 @@ const methods: Record<string, PodCapabilityId> = {
   "provision.start": "net.ble.provision", "provision.receive": "net.ble.provision", "provision.check": "net.ble.provision", "provision.sessionRequest": "net.ble.provision", "provision.respond": "net.ble.provision", "provision.close": "net.ble.provision", "provision.requestPermission": "net.ble.provision",
   "discovery.mdns": "net.discovery", "discovery.status": "net.discovery", "discovery.requestPermission": "net.discovery", "discovery.bleReadCharacteristic": "net.discovery",
   "websocket.connect": "net.websocket", "websocket.readText": "net.websocket", "websocket.writeText": "net.websocket", "websocket.close": "net.websocket",
-  "stream.read": "net.stream", "stream.write": "net.stream", "stream.close": "net.stream",
+  "stream.framedRuntime":"net.stream","stream.framedOpen":"net.stream","stream.framedNext":"net.stream","stream.framedRegister":"net.stream",
+  "stream.framedEnable":"net.stream","stream.framedBind":"net.stream","stream.framedApplied":"net.stream",
+  "stream.framedControl":"net.stream","stream.framedAck":"net.stream","stream.framedData":"net.stream",
+  "stream.framedSend":"net.stream","stream.framedSendRejected":"net.stream",
+  "stream.framedRevoke":"net.stream",
+  "stream.framedState":"net.stream","stream.framedRetire":"net.stream",
+  "stream.claim": "net.stream", "stream.spool": "net.stream", "stream.read": "net.stream", "stream.write": "net.stream", "stream.close": "net.stream", "stream.prepareFile":"net.stream", "stream.dropFile":"net.stream", "stream.readFile":"net.stream", "stream.writeFile":"net.stream",
   "runtime.delay": "runtime.timer", "runtime.afterPaint":"runtime.timer",
   "display.state": "display.power", "display.keepAwake": "display.power",
   "audio.silenceState": "media.audio", "audio.silenceEnabled": "media.audio", "audio.silenceLease": "media.audio",
@@ -86,26 +110,33 @@ const methods: Record<string, PodCapabilityId> = {
   "tts.spectrum": "media.tts.spectrum",
   "tts.init": "media.tts", "tts.speak": "media.tts", "tts.stop": "media.tts", "tts.state": "media.tts",
   "video.cache.local.present":"media.video","video.cache.local.hide":"media.video","video.cache.local.configure":"media.video","video.cache.local.prepare":"media.video","video.cache.local.list":"media.video","video.cache.local.lookup":"media.video","video.cache.local.watched":"media.video","video.cache.local.cancel":"media.video","video.cache.local.clear":"media.video","video.cache.stopTraffic":"media.video",
-  "video.cache.prepare":"media.video", "video.cache.inspect":"media.video", "video.cache.remove":"media.video", "video.cache.register":"media.video", "video.cache.window":"media.video", "video.cache.stats":"media.video", "video.cache.clear":"media.video",
+  "video.cache.prepare":"media.video", "video.cache.inspect":"media.video", "video.cache.remove":"media.video", "video.cache.register":"media.video", "video.cache.stage":"media.video", "video.cache.commit":"media.video", "video.cache.discard":"media.video", "video.cache.window":"media.video", "video.cache.stats":"media.video", "video.cache.clear":"media.video",
   "video.prepare": "media.video", "video.play": "media.video", "video.retire": "media.video", "video.pause": "media.video", "video.seek": "media.video", "video.stop": "media.video", "video.setBounds": "media.video", "video.state": "media.video",
-  "video.frame.clear":"media.video", "video.frame.capture":"media.video", "video.frame.restore":"media.video", "video.captureBackdrop": "media.video", "video.setTransform": "media.video", "video.setVolume": "media.video", "video.setLoop": "media.video",
-  "video.session.captureFrame":"media.video.sessions", "video.session.capabilities": "media.video.sessions", "video.session.prepare": "media.video.sessions", "video.session.play": "media.video.sessions", "video.session.retire": "media.video.sessions", "video.session.pause": "media.video.sessions", "video.session.seek": "media.video.sessions", "video.session.stop": "media.video.sessions", "video.session.release": "media.video.sessions", "video.session.setBounds": "media.video.sessions", "video.session.setTransform": "media.video.sessions", "video.session.setVolume": "media.video.sessions", "video.session.setLoop": "media.video.sessions", "video.session.state": "media.video.sessions", "video.session.promote": "media.video.sessions", "video.session.transition": "media.video.sessions",
+  "video.frame.clear":"media.video", "video.frame.capture":"media.video", "video.frame.restore":"media.video", "video.captureBackdrop": "media.video", "video.setTransform": "media.video", "video.setVolume": "media.video", "video.setLoop": "media.video", "video.setSpeed": "media.video",
+  "video.session.captureFrame":"media.video.sessions", "video.session.capabilities": "media.video.sessions", "video.session.prepare": "media.video.sessions", "video.session.play": "media.video.sessions", "video.session.retire": "media.video.sessions", "video.session.pause": "media.video.sessions", "video.session.seek": "media.video.sessions", "video.session.stop": "media.video.sessions", "video.session.release": "media.video.sessions", "video.session.setBounds": "media.video.sessions", "video.session.setTransform": "media.video.sessions", "video.session.setVolume": "media.video.sessions", "video.session.setLoop": "media.video.sessions", "video.session.setSpeed": "media.video.sessions", "video.session.state": "media.video.sessions", "video.session.promote": "media.video.sessions", "video.session.transition": "media.video.sessions",
   "image.surface.open":"data.images", "image.surface.update":"data.images", "image.surface.state":"data.images", "image.surface.close":"data.images",
   "video.surface.open":"media.video", "video.surface.update":"media.video", "video.surface.state":"media.video", "video.surface.close":"media.video",
   "share.environment": "system.share", "share.text": "system.share",
   "image.decode": "data.images", "image.decodeRegion": "data.images", "image.release": "data.images", "browser.authorize": "system.browser.auth", "browser.authorizeWithStatus": "system.browser.auth.status",
-  "sql.query": "data.sqlite", "sql.gzipJson": "data.sqlite", "sql.execute": "data.sqlite", "sql.transaction": "data.sqlite",
+  "sql.query": "data.sqlite", "sql.gzipJson": "data.sqlite", "sql.execute": "data.sqlite", "sql.transaction": "data.sqlite", "sql.transactionGuarded":"data.sqlite","sql.transactionFull":"data.sqlite",
   "input.text": "input.text", "input.text.pending": "input.text.state", "input.text.dismiss": "input.text.state", "secure.get": "data.secure", "secure.set": "data.secure", "secure.delete": "data.secure", "secure.update": "data.secure", "secure.compareAndSet": "data.secure",
   "input.inline.open": "input.text", "input.inline.close": "input.text", "input.inline.set": "input.text",
   "text.layout": "text.layout", "text.layoutBatch": "text.layout", "text.measure": "text.layout", "text.raster": "text.raster", "text.environment": "text.environment",
   "input.time": "input.time",
   "location.current": "device.location",
   "battery.percent": "device.battery",
+  "device.info": "device.info",
+  "crypto.v2.signingKey": "crypto.basic", "crypto.v2.sign": "crypto.basic", "crypto.v2.verify": "crypto.basic",
+  "crypto.v2.encrypt": "crypto.basic", "crypto.v2.decrypt": "crypto.basic", "crypto.v2.gunzip": "crypto.basic",
   "crypto.verifyP256": "crypto.basic", "crypto.ecdhPublicKey": "crypto.basic", "crypto.ecdhUnwrap": "crypto.basic", "crypto.ecdhPossessionProof": "crypto.basic", "crypto.hkdfSha256": "crypto.basic",
   "crypto.gunzipSealedParts": "crypto.basic", "crypto.closeSealedGzip": "crypto.basic", "crypto.openSealedParts": "crypto.basic", "crypto.largeAesGcmEncrypt": "crypto.basic", "crypto.largeAesGcmDecrypt": "crypto.basic", "crypto.gzip": "crypto.basic", "crypto.gunzip": "crypto.basic",
   "crypto.rsaOaepSha256": "crypto.basic", "crypto.random": "crypto.basic", "crypto.hash": "crypto.basic", "crypto.hmacSha256": "crypto.basic", "crypto.aesGcmEncrypt": "crypto.basic", "crypto.aesGcmDecrypt": "crypto.basic", "crypto.encrypt": "crypto.basic", "crypto.decrypt": "crypto.basic",
-  "uri.parse": "data.uri", "file.htmlText": "data.files.chunks", "file.gzip": "data.files.chunks", "file.gzipBytes": "data.files.chunks", "file.gunzip": "data.files.chunks", "file.openText": "data.files.chunks", "file.readTextChunk": "data.files.chunks", "file.closeText": "data.files.chunks", "file.createTemp": "data.files.chunks", "file.hash": "data.files.chunks", "file.commit": "data.files.chunks", "file.compose": "data.files.chunks", "file.read": "data.files.chunks", "log.append": "data.files.chunks", "file.write": "data.files.chunks", "file.list": "data.files.chunks", "file.touch": "data.files.chunks", "file.stat": "data.files.chunks", "file.delete": "data.files.chunks",
+  "uri.parse": "data.uri", "file.htmlText": "data.files.chunks", "file.gzip": "data.files.chunks", "file.gzipBytes": "data.files.chunks", "file.gunzip": "data.files.chunks", "file.projectJson": "data.files.chunks", "file.openText": "data.files.chunks", "file.readTextChunk": "data.files.chunks", "file.closeText": "data.files.chunks", "file.createTemp": "data.files.chunks", "file.scratch": "data.files.chunks", "file.hash": "data.files.chunks", "file.commit": "data.files.chunks", "file.compose": "data.files.chunks", "file.read": "data.files.chunks", "log.append": "data.files.chunks", "file.write": "data.files.chunks", "file.list": "data.files.chunks", "file.touch": "data.files.chunks", "file.stat": "data.files.chunks", "file.delete": "data.files.chunks",
 };
+/** User-initiated Android settings navigation. Requires host.lifecycle. */
+export const systemSettings = Object.freeze({
+  openWifi: ():Promise<void> => hostOperation<void>("settings.openWifi",{}).result,
+});
 export interface ActivityState { saved:Record<string,unknown>; retained:Record<string,unknown> }
 /** Android Activity lifecycle operations. Saved state follows the system Bundle;
  * retained state survives configuration recreation only. Neither is app KV. */
@@ -122,9 +153,40 @@ function emit(value: unknown): void {
   if (!host) throw new HostServiceError("unavailable", "PodJS host is unavailable");
   host.emit(JSON.stringify(value));
 }
+type ByteHost={byteBridgeVersion?:()=>number;putBytes?:(v:Uint8Array)=>number;takeBytes?:(id:number)=>Uint8Array|null;dropBytes?:(id:number)=>void};
+const byteHost=()=> (globalThis as {pod?:ByteHost}).pod;
+export function hasByteBridge():boolean {const p=byteHost();return typeof p?.byteBridgeVersion==='function'&&p.byteBridgeVersion()===1&&typeof p.putBytes==='function'&&typeof p.takeBytes==='function'&&typeof p.dropBytes==='function';}
+function requireByteChunk(bytes:Uint8Array):void {if(!(bytes instanceof Uint8Array)||bytes.byteLength>65536)throw new HostServiceError('invalid_argument','Invalid byte attachment');}
+function requireByteRead(maxBytes:number):void {if(!Number.isSafeInteger(maxBytes)||maxBytes<1||maxBytes>65536)throw new HostServiceError('invalid_argument','Invalid byte read size');}
+/** Owned snapshot at call time. No guest pointer survives the synchronous put.
+ * Only unsupported hosts use legacy wrappers; failed mutations are never replayed. */
+export function byteHostOperation<T>(method:string,args:Record<string,unknown>,bytes?:Uint8Array):HostOperation<T> {
+ const p=byteHost();
+ if(!hasByteBridge())return {result:Promise.reject(new HostServiceError('unsupported','Byte bridge unavailable')),cancel(){}};
+ let handle=0;
+ if(bytes!==undefined){
+  requireByteChunk(bytes);
+  handle=p!.putBytes!(bytes);if(!handle)throw new HostServiceError('busy','Byte bridge full');
+ }
+ try {
+  const op=hostOperation<T>(method+'.bytes',{...args,...(handle?{byteHandle:handle}:{})});
+  return {result:op.result.finally(()=>{if(handle)p!.dropBytes!(handle);}),cancel:reason=>op.cancel(reason)};
+ } catch(error) {
+  if(handle)p!.dropBytes!(handle);
+  throw error;
+ }
+}
+for(const method of ['stream.read','stream.write','stream.framedData','file.read','file.write','file.resumable.stage','file.publishBytes'])methods[method+'.bytes']=methods[method]!;
 __onHostEvent(event => {
+  // Consume even late/cancelled completions so they cannot retain native slots.
+  if(typeof event.byteHandle==='number'){
+   let bytes:Uint8Array|null|undefined;
+   try{bytes=byteHost()?.takeBytes?.(event.byteHandle);}catch{/* The native take releases ownership even if array creation fails. */}
+   if(bytes instanceof Uint8Array && event.value && typeof event.value==='object')(event.value as Record<string,unknown>).bytes=bytes;
+   else {event.ok=false;event.code='invalid_bytes';event.message='Missing byte attachment';}
+  }
   if (typeof event.id !== "number") return;
-  if (event.t === "browser.auth.status") {
+  if (event.t === "browser.auth.status" || event.t === "service.progress") {
     const request = pending.get(event.id);
     try { if(request?.status)traceServiceCallback(request.method,'status',()=>request.status!(event.value)); } catch { /* Observers cannot break service settlement. */ }
     return;
@@ -132,14 +194,19 @@ __onHostEvent(event => {
   if (event.t !== "service.result") return;
   const request = pending.get(event.id);
   if (!request) return;
+  if(event.ok===true&&(request.method==='stream.read.bytes'||request.method==='file.read.bytes')&&!(event.value&&typeof event.value==='object'&&(event.value as Record<string,unknown>).bytes instanceof Uint8Array)){
+    event.ok=false;event.code='invalid_bytes';event.message='Missing byte attachment';
+  }
+  if (event.ok === true) traceServiceCallback(request.method,'resolve',()=>request.resolve(event.value));
+  else traceServiceCallback(request.method,'reject',()=>request.reject(new HostServiceError(String(event.code ?? "host_error"), String(event.message ?? "Host operation failed"),
+    event.code==='resolution_limit'&&(event.mirrorIndex===0||event.mirrorIndex===1)?event.mirrorIndex:undefined,
+    event.nativeTransportFailure===true?true:undefined)));
   pending.delete(event.id);
   serviceDiagnosticComplete(request.method,request.diagnosticSite,event.ok===true);
-  if (event.ok === true) traceServiceCallback(request.method,'resolve',()=>request.resolve(event.value));
-  else traceServiceCallback(request.method,'reject',()=>request.reject(new HostServiceError(String(event.code ?? "host_error"), String(event.message ?? "Host operation failed"))));
 });
 /** Cancellation stops delivery; a mutation already committed by the host is not undone. */
-export function hostOperation<T>(method: string, args: Record<string, unknown>): HostOperation<T> {
-  return serviceOperation(method, args);
+export function hostOperation<T>(method: string, args: Record<string, unknown>, progress?:(value:unknown)=>void): HostOperation<T> {
+  return serviceOperation(method, args, progress);
 }
 function serviceOperation<T>(method: string, args: Record<string, unknown>, status?:(value:unknown)=>void): HostOperation<T> {
   const id = nextId++;
@@ -200,6 +267,14 @@ export const sqlite = {
     await hostOperation("sql.transaction", { statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements }).result;
   },
   /** SQLite changes() after each statement, returned only after commit. */
+  async transactionChangesGuarded(channel:string,epoch:number,statements:readonly SqlStatement[]):Promise<number[]> {
+    return hostOperation<number[]>("sql.transactionGuarded",{channel,epoch,reportChanges:true,
+      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements}).result;
+  },
+  async transactionChangesFull(statements:readonly SqlStatement[]):Promise<number[]> {
+    return hostOperation<number[]>("sql.transactionFull",{reportChanges:true,
+      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements}).result;
+  },
   transactionChanges(statements: readonly SqlStatement[]): Promise<number[]> {
     if(!statements.some(s=>(s as any).program))return hostOperation<number[]>("sql.transaction", {statements,reportChanges:true}).result;return materializeSqlPrograms(statements).then(values=>hostOperation<number[]>("sql.transaction", { statements:values, reportChanges: true }).result);
   },
@@ -219,7 +294,7 @@ export const textInput = {
     if(options && !hasCapability("input.text.state")) return {result:Promise.reject(new HostServiceError("unsupported","input.text.state is unavailable")),cancel:()=>{}};
     return hostOperation("input.text", { title, value,...options });
   },
-  async openInline(value:string,bounds:{x:number;y:number;width:number;height:number},onChange:(value:string)=>void,onSubmit?:()=>void,options:{hint?:string;fontSizeSp?:number;fontAsset?:string;fontWeight?:number;includeFontPadding?:boolean;inputType?:"text"|"uri";multiline?:boolean;keepExisting?:boolean;selectionStart?:number;textAlign?:"start"|"center"|"end";horizontalPaddingDp?:number;verticalPaddingDp?:number;autoFocus?:boolean;document?:{id:string;role:"title"|"body";viewportHeight:number;viewportOverhangDp?:number;metadata?:string;unfocusedCaretColor?:string}}={}):Promise<{close():Promise<void>;setValue(value:string):Promise<void>}> {
+  async openInline(value:string,bounds:{x:number;y:number;width:number;height:number},onChange:(value:string)=>void,onSubmit?:()=>void,options:{hint?:string;fontSizeSp?:number;fontAsset?:string;fontWeight?:number;includeFontPadding?:boolean;inputType?:"text"|"uri";multiline?:boolean;keepExisting?:boolean;selectionStart?:number;textAlign?:"start"|"center"|"end";horizontalPaddingDp?:number;verticalPaddingDp?:number;autoFocus?:boolean;document?:{id:string;role:"title"|"body";viewportHeight:number;viewportOverhangDp?:number;roundSafe?:boolean;swipeBack?:boolean;metadata?:string;unfocusedCaretColor?:string}}={}):Promise<{close():Promise<void>;setValue(value:string):Promise<void>}> {
     let session:number|undefined,closed=false,lastValue=value;
     const early:Record<string,unknown>[]=[];
     const deliver=(event:Record<string,unknown>)=>{
@@ -342,14 +417,31 @@ export const speech = {
 export function onVideoFirstFrame(listener:(state:VideoState & {sessionId?:string})=>void):()=>void {
   return __onHostEvent(event=>{if(event.t==='video.firstFrame'&&event.value&&typeof event.value==='object')listener(event.value as VideoState & {sessionId?:string});});
 }
-export interface VideoBounds { benchmark?:VideoBenchmarkAction; x:number; y:number; width:number; height:number; translateX?:number; translateY?:number; visible?:boolean; roundClip?:{cx:number;cy:number;radius:number} }
-export interface VideoTransform {rotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}
-export interface VideoPrepare {/** Apply system ringer/zen silence to player gain. Override is process-local. */ respectSilentMode?:boolean;transform?:VideoTransform;sourceOrdinal?:number;slotOrdinal?:number; startupSeq?:number; benchmark?:VideoBenchmarkAction; url?:string; videoUrl?:string; audioUrl?:string; type?:string; videoMime?:string; videoWidth?:number; videoHeight?:number; headers?:Record<string,string>; bounds:VideoBounds; autoplay?:boolean; muted?:boolean; loop?:boolean; backgroundPlayback?:boolean }
-export interface VideoFrameSource {url?:string;videoUrl?:string;audioUrl?:string;headers?:Record<string,string>}
+/** Native state transitions and visible playback progress; no guest polling. */
+export function onVideoStateChanged(listener:(state:VideoState & {sessionId?:string})=>void):()=>void {
+ return __onHostEvent(event=>{if(event.t==='video.stateChanged'&&event.value&&typeof event.value==='object')listener(event.value as VideoState & {sessionId?:string});});
+}
+export interface VideoBounds { benchmark?:VideoBenchmarkAction; x:number; y:number; width:number; height:number; translateX?:number; translateY?:number; visible?:boolean; /** Pager portion of translateX/Y. When supplied, the aperture and floor follow only the remaining route translation. */ pagerOffset?:{x:number;y:number}; roundClip?:{cx:number;cy:number;radius:number} }
+export interface VideoTransform {rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}
+/** Hosts that support compact progress send these periodic values after the first frame.
+ * State changes and first-frame events still carry the complete snapshot. */
+export interface VideoProgress {
+  sessionId?:string; sourceGeneration:number; positionMs:number; durationMs:number;
+  bufferedMs:number; networkStalled:boolean; metrics?:VideoPlaybackMetrics;
+}
+export function onVideoProgress(listener:(progress:VideoProgress)=>void):()=>void {
+  return __onHostEvent(event=>{
+    if(event.t==='video.progress'&&event.value&&typeof event.value==='object')listener(event.value as VideoProgress);
+  });
+}
+export interface VideoPrepare {compactProgress?:boolean;maxVideoShortEdge?:number;/** Force upstream reads after releasing an obsolete media session. */ bypassCache?:boolean;/** During native prepare, allow local media bytes only. */ cacheOnlyPrepare?:boolean;/** Block upstream during an internal decoder admission retry. */ cacheOnlyAdmissionRetry?:boolean;/** Apply system ringer/zen silence to player gain. Override is process-local. */ respectSilentMode?:boolean;transform?:VideoTransform;sourceOrdinal?:number;slotOrdinal?:number; /** Guest attempt correlation only; the host owns sourceGeneration. */ clientGeneration?:number; startupSeq?:number; benchmark?:VideoBenchmarkAction; url?:string; videoUrl?:string; audioUrl?:string; type?:string; videoMime?:string; videoWidth?:number; videoHeight?:number; headers?:Record<string,string>; bounds:VideoBounds; autoplay?:boolean; muted?:boolean; loop?:boolean; backgroundPlayback?:boolean }
+export interface VideoFrameSource {maxVideoShortEdge?:number;url?:string;videoUrl?:string;audioUrl?:string;headers?:Record<string,string>}
 export interface VideoFrame {available:true;kind:"actual_frame";path:string;width:number;height:number;positionMs:number;capturedAt:number;capturedGeneration:number}
 export interface VideoFrameCapture {key:string;source:VideoFrameSource;sourceGeneration:number}
 export interface VideoPlaybackMetrics { bytesLoaded:number; droppedFrames:number; rebufferCount:number; rebufferMs:number; firstByteMs?:number; firstFrameMs?:number; throughputBps?:number; [key:string]:number|undefined }
-export interface VideoState { ringerMode?:"normal"|"vibrate"|"silent"|"unknown";silenced?:boolean; volumeIndex?:number; muted?:boolean; appliedVolume?:number; audioTrackSelected?:boolean; bufferedMs?:number; networkStalled?:boolean; presented?:boolean; metrics?:VideoPlaybackMetrics; sourceGeneration?:number; /** Completed native repeats since prepare; seeks do not increment it. */ completedLoops?:number; loop?:boolean; hasCachedFirstFrame?:boolean; hasRenderedFirstFrame?:boolean; errorCode?:string; ok:boolean; state:string; positionMs:number; durationMs:number; width:number; height:number; volume:number; volumeMax:number }
+export interface VideoState {/** Transient video admission; no terminal error or device-capacity downgrade. */decoderAdmissionDeferred?:boolean;playWhenReady?:boolean;nativePlaybackState?:number;playbackSuppressionReason?:number;loading?:boolean;frameHandoffPending?:boolean;/** Native buffering also covers preparation with autoplay disabled. */ isBuffering?:boolean; /** Playback speed; hosts without video.setSpeed omit it. */speed?:number; ringerMode?:"normal"|"vibrate"|"silent"|"unknown";silenced?:boolean; volumeIndex?:number; muted?:boolean; appliedVolume?:number; audioTrackSelected?:boolean; bufferedMs?:number; networkStalled?:boolean; presented?:boolean; metrics?:VideoPlaybackMetrics; sourceGeneration?:number; /** Completed native repeats since prepare; seeks do not increment it. */ completedLoops?:number; loop?:boolean; hasCachedFirstFrame?:boolean; hasRenderedFirstFrame?:boolean; errorCode?:string; mirrorIndex?:0|1; ok:boolean; state:string; positionMs:number; durationMs:number; width:number; height:number; volume:number; volumeMax:number }
+export const VIDEO_SPEED_RANGE={min:.5,max:2} as const;
+function checkVideoSpeed(speed:number):void{if(!Number.isFinite(speed)||speed<VIDEO_SPEED_RANGE.min||speed>VIDEO_SPEED_RANGE.max)throw new HostServiceError("invalid_argument","Video speed must be between 0.5 and 2");}
 export const video = {
   /** Capture only a rendered frame from the exact still-current source generation. */
   clearFrames():Promise<{removedFiles:number}> {return hostOperation<{removedFiles:number}>("video.frame.clear",{}).result;},
@@ -365,30 +457,39 @@ export const video = {
   setBounds(bounds:VideoBounds): Promise<VideoState> { return hostOperation<VideoState>("video.setBounds", bounds as unknown as Record<string,unknown>).result; },
   state(): Promise<VideoState> { return hostOperation<VideoState>("video.state", {}).result; },
   captureBackdrop(options: {opaque?:boolean} = {}): Promise<{ok:boolean}> { return hostOperation<{ok:boolean}>("video.captureBackdrop", options).result; },
-  setTransform(transform:{rotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}): Promise<VideoState> { return hostOperation<VideoState>("video.setTransform", transform as Record<string,unknown>).result; },
+  setTransform(transform:{rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}): Promise<VideoState> { return hostOperation<VideoState>("video.setTransform", transform as Record<string,unknown>).result; },
   /** Change repeat mode on the current player without preparing or seeking. */
   setLoop(loop:boolean): Promise<VideoState> { return hostOperation<VideoState>("video.setLoop", {loop}).result; },
+  /** 0.5..2; supported when VideoState reports `speed`. */
+  setSpeed(speed:number): Promise<VideoState> { checkVideoSpeed(speed); return hostOperation<VideoState>("video.setSpeed", {speed}).result; },
   setMuted(muted:boolean):Promise<VideoState> { return hostOperation<VideoState>("video.setVolume",{muted}).result; },
   setVolume(volume:number,crownDirection?:-1|1): Promise<VideoState> { return hostOperation<VideoState>("video.setVolume", {volume,...(crownDirection?{crownDirection}:{})}).result; },
 };
 
 export interface VideoSessionCapabilities {
   capability:"media.video.sessions"; maxSessions:number; decoderLimit:number; decoderInUse:number;
+  /** Process-wide reservations include transient codecs and opaque container decoders. */
+  physicalDecoderInUse?:number; physicalDecoderPeak?:number; maxPrewarm?:number;
   targetBufferBytesPerSession:number; targetBufferBytesTotal:number; prewarmTimeoutMs:number;prewarmIdleTimeoutMs?:number;
   prewarmMode:"hidden_first_frame"; surfacePromotion:boolean; verticalTransition:boolean;
-  surfaceComposition:"android_texture_view"; backgroundPlayback:false;
+  surfaceComposition:"android_texture_view"; backgroundPlayback:boolean;
   decoderMime?:string|null; decoderWidth?:number; decoderHeight?:number; decoderName?:string|null;
   keyframeCache?:boolean; independentKeyframes?:boolean; keyframeEntries?:number; keyframeBytes?:number; keyframeMaxBytes?:number; decoderPeak?:number;
   decoderAdvertisedInstances?:number; decoderSizeSupported?:boolean; decoderRuntimeDowngraded?:boolean;
 }
-export interface VideoSessionPrepare extends Omit<VideoPrepare,"backgroundPlayback"> {
+export interface VideoSessionPrepare extends VideoPrepare {
   sessionId:string;
   /** Decode silently to a retained hidden first frame. Prewarm never requests audio focus. */
   prepareSeq?:number;prewarm?:boolean;
   /** Decode frame zero into the bounded native cache and release this codec. */
   keyframeOnly?:boolean;
+  /** Bind cached pixels to a hidden paging session without reserving a player. */
+  retainKeyframe?:boolean;
 }
-export interface VideoSessionState {
+export interface VideoSessionState { isBuffering?:boolean;playWhenReady?:boolean;nativePlaybackState?:number;playbackSuppressionReason?:number;loading?:boolean;frameHandoffPending?:boolean;
+  /** Transient process admission; not a device limit or a terminal playback error. */
+  decoderAdmissionDeferred?:boolean;
+  speed?:number;
   ringerMode?:VideoState["ringerMode"];silenced?:boolean;
   volumeIndex?:number; volumeMax?:number;
   appliedVolume?:number; audioTrackSelected?:boolean;
@@ -397,6 +498,7 @@ export interface VideoSessionState {
   sourceGeneration?:number;
   completedLoops?:number; loop?:boolean;
   errorCode?:string;
+  mirrorIndex?:0|1;
   ok:boolean; sessionId:string; state:string; positionMs:number; durationMs:number;
   width:number; height:number; muted:boolean; volume:number; prewarming:boolean;
   hasCachedFirstFrame?:boolean; keyframeAvailable?:boolean;
@@ -406,13 +508,20 @@ export interface VideoSessionState {
 }
 export interface VideoSessionTransition {
   fromSessionId:string; toSessionId:string; progress:number; direction:"up"|"down"; bounds?:VideoBounds; benchmark?:VideoBenchmarkAction; trackPointer?:boolean;
+  /** Clockwise picture angle for both pages and the pager axis. Must be a multiple of 90. */
+  rotationDeg?:number;
 }
-export interface VideoSessionTransitionState {
+export type VideoSessionTransitionState = {
   fromSessionId:string; toSessionId:string; progress:number; direction:"up"|"down";
-  fromOffsetYPx:number; toOffsetYPx:number; composited:true;
+} & ({
+  fromOffsetXPx?:number; toOffsetXPx?:number; fromOffsetYPx:number; toOffsetYPx:number; composited:true;
   /** Current touch is driven by native coordinates until the caller ends its drag. */
   nativeTracking?:boolean;
-}
+} | {
+  /** The outgoing surface was reclaimed. The incoming slot remains available
+   * for normal promotion; no composition offsets or frame proof are supplied. */
+  composited:false; nativeTracking?:false; fromOffsetYPx?:never; toOffsetYPx?:never;
+});
 /** Two retained Android TextureView sessions for immersive pager playback.
  * The capability is intentionally separate from legacy media.video so an old
  * one-player host rejects every request before transport.
@@ -421,7 +530,7 @@ export const videoSessions = {
   captureFrame(sessionId:string,options:VideoFrameCapture):Promise<VideoFrame> {return hostOperation<VideoFrame>("video.session.captureFrame",{sessionId,...options}).result;},
   capabilities(profile:Pick<VideoPrepare,"videoMime"|"videoWidth"|"videoHeight">={}):Promise<VideoSessionCapabilities> { return hostOperation<VideoSessionCapabilities>("video.session.capabilities",profile as Record<string,unknown>).result; },
   prepare(options:VideoSessionPrepare):HostOperation<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.prepare",options as unknown as Record<string,unknown>); },
-  play(sessionId:string):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.play",{sessionId}).result; },
+  play(sessionId:string,options:{backgroundPlayback?:boolean}={}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.play",{sessionId,...options}).result; },
   retire(sessionId:string,handoff=false):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.retire",{sessionId,handoff}).result; },
   pause(sessionId:string,benchmark?:import("./benchmark.ts").VideoBenchmarkAction,handoff=false):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.pause",{sessionId,handoff,...(benchmark?{benchmark}:{})}).result; },
   seek(sessionId:string,positionMs:number):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.seek",{sessionId,positionMs}).result; },
@@ -429,12 +538,13 @@ export const videoSessions = {
   release(sessionId:string):Promise<{sessionId:string;released:boolean}> { return hostOperation<{sessionId:string;released:boolean}>("video.session.release",{sessionId}).result; },
   setBounds(sessionId:string,bounds:VideoBounds):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setBounds",{sessionId,bounds}).result; },
   state(sessionId:string):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.state",{sessionId}).result; },
-  setTransform(sessionId:string,transform:{rotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setTransform",{sessionId,...transform}).result; },
+  setTransform(sessionId:string,transform:{rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setTransform",{sessionId,...transform}).result; },
   setLoop(sessionId:string,loop:boolean):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setLoop",{sessionId,loop}).result; },
+  setSpeed(sessionId:string,speed:number):Promise<VideoSessionState> { checkVideoSpeed(speed); return hostOperation<VideoSessionState>("video.session.setSpeed",{sessionId,speed}).result; },
   setMuted(sessionId:string,muted:boolean):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setVolume",{sessionId,muted}).result; },
   setVolume(sessionId:string,volume:number,crownDirection?:-1|1):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setVolume",{sessionId,volume,...(crownDirection?{crownDirection}:{})}).result; },
   /** Reveals the retained target first frame before hiding the replaced session. */
-  promote(sessionId:string,options:{replaceSessionId?:string;bounds?:VideoBounds;autoplay?:boolean;loop?:boolean;adoptPreparing?:boolean;benchmark?:VideoBenchmarkAction}={}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.promote",{sessionId,...options}).result; },
+  promote(sessionId:string,options:{replaceSessionId?:string;bounds?:VideoBounds;autoplay?:boolean;loop?:boolean;adoptPreparing?:boolean;transform?:VideoTransform;backgroundPlayback?:boolean;benchmark?:VideoBenchmarkAction}={}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.promote",{sessionId,...options}).result; },
   /** Atomically translates both native surfaces. Call promote after progress reaches one. */
   transition(options:VideoSessionTransition):Promise<VideoSessionTransitionState> { return hostOperation<VideoSessionTransitionState>("video.session.transition",options as unknown as Record<string,unknown>).result; },
 };
@@ -626,7 +736,23 @@ export const sharing = {
   text(text:string,chooserTitle?:string):HostOperation<void>{return hostOperation<void>("share.text",{text,...(chooserTitle===undefined?{}:{chooserTitle})});},
 };
 
+/** The native file reader returns bounded projected JSON or a fixed outcome. */
+export type FileJsonProjection =
+  | {kind:'object';json:string;path?:string}
+  | {kind:'token';index:number}
+  | {kind:'empty'|'html'|'invalid'|'invalid_selection'|'limit'|'io'};
+
 export const fileChunks = {
+  projectJson(path:string,size:number,selection:Readonly<Record<string,import('./json.ts').JsonSelection>>,tokens:readonly string[]=[],rowField?:string):HostOperation<FileJsonProjection> {
+    return hostOperation<FileJsonProjection>('file.projectJson',{path,size,selection,tokens,rowField});
+  },
+  readBytes:async(path:string,offset=0,maxBytes=65536):Promise<{bytes:Uint8Array;offset:number;size:number;eof:boolean}>=>{
+   requireByteRead(maxBytes);
+   if(hasByteBridge())return byteHostOperation<{bytes:Uint8Array;offset:number;size:number;eof:boolean}>('file.read',{path,offset,maxBytes}).result;
+   const value=await fileChunks.read(path,offset,maxBytes);return {...value,bytes:base64ToBytes(value.dataBase64)};
+  },
+  writeBytes:(path:string,bytes:Uint8Array):Promise<{size:number}>=>{requireByteChunk(bytes);return hasByteBridge()?byteHostOperation<{size:number}>('file.write',{path,atomicReplace:true},bytes).result:fileChunks.write(path,bytesToBase64(bytes));},
+  appendBytes:(path:string,bytes:Uint8Array,expectedOffset:number):Promise<{size:number}>=>{requireByteChunk(bytes);return hasByteBridge()?byteHostOperation<{size:number}>('file.write',{path,append:true,expectedOffset},bytes).result:fileChunks.append(path,bytesToBase64(bytes),expectedOffset);},
   /** Extract visible HTML text into a temporary UTF-8 file; caller removes it. */
   htmlText(path:string,maxOutputBytes=32*1024*1024):Promise<{path:string;size:number;sha256:string}> {
     return hostOperation<{path:string;size:number;sha256:string}>("file.htmlText",{path,maxOutputBytes}).result;
@@ -642,7 +768,7 @@ export const fileChunks = {
     return hostOperation<{path:string;size:number;sha256:string}>("file.gunzip",{path,maxOutputBytes,allowPlain}).result;
   },
   openText(path:string,options:{strictUtf8?:boolean}={}):Promise<{id:string}> {return hostOperation<{id:string}>("file.openText",{path,...options}).result;},
-  readTextChunk(id:string,maxChars=16384):Promise<{text:string;eof:boolean}> {return hostOperation<{text:string;eof:boolean}>("file.readTextChunk",{id,maxChars}).result;},
+  readTextChunk(id:string,maxChars=16384):Promise<{text:string;eof:boolean;invalidUtf8:boolean}> {return hostOperation<{text:string;eof:boolean;invalidUtf8:boolean}>("file.readTextChunk",{id,maxChars}).result;},
   closeText(id:string):Promise<{closed:boolean}> {return hostOperation<{closed:boolean}>("file.closeText",{id}).result;},
   createTemp(directory:string):Promise<{path:string}> {
     return hostOperation<{path:string}>("file.createTemp",{directory}).result;
@@ -656,8 +782,10 @@ export const fileChunks = {
   hash(path:string):Promise<{size:number;sha256:string}> {
     return hostOperation<{size:number;sha256:string}>("file.hash",{path}).result;
   },
-  commit(path:string,target:string,expectedSize:number,expectedSha256:string):Promise<{path:string;size:number;sha256:string;reused:boolean}> {
-    return hostOperation<{path:string;size:number;sha256:string;reused:boolean}>("file.commit",{path,target,expectedSize,expectedSha256}).result;
+  /** Optional target CAS: null requires absence; a digest requires that exact
+   * current target. The native comparison and rename share one writer lock. */
+  commit(path:string,target:string,expectedSize:number,expectedSha256:string,expectedTargetSha256?:string|null):Promise<{path:string;size:number;sha256:string;reused:boolean}> {
+    return hostOperation<{path:string;size:number;sha256:string;reused:boolean}>("file.commit",{path,target,expectedSize,expectedSha256,...(expectedTargetSha256===undefined?{}:{expectedTargetSha256})}).result;
   },
   /** Enumerate one directory inside the app file root. Links and oversized directories fail closed. */
   list(path:string):Promise<{entries:{path:string;file:boolean;directory:boolean;size:number;modified:number;changeToken?:string}[]}> {
@@ -754,7 +882,48 @@ export const tcp = {
  close:(id:string)=>hostOperation<{closed:boolean}>("tcp.close",{id}).result,
  addresses:()=>hostOperation<{addresses:string[]}>("tcp.addresses",{}).result,
 };
+export interface FramedTransferDescriptor {
+  object: {id:string;size:number;sha256:string;chunkHashes:readonly string[]};
+  digests:readonly string[];
+  dependsOn:readonly number[];
+  applied:boolean;
+  compatibility:boolean;
+}
+export interface FramedTransferBinding {requestId:string;requestDigest:string}
+export interface FramedSourceRange {slot:number;index:number;path:string;offset:number;size:number;sha256:string;operation:string;digest:string}
+export interface FramedSendPlan {stream:number;epoch:number;window:number;tx:number;ack:number;chunks:readonly FramedSourceRange[]}
+export interface FramedSendRejection {stream:number;epoch:number;operation:string;digest:string;code:string;retryAfterMillis:number}
+export const framedStreams = {
+  runtime:()=>hostOperation<{version:number;codec:string;chunkBytes:number;windows:number[];methods:string[]}>("stream.framedRuntime",{}).result,
+  open:(id:string)=>hostOperation<void>("stream.framedOpen",{id}).result,
+  next:(id:string)=>hostOperation<{kind:number;control?:string;bytes?:number[];error?:string}>("stream.framedNext",{id,timeoutMs:900000}).result,
+  register:(id:string,page:readonly FramedTransferDescriptor[])=>hostOperation<void>("stream.framedRegister",{id,page}).result,
+  enable:(id:string,lease:Record<string,unknown>,stream:number,window:number)=>hostOperation<void>("stream.framedEnable",{id,lease,stream,window}).result,
+  bind:(id:string,bindings:readonly FramedTransferBinding[])=>hostOperation<void>("stream.framedBind",{id,bindings}).result,
+  markApplied:(id:string,slot:number)=>hostOperation<void>("stream.framedApplied",{id,slot}).result,
+  control:(id:string,control:string,activate:boolean,rejected?:number)=>hostOperation<void>("stream.framedControl",{id,control,activate,rejected,timeoutMs:60000}).result,
+  ack:(id:string,bytes:Uint8Array)=>hostOperation<void>("stream.framedAck",{id,bytes:Array.from(bytes),timeoutMs:60000}).result,
+  data:(id:string,header:Uint8Array,bytes:Uint8Array)=>byteHostOperation<void>("stream.framedData",{id,header:Array.from(header),timeoutMs:60000},bytes).result,
+  state:(id:string)=>hostOperation<{progress:number;durable:number[];overflow:boolean}>("stream.framedState",{id}).result,
+  retire:(id:string)=>hostOperation<void>("stream.framedRetire",{id}).result,
+  revoke:(id:string)=>hostOperation<void>("stream.framedRevoke",{id}).result,
+  send:(id:string,plan:FramedSendPlan)=>hostOperation<{tx:number;ack:number;staged:string[];error?:string}>("stream.framedSend",{id,...plan}).result,
+  sendRejected:(id:string,value:FramedSendRejection)=>hostOperation<void>("stream.framedSendRejected",{id,...value}).result,
+};
+
 export const byteStreams = {
+  claim:(id:string)=>hostOperation<{id:string}>("stream.claim",{id}),
+  spool:(id:string,size:number,timeoutMs:number,idleTimeoutMs?:number)=>hostOperation<{path:string;size:number}>("stream.spool",{id,size,timeoutMs,...(idleTimeoutMs===undefined?{}:{idleTimeoutMs})}),
+  prepareFile:(id:string,range:{path:string;offset:number;size:number;sha256:string})=>hostOperation<{reference:string}>("stream.prepareFile",{id,...range}),
+  readFile:(id:string,size:number,timeoutMs:number,retain:boolean,sha256?:string)=>hostOperation<{reference?:string;error?:string}>("stream.readFile",{id,size,timeoutMs,retain,...(sha256===undefined?{}:{sha256})}),
+  writeFile:(id:string,reference:string,header:Uint8Array,timeoutMs:number)=>hostOperation<{written:number}>("stream.writeFile",{id,reference,header:Array.from(header),timeoutMs}),
+  dropFile:(id:string,reference:string)=>hostOperation<void>("stream.dropFile",{id,reference}),
+  readBytes:(id:string,maxBytes:number,timeoutMs:number):HostOperation<{eof:boolean;bytes:Uint8Array}>=>{
+   requireByteRead(maxBytes);
+   if(hasByteBridge())return byteHostOperation('stream.read',{id,maxBytes,timeoutMs});
+   const op=byteStreams.read(id,maxBytes,timeoutMs);return {result:op.result.then(v=>({eof:v.eof,bytes:base64ToBytes(v.dataBase64)})),cancel:r=>op.cancel(r)};
+  },
+  writeBytes:(id:string,bytes:Uint8Array,timeoutMs=120000):HostOperation<{written:number}>=>{requireByteChunk(bytes);return hasByteBridge()?byteHostOperation('stream.write',{id,timeoutMs},bytes):byteStreams.write(id,bytes,timeoutMs);},
   read: (id:string,maxBytes:number,timeoutMs:number) => hostOperation<{eof:boolean;dataBase64:string}>("stream.read",{id,maxBytes,timeoutMs}),
   write: (id:string,bytes:Uint8Array,timeoutMs=120000) => hostOperation<{written:number}>("stream.write",{id,dataBase64:bytesToBase64(bytes),timeoutMs}),
   close: (id:string) => hostOperation<{closed:boolean}>("stream.close",{id}).result,
@@ -771,7 +940,8 @@ export const webSockets = {
 };
 
 /** Bounded IPv4 mDNS lookup; callers authenticate any discovered endpoint. */
-export interface NetworkSnapshot {localWifi?:boolean;metered?:boolean;active:boolean;internet:boolean;validated:boolean;wifi:boolean;cellular:boolean;bluetooth:boolean}
+/** internetStatusOverride is emitted only by debuggable Android hosts. Raw route fields stay real. */
+export interface NetworkSnapshot {defaultNetworkId?:string;snapshotSequence?:number;internetStatusOverride?:"checking"|"unavailable"|"bluetooth"|"available";localWifi?:boolean;metered?:boolean;active:boolean;internet:boolean;validated:boolean;wifi:boolean;cellular:boolean;bluetooth:boolean}
 export const discovery = {
  networkSnapshot:()=>hostOperation<NetworkSnapshot>("discovery.networkSnapshot",{}).result,
  requestPermission:()=>hostOperation<"granted"|"required">("discovery.requestPermission",{}).result,
@@ -784,13 +954,24 @@ export interface NetworkChange {source:"default"|"wifi";reason:"available"|"lost
 let nextNetworkSubscription=1;
 /** Returns a disposer immediately, including while native registration is pending. */
 export function onNetworkChange(listener:(event:NetworkChange)=>void,onError?:(error:unknown)=>void):()=>void {
+ return subscribeNetwork(listener,onError);
+}
+
+/** Lets internet status displays refresh after native route or debug override changes. */
+export function onInternetAvailabilityChange(listener:()=>void,onError?:(error:unknown)=>void):()=>void {
+ return subscribeNetwork(listener,onError,listener);
+}
+
+function subscribeNetwork(listener:(event:NetworkChange)=>void,onError?:(error:unknown)=>void,onDebugOverride?:()=>void):()=>void {
  const subscriptionId="network-"+nextNetworkSubscription++;let stopped=false;
  const off=__onHostEvent(event=>{
-  if(stopped||!hasCapability("net.discovery")||event.t!=="network.changed"||event.subscriptionId!==subscriptionId)return;
+  if(stopped||!hasCapability("net.discovery")||event.subscriptionId!==subscriptionId)return;
+  if(event.t==="network.debugOverrideChanged"){onDebugOverride?.();return;}
+  if(event.t!=="network.changed")return;
   const value=event.value as Partial<NetworkChange>|undefined;
   if(value&&(value.source==="default"||value.source==="wifi")&&(value.reason==="available"||value.reason==="lost"||value.reason==="capabilities"))listener(value as NetworkChange);
  });
- const pending=hostOperation<{subscriptionId:string}>("discovery.networkSubscribe",{subscriptionId});
+ const pending=hostOperation<{subscriptionId:string}>("discovery.networkSubscribe",onDebugOverride?{subscriptionId,observeDebugOverride:true}:{subscriptionId});
  void pending.result.catch(error=>{if(!stopped){stopped=true;off();onError?.(error);}});
  return ()=>{if(stopped)return;stopped=true;off();try{pending.cancel();}finally{void hostOperation("discovery.networkUnsubscribe",{subscriptionId}).result.catch(()=>{});}};
 }
@@ -837,9 +1018,11 @@ export interface TakeoverStatus {
   requiredBytes?: string;
   availableBytes?: string;
 }
-/** Read-only first-launch migration status; unsupported hosts reject via capability gating. */
+/** Migration status and private receipt UI. Neither operation grants storage admission. */
 export const takeover = Object.freeze({
   status: (): Promise<TakeoverStatus> => hostOperation<TakeoverStatus>("takeover.status", {}).result,
+  /** Native receipt management only; never grants storage admission or uploads automatically. */
+  openSupport: (): Promise<void> => hostOperation<void>("takeover.openSupport", {}).result,
 });
 
 /** Android 12+ non-exportable P-256 key. keyId is scoped to this host application. */
@@ -909,3 +1092,7 @@ export function onVideoAudioChanged(listener:(state:VideoState & {sessionId?:str
 /** Explicit post-commit invalidation across foreground/background VMs. No timer
  * or payload polling; reopen views from persistent storage when notified. */
 export function onSqlChanged(topic:string,listener:()=>void){return __onHostEvent(event=>{if(event.t==='sql.changed'&&event.topic===topic)listener();});}
+
+/** Public product metadata only; contains no hardware identifiers. */
+export interface DeviceInfo {brand:string;manufacturer:string;model:string;device:string;product:string}
+export const device=Object.freeze({info:():Promise<DeviceInfo>=>hostOperation<DeviceInfo>("device.info",{}).result});

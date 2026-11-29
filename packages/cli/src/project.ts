@@ -1,4 +1,5 @@
 import {validateAndroidSplash,type AndroidSplash} from './android-splash.ts';
+import {validateAndroidIcon,type AndroidLauncherIcons} from './android-manifest.ts';
 import {validateWorkManagerTakeover,type WorkManagerTakeoverConfig} from './workmanager-takeover.ts';
 import {validateDebugExternal,type DebugExternalConfig} from './debug-external.ts';
 import { existsSync, readFileSync, statSync } from "node:fs";
@@ -44,6 +45,8 @@ export interface AndroidSigning {
 }
 
 export interface PodProjectConfig {
+  /** Whole-process decimal MB; omitted preserves legacy hosts. */
+  memoryBudgetMb?: number;
   entry: string;
   appId: string;
   versionName: string;
@@ -52,11 +55,13 @@ export interface PodProjectConfig {
   capabilities: string[];
   background?: Record<string, string>;
   backgroundServices?: string[];
+  shellCommands?: string[];
+  shellReadOnlyCommands?: string[];
   resources?: PodProjectResources;
   /** Omit duplicate function source strings, retaining error locations.
    * Opt in only if Function.toString source introspection is unused. */
   bytecode?: { stripSource: boolean };
-  android?: { release?: { minify?: boolean; shrinkResources?: boolean; proguardRules?: string }; splash?: AndroidSplash; workManagerTakeover?: WorkManagerTakeoverConfig; debugExternal?: DebugExternalConfig; resources?: string; theme?: string; cleartextTraffic?: boolean; bleProvisioning?: boolean; signing?: AndroidSigning; takeover?: { sourceVersionCode: number; purgeBackupAfter?: number; inactiveGenerationGc?: string } };
+  android?: AndroidLauncherIcons & { release?: { minify?: boolean; shrinkResources?: boolean; proguardRules?: string }; splash?: AndroidSplash; workManagerTakeover?: WorkManagerTakeoverConfig; debugExternal?: DebugExternalConfig; resources?: string; theme?: string; cleartextTraffic?: boolean; bleProvisioning?: boolean; signing?: AndroidSigning; takeover?: { sourceVersionCode: number; purgeBackupAfter?: number; inactiveGenerationGc?: string } };
 }
 
 export interface ResolvedPodProject {
@@ -100,6 +105,8 @@ export function resolvePodProject(spec: string, targets: Record<string, PodTarge
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) invalid("root must be an object");
   const value = raw as Record<string, unknown>;
   const entryValue = stringField(value.entry, "entry");
+  const memoryBudgetMb = value.memoryBudgetMb;
+  if (memoryBudgetMb !== undefined && (!Number.isSafeInteger(memoryBudgetMb) || (memoryBudgetMb as number) < 32 || (memoryBudgetMb as number) > 2048)) invalid("memoryBudgetMb must be an integer from 32 to 2048 decimal MB");
   const appId = stringField(value.appId, "appId");
   if (!APP_ID.test(appId)) invalid("appId must be a valid Android application id");
   const versionName = stringField(value.versionName, "versionName");
@@ -107,6 +114,9 @@ export function resolvePodProject(spec: string, targets: Record<string, PodTarge
   const name = stringField(value.name, "name");
   if (!Array.isArray(value.capabilities) || value.capabilities.some(cap => typeof cap !== "string")) invalid("capabilities must be an array of strings");
   const capabilities = value.capabilities as string[];
+  const shellCommands = value.shellCommands ?? [];
+  const shellReadOnlyCommands = value.shellReadOnlyCommands ?? [];
+  if (!Array.isArray(shellCommands) || shellCommands.length > 64 || new Set(shellCommands).size !== shellCommands.length || shellCommands.some(name => typeof name !== "string" || !/^[a-z][a-z0-9]*(?:\.[a-z][a-zA-Z0-9]*)+$/.test(name) || name.length > 80)) invalid("shellCommands must be at most 64 unique dotted command names");
   const backgroundServices = value.backgroundServices ?? [];
   if (!Array.isArray(backgroundServices) || backgroundServices.length > 6 ||
       backgroundServices.some(method => !["kv.get", "kv.set", "kv.delete", "kv.keys", "cloud.host", "debug.cloudHost"].includes(method)) ||
@@ -205,6 +215,7 @@ export function resolvePodProject(spec: string, targets: Record<string, PodTarge
     try { return readFileSync(path, "utf8"); } catch { invalid(`cannot read extraCharsFile: ${path}`); }
   })();
   let android: PodProjectConfig["android"];
+  if (!Array.isArray(shellReadOnlyCommands) || new Set(shellReadOnlyCommands).size !== shellReadOnlyCommands.length || shellReadOnlyCommands.some(name => !shellCommands.includes(name))) invalid("shellReadOnlyCommands must be a unique subset of shellCommands");
   let androidResources: string | undefined;
   let androidTheme: string | undefined;
   let androidCleartextTraffic: boolean | undefined;
@@ -213,6 +224,9 @@ export function resolvePodProject(spec: string, targets: Record<string, PodTarge
     if (!value.android || typeof value.android !== "object" || Array.isArray(value.android)) invalid("android must be an object");
     const candidate = value.android as Record<string, unknown>;
     android = {};
+    for (const field of ['icon', 'roundIcon'] as const) {
+      if (candidate[field] !== undefined) android[field] = validateAndroidIcon(candidate[field], field);
+    }
     if (candidate.release !== undefined) {
       const r = candidate.release as Record<string, unknown>;
       if (!r || typeof r !== "object" || Array.isArray(r) || Object.keys(r).some(k => !["minify", "shrinkResources", "proguardRules"].includes(k))) invalid("android.release has unsupported options");
@@ -283,5 +297,5 @@ export function resolvePodProject(spec: string, targets: Record<string, PodTarge
       }
     }
   }
-  return { config: { entry: entryValue, appId, versionName, versionCode: value.versionCode as number, name, capabilities, resources, android, background: backgroundConfig, backgroundServices, bytecode }, root, configPath, entry, output: join(defaults.outputRoot, appId), fontRegular, fontBold, fontSlots, extraChars, background, assets, androidResources, androidTheme, androidCleartextTraffic, androidSigning };
+  return { config: { ...(memoryBudgetMb === undefined ? {} : {memoryBudgetMb: memoryBudgetMb as number}), entry: entryValue, appId, versionName, versionCode: value.versionCode as number, name, capabilities, resources, android, background: backgroundConfig, backgroundServices, shellCommands, shellReadOnlyCommands, bytecode }, root, configPath, entry, output: join(defaults.outputRoot, appId), fontRegular, fontBold, fontSlots, extraChars, background, assets, androidResources, androidTheme, androidCleartextTraffic, androidSigning };
 }

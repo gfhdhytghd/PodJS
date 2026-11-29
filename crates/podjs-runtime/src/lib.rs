@@ -17,11 +17,14 @@ pub mod sync_state_ffi;
 pub mod sync_message_ffi;
 pub mod sync_file_wire;
 pub mod background;
+mod memory_budget;
 pub mod background_ffi;
 pub mod kv;
 pub mod accessibility_ffi;
 pub mod render_snapshot;
 pub mod byte_codecs;
+mod byte_bridge;
+#[cfg(test)] mod byte_bridge_bench;
 mod raw_json;
 mod register_merge;
 mod cpu_trace;
@@ -30,6 +33,7 @@ pub mod html;
 pub mod html_preview;
 pub mod xml;
 pub mod json_projection;
+pub mod file_json_projection;
 pub mod text_wrap;
 mod pak_reader;
 mod pak_integrity;
@@ -67,6 +71,8 @@ const IDLE: i32 = 1;
 const ERR_ARGUMENT: i32 = -1;
 const ERR_STATE: i32 = -2;
 const ERR_GUEST: i32 = -3;
+const ERR_SERVICE_DEFERRED: i32 = -4;
+const ERR_GUEST_OOM: i32 = -5;
 const PAK_INTEGRITY_NONE: u32 = 0;
 const PAK_INTEGRITY_LEGACY_FULL_FNV: u32 = 1;
 const PAK_INTEGRITY_ENTRY_SHA256: u32 = 2;
@@ -226,6 +232,8 @@ pub struct PodRuntimePerfStats {
 
 #[derive(Default)]
 struct PodBridge {
+    bytes: byte_bridge::ByteBridge,
+    texture_memory: BTreeMap<i32,std::sync::Arc<memory_budget::Lease>>,
     events: VecDeque<String>,
     service_results_only: bool,
     effects: VecDeque<String>,
@@ -307,9 +315,7 @@ pub struct PodRuntime {
     pak_eager_hash_micros: u64,
     pak_integrity_mode: u32,
     bundle_hash: u64,
-    draw_words: Vec<u32>,
-    draw_hash: u64,
-    previous_draw_hash: u64,
+    draw: render_snapshot::CommittedDraw,
     accessibility_json: Vec<u8>,
     accessibility_hash: Option<u64>,
     damage_tracker: DamageTracker<DEFAULT_DAMAGE_REGIONS>,
@@ -406,7 +412,11 @@ impl Drop for RemoveTextureFile {
 // guest directories. This synchronous bridge consumes exactly those outputs,
 // deletes them on every accepted-path outcome, and never exposes their bytes to
 // QuickJS or the JSON service lane.
+#[cfg(test)]
 fn upload_texture_file(surface: &UiSurface, root: &Path, relative: &str, width: i32, height: i32, psm: i32) -> i32 {
+    upload_texture_file_budgeted(surface,root,relative,width,height,psm,None)
+}
+fn upload_texture_file_budgeted(surface:&UiSurface,root:&Path,relative:&str,width:i32,height:i32,psm:i32,bridge:Option<&Rc<RefCell<PodBridge>>>)->i32 {
     let Some(path) = texture_file_path(root, relative) else { return -1; };
     let _cleanup = RemoveTextureFile(path.clone());
     let valid_dimension = |value: i32| value > 0 && value <= 512 && value & (value - 1) == 0;
@@ -431,9 +441,86 @@ fn upload_texture_file(surface: &UiSurface, root: &Path, relative: &str, width: 
     let Ok(mut file) = options.open(&path) else { return -1; };
     let Ok(metadata) = file.metadata() else { return -1; };
     if !metadata.is_file() || metadata.len() != expected as u64 { return -1; }
-    let mut bytes = vec![0; expected];
+    let Some(mut scratch)=memory_budget::Lease::reserve(memory_budget::SCRATCH,expected) else{return -2};
+    let mut bytes = vec![0; expected];scratch.commit();
     if file.read_exact(&mut bytes).is_err() { return -1; }
-    surface.with_ui(|ui| ui.upload_texture(&bytes, width as u32, height as u32, psm as u32))
+    budget_upload_texture(surface,bridge,&bytes,width,height,psm,0)
+}
+// PocketJS stores tightly packed rows in a Vec<u128> and keeps the T8
+// palette in a separate aligned allocation. Vulkan allocations are tracked
+// independently by the renderer, including device-specific padding.
+fn texture_backing_bytes(width: u32, height: u32, psm: u32) -> Option<(usize, usize)> {
+    let valid = |edge: u32| edge.is_power_of_two() && edge <= spec::TEX_MAX_DIM;
+    if !valid(width) || !valid(height) { return None; }
+    let (bpp, palette) = match psm {
+        spec::psm::PSM_8888 => (4, 0),
+        spec::psm::PSM_5650 | spec::psm::PSM_4444 => (2, 0),
+        spec::psm::PSM_T8 => (1, 1024),
+        _ => return None,
+    };
+    let packed = width as usize * bpp * height as usize;
+    Some((packed + palette, packed.next_multiple_of(16) + palette))
+}
+
+fn budget_upload_texture(surface:&UiSurface,bridge:Option<&Rc<RefCell<PodBridge>>>,bytes:&[u8],width:i32,height:i32,psm:i32,sampling:i32)->i32 {
+    let Some((packed, allocated)) = texture_backing_bytes(width as u32, height as u32, psm as u32) else { return -1; };
+    if bytes.len() < packed || (sampling != 0 && sampling != 1) { return -1; }
+    let Some(mut lease) = memory_budget::Lease::reserve(memory_budget::TEXTURE_PIXELS, allocated) else { return -2; };
+    let flags=if sampling==1{spec::img::FLAG_LINEAR}else{0};
+    let handle=surface.with_ui(|ui|ui.upload_texture_flags(bytes,width as u32,height as u32,psm as u32,flags));
+    if handle>=0 && memory_budget::limit()>0 {if let Some(bridge)=bridge {lease.commit();bridge.borrow_mut().texture_memory.insert(handle,std::sync::Arc::new(lease));}}
+    handle
+}
+
+fn is_service_event(raw: &str) -> bool {
+    #[derive(serde::Deserialize)]
+    struct EventType<'a> {
+        #[serde(borrow)]
+        t: Option<std::borrow::Cow<'a, str>>,
+    }
+    serde_json::from_str::<EventType<'_>>(raw)
+        .is_ok_and(|event| matches!(event.t.as_deref(), Some("service.result" | "browser.auth.status")))
+}
+
+fn next_pod_event(bridge: &PodBridge) -> Option<usize> {
+    if bridge.service_results_only {
+        bridge.events.iter().position(|raw| is_service_event(raw))
+    } else {
+        (!bridge.events.is_empty()).then_some(0)
+    }
+}
+
+fn take_pod_event<'js>(ctx: Ctx<'js>, bridge: &mut PodBridge) -> rquickjs::Result<Option<rquickjs::Value<'js>>> {
+    let index = next_pod_event(bridge);
+    let Some(index) = index else { return Ok(None) };
+    // Parse before removing the event. The next turn retains the reply if
+    // QuickJS cannot allocate its value.
+    let event = ctx.json_parse(bridge.events[index].as_bytes())?;
+    bridge.events.remove(index);
+    Ok(Some(event))
+}
+
+fn dispatch_pod_event<'js>(ctx: Ctx<'js>, dispatch: Function<'js>, bridge: &RefCell<PodBridge>) -> rquickjs::Result<bool> {
+    let (index, event, raw) = {
+        let mut bridge = bridge.borrow_mut();
+        let Some(index) = next_pod_event(&bridge) else { return Ok(false) };
+        let event = ctx.json_parse(bridge.events[index].as_bytes())?;
+        (index, event, bridge.events.remove(index).unwrap())
+    };
+    let denials = memory_budget::denial_count();
+    let ooms = memory_budget::oom_count();
+    let result = dispatch.call::<_, ()>((event,));
+    if result.is_err()
+        && (memory_budget::denial_count() != denials || memory_budget::oom_count() != ooms)
+        && is_service_event(&raw)
+    {
+        // The callback may need to construct a rejection before it can settle
+        // the request. Retry the queued reply without repeating host IO.
+        let mut bridge = bridge.borrow_mut();
+        let index = index.min(bridge.events.len());
+        bridge.events.insert(index, raw);
+    }
+    result.map(|()| true)
 }
 
 fn mount_pod(
@@ -444,12 +531,39 @@ fn mount_pod(
     guest_files_root: Option<PathBuf>,
 ) -> anyhow::Result<()> {
     guest.mount("pod", |ctx, ns| {
+        ns.set("memoryBudgetBytes", Function::new(ctx.clone(), || memory_budget::limit() as f64)?)?;
+        let texture_surface = surface.clone();
+        ns.set("textureAllocationBytes", Function::new(ctx.clone(), move |handle: i32| {
+            texture_surface.with_ui(|ui| {
+                let texture = ui.texture(handle)?;
+                let pixels = texture.pixels.len().next_multiple_of(16);
+                let palette = texture.palette.map_or(0, |bytes| bytes.len().next_multiple_of(16));
+                Some((pixels + palette) as u32)
+            })
+        })?)?;
+        // Override only pixel-buffer ownership; the PocketJS scene API is unchanged.
+        if memory_budget::limit()>0 {if let Ok(ui)=ctx.globals().get::<_,rquickjs::Object>("ui") {
+            let target=surface.clone();let owner=bridge.clone();
+            ui.set("uploadTexture",Function::new(ctx.clone(),move |pixels:TypedArray<u8>,w:i32,h:i32,psm:i32|{
+                pixels.as_bytes().map(|bytes|budget_upload_texture(&target,Some(&owner),bytes,w,h,psm,0)).unwrap_or(-1)
+            })?)?;
+            let target=surface.clone();let owner=bridge.clone();
+            ui.set("uploadTextureSampled",Function::new(ctx.clone(),move |pixels:TypedArray<u8>,w:i32,h:i32,psm:i32,sampling:i32|{
+                pixels.as_bytes().map(|bytes|budget_upload_texture(&target,Some(&owner),bytes,w,h,psm,sampling)).unwrap_or(-1)
+            })?)?;
+            let target=surface.clone();let owner=bridge.clone();
+            ui.set("freeTexture",Function::new(ctx.clone(),move |handle:i32|{
+                target.with_ui(|ui|ui.free_texture(handle));owner.borrow_mut().texture_memory.remove(&handle);
+            })?)?;
+        }}
+
         byte_codecs::mount(ctx.clone(), &ns)?;
         html::mount(ctx.clone(), &ns)?;
         html_preview::mount(ctx.clone(), &ns)?;
         xml::mount(ctx.clone(), &ns)?;
         json_projection::mount(ctx.clone(), &ns)?;
         text_wrap::mount(ctx.clone(), &ns, surface.clone())?;
+        byte_bridge::install(&ctx, &ns, bridge.clone())?;
         ns.set("decodeBase64", Function::new(ctx.clone(), decode_base64)?)?;
         ns.set("encodeBase64", Function::new(ctx.clone(), encode_base64)?)?;
         ns.set("decodeUtf8", Function::new(ctx.clone(), decode_utf8)?)?;
@@ -461,9 +575,9 @@ fn mount_pod(
                     None => Ok(None),
                 }
             })?)?;
-            let upload_surface = surface.clone();
+            let upload_surface = surface.clone();let upload_bridge=bridge.clone();
             ns.set("uploadTextureFile", Function::new(ctx.clone(), move |relative: String, width: i32, height: i32, psm: i32| {
-                upload_texture_file(&upload_surface, &root, &relative, width, height, psm)
+                upload_texture_file_budgeted(&upload_surface, &root, &relative, width, height, psm,Some(&upload_bridge))
             })?)?;
         }
         ns.set("fontMetrics", Function::new(ctx.clone(), move |slot: f64| {
@@ -477,6 +591,16 @@ fn mount_pod(
         })?)?;
         let b = bridge.clone();
         ns.set(
+            "takeEvent",
+            Function::new(ctx.clone(), move |ctx| take_pod_event(ctx, &mut b.borrow_mut()))?,
+        )?;
+        let b = bridge.clone();
+        ns.set(
+            "dispatchEvent",
+            Function::new(ctx.clone(), move |ctx, dispatch| dispatch_pod_event(ctx, dispatch, &b))?,
+        )?;
+        let b = bridge.clone();
+        ns.set(
             "takeEvents",
             Function::new(ctx.clone(), move || {
                 let mut b = b.borrow_mut();
@@ -487,10 +611,7 @@ fn mount_pod(
                     let mut results = Vec::new();
                     let mut retained = VecDeque::new();
                     for event in b.events.drain(..) {
-                        if serde_json::from_str::<Value>(&event)
-                            .is_ok_and(|value| matches!(value.get("t").and_then(Value::as_str),
-                                Some("service.result" | "browser.auth.status")))
-                        {
+                        if is_service_event(&event) {
                             results.push(event);
                         } else {
                             retained.push_back(event);
@@ -696,7 +817,11 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
         set_error("capabilities_json must be a JSON string array");
         return std::ptr::null_mut();
     };
-    let guest = match Guest::new() {
+    let guest = match if memory_budget::limit() == 0 {
+        Guest::new()
+    } else {
+        Guest::new_with_alloc(memory_budget::ProcessAllocator::default())
+    } {
         Ok(value) => value,
         Err(error) => {
             set_error(format!("QuickJS create failed: {error}"));
@@ -739,6 +864,8 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
         None => FsModule::with_quota(Storage::Memory, 16 * 1024 * 1024),
     }));
     let bridge = Rc::new(RefCell::new(PodBridge {
+        bytes: byte_bridge::ByteBridge::default(),
+        texture_memory:BTreeMap::new(),
         events: VecDeque::new(),
         service_results_only: false,
         effects: VecDeque::new(),
@@ -791,9 +918,7 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
         pak_eager_hash_micros: 0,
         pak_integrity_mode: 0,
         bundle_hash: 0,
-        draw_words: Vec::new(),
-        draw_hash: 0,
-        previous_draw_hash: u64::MAX,
+        draw: render_snapshot::CommittedDraw::new(),
         accessibility_json: Vec::new(),
         accessibility_hash: None,
         damage_tracker: DamageTracker::new(),
@@ -1343,6 +1468,40 @@ pub extern "C" fn pod_runtime_set_theme(runtime: *mut PodRuntime, theme: *const 
     OK
 }
 
+fn collect_memory_pressure(guest: &Guest, event: &Value, budget_enabled: bool) {
+    if budget_enabled && event.get("t").and_then(Value::as_str) == Some("memory.pressure")
+        && matches!(event.get("level").and_then(Value::as_u64), Some(1..=3))
+    {
+        // Serialized host boundary, never an allocator callback. Reclaim
+        // unreachable cycles before the next service result needs JS space.
+        // Java coalesces pressure notifications; roots and host FIFO stay live.
+        collect_guest_cycles(guest);
+    }
+}
+
+fn collect_guest_cycles(guest: &Guest) {
+    guest.with(|ctx| unsafe {
+        rquickjs::qjs::JS_RunGC(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()));
+    });
+}
+
+fn recover_guest_oom(guest: &Guest, before: usize) -> bool {
+    if memory_budget::oom_count() == before {
+        return false;
+    }
+    // The failing guest turn has unwound. Keep its realm, input state,
+    // committed draw list and queued replies while requesting host reclamation.
+    guest.with(|ctx| {
+        // Preparing native-to-JS arguments can leave an exception pending.
+        if unsafe { rquickjs::qjs::JS_HasException(ctx.as_raw().as_ptr()) } {
+            drop(ctx.catch());
+        }
+    });
+    collect_guest_cycles(guest);
+    set_error("guest allocator exhausted; reclaim and resume");
+    true
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *const c_char) -> i32 {
     let Ok(runtime) = runtime_mut(runtime) else {
@@ -1351,9 +1510,11 @@ pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *cons
     let Some(raw) = cstr(object) else {
         return ERR_ARGUMENT;
     };
-    if raw.len() > 1024 * 1024 || !serde_json::from_str::<Value>(raw).is_ok_and(|v| v.is_object()) {
+    if raw.len() > 1024 * 1024 {
         return ERR_ARGUMENT;
     }
+    let Ok(event) = serde_json::from_str::<Value>(raw) else { return ERR_ARGUMENT; };
+    if !event.is_object() { return ERR_ARGUMENT; }
     let mut bridge = runtime.bridge.borrow_mut();
     if bridge.events.len() >= 256
         || bridge.events.iter().map(String::len).sum::<usize>() + raw.len() > 4 * 1024 * 1024
@@ -1362,6 +1523,8 @@ pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *cons
         return ERR_STATE;
     }
     bridge.events.push_back(raw.to_owned());
+    drop(bridge);
+    collect_memory_pressure(&runtime.guest, &event, memory_budget::limit() > 0);
     OK
 }
 
@@ -1386,14 +1549,26 @@ pub extern "C" fn pod_runtime_pump_services(runtime: *mut PodRuntime) -> i32 {
     // Unlike frame(), this does not tick the UI surface or advance its committed
     // draw snapshot. Hosts call it for lifecycle/IO completion, never as a timer.
     runtime.net.begin_tick();
-    if let Err(error) = runtime.guest.eval(
-        "pod-service-completion",
-        "if (typeof globalThis.__pocketPumpServices === 'function') globalThis.__pocketPumpServices();",
-    ) {
-        set_error(format!("guest service pump failed: {error}"));
-        return ERR_GUEST;
+    let denials = memory_budget::denial_count();
+    let ooms = memory_budget::oom_count();
+    let result = call_service_pump(&runtime.guest);
+    finish_service_pump(&runtime.guest, denials, ooms, result)
+}
+
+fn call_service_pump(guest: &Guest) -> anyhow::Result<()> {
+    let result = guest.with(|ctx| {
+        let pump: rquickjs::Value = ctx.globals().get("__pocketPumpServices").catch(&ctx)
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        if let Some(pump) = pump.as_function() {
+            pump.call::<_, ()>(()).catch(&ctx).map_err(|error| anyhow::anyhow!("{error}"))?;
+        }
+        Ok(())
+    });
+    if result.is_ok() {
+        guest.drain_jobs();
     }
-    OK
+    guest.keep_collection_below_limit();
+    result
 }
 
 /// Opt-in interactive host budget. No ABI struct is enlarged; existing hosts
@@ -1421,9 +1596,10 @@ pub extern "C" fn pod_runtime_pump_jobs(runtime: *mut PodRuntime) -> i32 {
     let Ok(runtime) = runtime_mut(runtime) else { return ERR_ARGUMENT; };
     if !runtime.mounted { return ERR_STATE; }
     let previous = std::mem::replace(&mut runtime.bridge.borrow_mut().service_results_only, true);
+    let ooms = memory_budget::oom_count();
     runtime.guest.drain_jobs();
     runtime.bridge.borrow_mut().service_results_only = previous;
-    OK
+    if recover_guest_oom(&runtime.guest, ooms) { ERR_GUEST_OOM } else { OK }
 }
 
 #[unsafe(no_mangle)]
@@ -1441,18 +1617,26 @@ pub extern "C" fn pod_runtime_pump_service_results(runtime: *mut PodRuntime) -> 
         let mut bridge = runtime.bridge.borrow_mut();
         std::mem::replace(&mut bridge.service_results_only, true)
     };
-    // Keep the mode active through eval's Promise-job drain, without retaining
+    // Keep the mode active through the Promise-job drain, without retaining
     // a RefCell borrow while guest code can call pod.takeEvents().
-    let result = runtime.guest.eval(
-        "pod-service-results",
-        "if (typeof globalThis.__pocketPumpServices === 'function') globalThis.__pocketPumpServices();",
-    );
+    let denials = memory_budget::denial_count();
+    let ooms = memory_budget::oom_count();
+    let result = call_service_pump(&runtime.guest);
     runtime.bridge.borrow_mut().service_results_only = previous_mode;
-    if let Err(error) = result {
-        set_error(format!("guest service result pump failed: {error}"));
-        return ERR_GUEST;
+    finish_service_pump(&runtime.guest, denials, ooms, result)
+}
+
+fn finish_service_pump(guest: &Guest, denials: usize, ooms: usize, result: anyhow::Result<()>) -> i32 {
+    if recover_guest_oom(guest, ooms) {
+        return ERR_GUEST_OOM;
     }
-    OK
+    let Err(error) = result else { return OK };
+    if memory_budget::denial_count() != denials {
+        set_error("memory budget deferred service result delivery");
+        return ERR_SERVICE_DEFERRED;
+    }
+    set_error(format!("guest service pump failed: {error}"));
+    ERR_GUEST
 }
 
 #[unsafe(no_mangle)]
@@ -1511,18 +1695,21 @@ pub extern "C" fn pod_runtime_frame(runtime: *mut PodRuntime, input: *const PodI
     } else {
         input.analog
     };
+    // Keep QuickJS's adaptive foreground threshold. The process ledger
+    // requests collection and cache reclamation when pressure rises.
+    let ooms = memory_budget::oom_count();
     let guest_began = Instant::now();
-    if let Err(error) =
-        runtime
-            .guest
-            .frame_with_touch_hits(input.buttons, analog, &words, &hits[..hit_count])
-    {
-        runtime.guest_micros = guest_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    let result = runtime.guest.frame_with_touch_hits(input.buttons, analog, &words, &hits[..hit_count]);
+    runtime.guest_micros = guest_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+    if recover_guest_oom(&runtime.guest, ooms) {
+        runtime.surface_tick_micros = 0;
+        return ERR_GUEST_OOM;
+    }
+    if let Err(error) = result {
         runtime.surface_tick_micros = 0;
         set_error(format!("guest frame failed: {error}"));
         return ERR_GUEST;
     }
-    runtime.guest_micros = guest_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     let surface_began = Instant::now();
     runtime.surface.tick();
     runtime.surface_tick_micros = surface_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -1550,52 +1737,14 @@ pub extern "C" fn pod_runtime_snapshot(runtime: *mut PodRuntime, out: *mut PodDr
         return ERR_STATE;
     }
     let began = Instant::now();
-    let mut hash = runtime.surface.with_ui(|ui| hash_words(&ui.draw().words));
-    runtime.surface.with_ui(|ui| {
-        // Font-slot replacement is a resource revision even when geometry and
-        // virtual glyph ids do not change. Immutable snapshots must invalidate
-        // the output hash and renderer page identity together.
-        for (slot, version) in ui.font_resource_versions().iter().enumerate() {
-            if *version != 0 {
-                hash = (hash ^ slot as u64).wrapping_mul(0x100000001b3);
-                hash = (hash ^ version).wrapping_mul(0x100000001b3);
-            }
-        }
-        if let Some(handles)=draw_texture_refs::referenced(&ui.draw().words) {
-            // Preparing an unattached line is not a change to the visible scene.
-            // Live/missing tags also invalidate a stale referenced handle at rev 0.
-            for handle in handles {
-                hash=(hash^handle as u32 as u64).wrapping_mul(0x100000001b3);
-                if let Some(revision)=ui.texture_revision(handle) {
-                    hash=(hash^1).wrapping_mul(0x100000001b3);
-                    hash=(hash^revision).wrapping_mul(0x100000001b3);
-                }else{hash=hash.wrapping_mul(0x100000001b3);}
-            }
-        }else {
-            // Empty/unknown lists and auxiliary surfaces retain the complete
-            // registry contract. Never omit dependencies of an unknown format.
-            for slot in 0..ui.texture_slot_count() as u32 {
-                if let Some((handle,revision,_))=ui.texture_at_versioned(slot) {
-                    hash=(hash^handle as u32 as u64).wrapping_mul(0x100000001b3);
-                    hash=(hash^revision).wrapping_mul(0x100000001b3);
-                }
-            }
-        }
-    });
-    if hash != runtime.draw_hash {
-        runtime
-            .surface
-            .with_ui(|ui| runtime.draw_words.clone_from(&ui.draw().words));
-    }
-    runtime.previous_draw_hash = runtime.draw_hash;
-    runtime.draw_hash = hash;
+    let changed = runtime.surface.with_ui(|ui| runtime.draw.commit(ui));
     unsafe {
         *out = PodDrawList {
-            words: runtime.draw_words.as_ptr(),
-            word_count: runtime.draw_words.len(),
-            content_hash: hash,
+            words: runtime.draw.words.as_ptr(),
+            word_count: runtime.draw.words.len(),
+            content_hash: runtime.draw.hash,
             frame_number: runtime.frame_number,
-            changed: i32::from(hash != runtime.previous_draw_hash),
+            changed: i32::from(changed),
         };
     }
     runtime.snapshot_micros = began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -1638,7 +1787,7 @@ pub extern "C" fn pod_runtime_render_rgba(
     }
     let framebuffer = unsafe { slice::from_raw_parts_mut(pixels, length) };
     runtime.surface.with_ui(|ui| {
-        pocketjs_core::raster::render_scaled(ui, &runtime.draw_words, framebuffer, scale)
+        pocketjs_core::raster::render_scaled(ui, &runtime.draw.words, framebuffer, scale)
     });
     runtime.damage_tracker.invalidate();
     OK
@@ -1682,7 +1831,7 @@ pub extern "C" fn pod_runtime_render_rgba_incremental(
     let result = runtime.surface.with_ui(|ui| {
         pocketjs_core::raster::render_scaled_incremental(
             ui,
-            &runtime.draw_words,
+            &runtime.draw.words,
             framebuffer,
             scale,
             &mut runtime.damage_tracker,
@@ -1691,7 +1840,7 @@ pub extern "C" fn pod_runtime_render_rgba_incremental(
     });
     if result.is_err() {
         runtime.surface.with_ui(|ui| {
-            pocketjs_core::raster::render_scaled(ui, &runtime.draw_words, framebuffer, scale)
+            pocketjs_core::raster::render_scaled(ui, &runtime.draw.words, framebuffer, scale)
         });
         runtime.damage_tracker.invalidate();
     }
@@ -1732,7 +1881,7 @@ pub extern "C" fn pod_runtime_render_rgba_transparent_incremental(
     let result = runtime.surface.with_ui(|ui| {
         pocketjs_core::raster::render_scaled_transparent_incremental(
             ui,
-            &runtime.draw_words,
+            &runtime.draw.words,
             framebuffer,
             scale,
             &mut runtime.damage_tracker,
@@ -1743,7 +1892,7 @@ pub extern "C" fn pod_runtime_render_rgba_transparent_incremental(
         runtime.surface.with_ui(|ui| {
             pocketjs_core::raster::render_scaled_transparent(
                 ui,
-                &runtime.draw_words,
+                &runtime.draw.words,
                 framebuffer,
                 scale,
             )
@@ -1782,6 +1931,7 @@ pub extern "C" fn pod_runtime_update_rgba(runtime: *mut PodRuntime, handle: i32,
 pub extern "C" fn pod_runtime_free_texture(runtime: *mut PodRuntime, handle: i32) -> i32 {
     let Ok(runtime) = runtime_mut(runtime) else { return ERR_ARGUMENT; };
     runtime.surface.with_ui(|ui| ui.free_texture(handle));
+    runtime.bridge.borrow_mut().texture_memory.remove(&handle);
     OK
 }
 
@@ -1970,7 +2120,7 @@ impl PodRuntime {
                 "seedBytes":seeds, "lastPinnedCellBytes":self.last_glyph.as_ref().map_or(0,|v|v.len()),
                 "hits":glyph.hits, "misses":glyph.misses},
             "runtime": {"pakMappedBytes":self.mapped_pak.map_or(0,|v|v.len()),
-                "drawCapacityBytes":self.draw_words.capacity()*4,
+                "drawCapacityBytes":self.draw.words.capacity()*4,
                 "accessibilityCapacityBytes":self.accessibility_json.capacity(),
                 "events":bridge.events.len(), "effects":bridge.effects.len(),
                 "eventBytes":bridge.events.iter().map(|v|v.len()).sum::<usize>(),
@@ -3174,6 +3324,12 @@ mod tests {
             globalThis.frame = () => {};
             const handle = pod.uploadTextureFile('text/line-mounted_1.rgba', 2, 2, 3);
             if (!Number.isInteger(handle) || handle < 0) throw new Error('native file upload failed');
+            if (pod.textureAllocationBytes(handle) !== 16) throw new Error('incorrect texture backing size');
+            if (pod.textureAllocationBytes(-1) != null) throw new Error('allocation for a missing texture');
+            const wide = ui.uploadTexture(new Uint8Array(512 * 128 * 4), 512, 128, 3);
+            if (pod.textureAllocationBytes(wide) !== 262144) throw new Error('incorrect rectangular texture backing size');
+            ui.freeTexture(wide);
+            if (pod.textureAllocationBytes(wide) != null) throw new Error('allocation for a freed texture');
             pod.emit(JSON.stringify({handle}));
         "#;
         validate(runtime, "android-watch", b"pak", source, &[]);
@@ -3184,6 +3340,7 @@ mod tests {
             unsafe { CStr::from_ptr(pod_runtime_last_error()) }.to_string_lossy()
         );
         assert!(!texture.exists());
+        assert!(unsafe { &*runtime }.bridge.borrow().texture_memory.is_empty(),"legacy file uploads must not retain zero-byte budget tokens");
         let effect: Value =
             serde_json::from_str(cstr(pod_runtime_poll_effect(runtime)).unwrap()).unwrap();
         let handle = effect["handle"].as_i64().unwrap() as i32;
@@ -3193,12 +3350,41 @@ mod tests {
                 .with_ui(|ui| ui.texture(handle).map(|value| value.pixels.to_vec())),
             Some(pixels.to_vec())
         );
+        // Exercise host-side release of an ownership token as well as the
+        // guest freeTexture wrapper. Snapshots, when present, keep their Arc.
+        let owner=std::sync::Arc::new(memory_budget::Lease::reserve(1,pixels.len()).unwrap());
+        let released=std::sync::Arc::downgrade(&owner);
+        unsafe { &*runtime }.bridge.borrow_mut().texture_memory.insert(handle,owner);
         assert_eq!(pod_runtime_free_texture(runtime, handle), OK);
+        assert!(released.upgrade().is_none(),"host release must drop the final unpinned budget token");
         assert!(unsafe { &*runtime }
             .surface
             .with_ui(|ui| ui.texture(handle).is_none()));
         pod_runtime_destroy(runtime);
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn process_pressure_collects_cycles_without_discarding_guest_roots() {
+        let guest = Guest::new().unwrap();
+        guest.with(|ctx| unsafe {
+            rquickjs::qjs::JS_SetGCThreshold(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), usize::MAX as _);
+        });
+        guest.eval("cycles", "globalThis.keep={value:42};for(let i=0;i<2000;i++){let cycle={payload:'x'.repeat(1024)};cycle.self=cycle;}").unwrap();
+        let before = guest.memory_usage().memory_used_size;
+        for (enabled, event) in [
+            (false, json!({"t":"memory.pressure","level":2})),
+            (true, json!({"t":"memory.pressure","level":0})),
+            (true, json!({"t":"memory.pressure","level":4})),
+            (true, json!({"t":"memory.pressure","level":"2"})),
+            (true, json!({"t":"other","level":2})),
+        ] {
+            collect_memory_pressure(&guest, &event, enabled);
+            assert_eq!(guest.memory_usage().memory_used_size, before);
+        }
+        collect_memory_pressure(&guest, &json!({"t":"memory.pressure","level":2}), true);
+        assert!(guest.memory_usage().memory_used_size < before / 2);
+        guest.eval("root", "if(keep.value!==42)throw Error('lost root');").unwrap();
     }
 
     #[test]
@@ -3296,6 +3482,67 @@ mod tests {
             assert_eq!(pod_runtime_free_texture(runtime, handle), OK);
         }
         pod_runtime_destroy(runtime);
+    }
+
+    #[test]
+    fn snapshot_hash_matches_the_committed_inspector_overlay() {
+        let target = CString::new("android-watch").unwrap();
+        let caps = CString::new("[]").unwrap();
+        let runtime = pod_runtime_create(&valid_config(&target, &caps));
+        let source = b"globalThis.frame = () => {}";
+        validate(runtime, "android-watch", b"pak", source, &[]);
+        assert_eq!(pod_runtime_eval_bundle(runtime, source.as_ptr(), source.len(), std::ptr::null()), OK);
+        let node = runtime_mut(runtime).unwrap().surface.with_ui(|ui| {
+            let node = ui.create_node(spec::NodeType::View as u8);
+            ui.set_prop(node, spec::prop::WIDTH, 30.0);
+            ui.set_prop(node, spec::prop::HEIGHT, 30.0);
+            ui.insert_before(spec::ROOT_ID, node, 0);
+            ui.debug_inspect(node);
+            node
+        });
+        let mut draw = std::mem::MaybeUninit::<PodDrawList>::uninit();
+        assert_eq!(pod_runtime_snapshot(runtime, draw.as_mut_ptr()), OK);
+        runtime_mut(runtime).unwrap().surface.with_ui(|ui| {
+            ui.set_prop(node, spec::prop::TRANSLATE_Y, 60.0);
+        });
+        assert_eq!(pod_runtime_snapshot(runtime, draw.as_mut_ptr()), OK);
+        let draw = unsafe { draw.assume_init() };
+        let words = unsafe { slice::from_raw_parts(draw.words, draw.word_count) };
+        assert!(!words.is_empty());
+        assert_eq!(draw.content_hash, hash_words(words));
+        pod_runtime_destroy(runtime);
+    }
+
+    #[test]
+    fn renderer_pins_share_committed_draw_words_across_subsequent_frames() {
+        use crate::render_snapshot::*;
+        let target = CString::new("android-watch").unwrap();
+        let caps = CString::new("[]").unwrap();
+        let runtime = pod_runtime_create(&valid_config(&target, &caps));
+        let source = b"globalThis.frame = () => {}";
+        validate(runtime, "android-watch", b"pak", source, &[]);
+        assert_eq!(pod_runtime_eval_bundle(runtime, source.as_ptr(), source.len(), std::ptr::null()), OK);
+        let paint = |color| runtime_mut(runtime).unwrap().surface.with_ui(|ui| {
+            ui.set_prop(spec::ROOT_ID, spec::prop::BG_COLOR, color);
+        });
+        paint(0xff112233u32 as f64);
+        let mut out = std::mem::MaybeUninit::<PodDrawList>::uninit();
+        assert_eq!(pod_runtime_snapshot(runtime, out.as_mut_ptr()), OK);
+        let committed = unsafe { out.assume_init_read() };
+        let original = unsafe { slice::from_raw_parts(committed.words, committed.word_count) }.to_vec();
+        assert!(!original.is_empty());
+        let pinned = pod_runtime_pin_snapshot(runtime);
+        assert_eq!(unsafe { pod_render_snapshot_draw_list(pinned, out.as_mut_ptr()) }, OK);
+        let first = unsafe { out.assume_init_read() };
+        assert_eq!(first.words, committed.words);
+        paint(0xffccbbaau32 as f64);
+        assert_eq!(pod_runtime_snapshot(runtime, out.as_mut_ptr()), OK);
+        let newer = unsafe { out.assume_init() };
+        assert_ne!(newer.content_hash, first.content_hash);
+        assert_eq!(unsafe { slice::from_raw_parts(first.words, first.word_count) }, original);
+        pod_runtime_destroy(runtime);
+        assert_eq!(unsafe { slice::from_raw_parts(first.words, first.word_count) }, original);
+        unsafe { pod_render_snapshot_destroy(pinned) };
     }
 
     #[test]
@@ -3777,6 +4024,38 @@ mod tests {
     }
 
     #[test]
+    fn service_result_survives_guest_allocation_denial_before_delivery() {
+        let target = CString::new("android-watch").unwrap();
+        let caps = CString::new("[]").unwrap();
+        let runtime = pod_runtime_create(&valid_config(&target, &caps));
+        let source = br#"
+            globalThis.frame = () => {};
+            globalThis.readResult = () => pod.takeEvent
+                ? pod.takeEvent()
+                : JSON.parse(pod.takeEvents() || '[]')[0];
+        "#;
+        validate(runtime, "android-watch", b"pak", source, &[]);
+        assert_eq!(pod_runtime_eval_bundle(runtime, source.as_ptr(), source.len(), std::ptr::null()), OK);
+        let payload = CString::new(json!({"t":"service.result","id":41,"ok":true,"value":"x".repeat(96*1024)}).to_string()).unwrap();
+        assert_eq!(pod_runtime_post_event(runtime, payload.as_ptr()), OK);
+        let owner = runtime_mut(runtime).unwrap();
+        let ceiling = owner.guest.memory_usage().malloc_size as usize + 4096;
+        owner.guest.with(|ctx| {
+            let read: Function = ctx.globals().get("readResult").unwrap();
+            unsafe { rquickjs::qjs::JS_SetMemoryLimit(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), ceiling as _) };
+            let denied = read.call::<_, rquickjs::Value>(()).is_err();
+            let _ = ctx.catch();
+            unsafe { rquickjs::qjs::JS_SetMemoryLimit(rquickjs::qjs::JS_GetRuntime(ctx.as_raw().as_ptr()), usize::MAX as _) };
+            assert!(denied);
+            assert_eq!(owner.bridge.borrow().events.len(), 1, "denied delivery consumes the host reply");
+            let event: rquickjs::Object = read.call(()).unwrap();
+            assert_eq!(event.get::<_, u32>("id").unwrap(), 41);
+            assert!(read.call::<_, rquickjs::Value>(()).unwrap().is_undefined());
+        });
+        pod_runtime_destroy(runtime);
+    }
+
+    #[test]
     fn service_results_pump_retains_other_events_through_promise_jobs_until_frame() {
         assert_eq!(pod_runtime_pump_service_results(std::ptr::null_mut()), ERR_ARGUMENT);
         let target = CString::new("android-watch").unwrap();
@@ -3922,7 +4201,7 @@ mod tests {
         assert_eq!(pod_runtime_snapshot(runtime, &mut draw), OK);
         let (frame_number, draw_words, draw_hash, semantics) = {
             let state = runtime_mut(runtime).unwrap();
-            (state.frame_number, state.draw_words.clone(), state.draw_hash,
+            (state.frame_number, state.draw.words.clone(), state.draw.hash,
                 state.surface.with_ui(|ui| ui.current_accessibility().clone()))
         };
         assert_eq!(semantics.nodes[0].label, "Before");
@@ -3934,8 +4213,8 @@ mod tests {
             assert_eq!(pod_runtime_pump_service_results(runtime), OK);
             let state = runtime_mut(runtime).unwrap();
             assert_eq!(state.frame_number, frame_number);
-            assert_eq!(state.draw_words, draw_words);
-            assert_eq!(state.draw_hash, draw_hash);
+            assert_eq!(state.draw.words, draw_words);
+            assert_eq!(state.draw.hash, draw_hash);
             state.surface.with_ui(|ui| assert_eq!(ui.current_accessibility(), &semantics));
         }
         assert_eq!(effect(), json!({"t":"chain.done"}));
@@ -4081,8 +4360,8 @@ mod tests {
         let handle=pod_runtime_upload_rgba(runtime,original.as_ptr(),4,1,1);
         assert!(handle>=0);
         // Texture quad with native sampling; matches the reference CPU renderer.
-        runtime_mut(runtime).unwrap().draw_words=vec![4,handle as u32,0,1|(1<<16),0,0,1f32.to_bits(),1f32.to_bits(),0xffffffff];
-        runtime_mut(runtime).unwrap().draw_hash=123;
+        runtime_mut(runtime).unwrap().draw.words=std::sync::Arc::new(vec![4,handle as u32,0,1|(1<<16),0,0,1f32.to_bits(),1f32.to_bits(),0xffffffff]);
+        runtime_mut(runtime).unwrap().draw.hash=123;
         let bytes=(pod_runtime_logical_width(runtime)*pod_runtime_logical_height(runtime)*4) as usize;
         let mut reference=vec![0;bytes];
         assert_eq!(pod_runtime_render_rgba_transparent_incremental(runtime,1,reference.as_mut_ptr(),bytes),OK);

@@ -7,6 +7,8 @@ import android.util.Base64;
 
 import org.json.JSONObject;
 
+import java.nio.channels.FileChannel;
+import java.nio.file.StandardOpenOption;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -60,14 +62,14 @@ public final class PodDeviceServices implements AutoCloseable {
     private final PodSecureLease secureLeases;
     private final SecureStoreMemory.State secureMemory;
     private final SecureRandom random = new SecureRandom();
-    private boolean closed;
+    private volatile boolean closed;
     private final java.util.Map<String,SealedGzipSession> sealedGzip = new java.util.HashMap<>();
     private DeviceServiceTrace secureTrace=new DeviceServiceTrace(false,line->{});
     synchronized void enableServiceTrace(boolean enabled){secureTrace=new DeviceServiceTrace(enabled,line->android.util.Log.i("PodJSService",line));}
     boolean hasWarmSecureStore(){return secureMemory.snapshot!=null;}
     private long nextTextReader;
-    private final java.util.Map<String,java.io.BufferedReader> textReaders = new java.util.HashMap<>();
-    private final java.util.Set<File> temporaryFiles = new java.util.HashSet<>();
+    private final java.util.Map<String,Utf8TextReader> textReaders = new java.util.HashMap<>();
+    private final java.util.Set<File> temporaryFiles = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     public PodDeviceServices(Context context) {
         this(serviceFiles(context), null);
@@ -134,6 +136,8 @@ public final class PodDeviceServices implements AutoCloseable {
             case "log.append": return new JSONObject().put("bytes",PodAppendLog.append(safeFile(required(args,"path")),required(args,"text"),args.optInt("maxBytes",5*1024*1024)));
             case "file.write": return fileWrite(args);
             case "file.publishBytes": return filePublishBytes(args);
+            case "file.publishUtf8": return filePublishUtf8(args);
+            case "file.syncDirectory": return fileSyncDirectory(args);
             case "file.hash": return fileHash(args);
             case "uri.parse": return uriParse(args);
             case "file.htmlText": return fileHtmlText(args);
@@ -141,9 +145,11 @@ public final class PodDeviceServices implements AutoCloseable {
             case "file.gzipBytes": return fileGzipBytes(args);
             case "file.gunzip": return fileTranscode(args, true);
             case "file.openText": return fileOpenText(args);
+            case "file.projectJson": return fileProjectJson(args);
             case "file.readTextChunk": return fileReadTextChunk(args);
             case "file.closeText": return fileCloseText(args);
             case "file.createTemp": return fileCreateTemp(args);
+            case "file.scratch": return fileScratch(args);
             case "file.commit": return fileCommit(args);
             case "file.compose": return fileCompose(args);
             case "file.list": return fileList(args);
@@ -160,7 +166,7 @@ public final class PodDeviceServices implements AutoCloseable {
         // Secrets belong to the process, not to a foreground view/worker window.
         closed = true;
         secureLeases.close();
-        for (File file : temporaryFiles) file.delete();
+        for (File file : temporaryFiles) { file.delete(); PodScratchFiles.release(file.toPath()); }
         temporaryFiles.clear();
         for (java.io.Reader reader : textReaders.values()) try { reader.close(); } catch (IOException ignored) { }
         textReaders.clear();
@@ -172,7 +178,7 @@ public final class PodDeviceServices implements AutoCloseable {
     synchronized void discardTemporary(JSONObject value) {
         try {
             File file = safeFile(value.getString("path"));
-            if (temporaryFiles.remove(file)) file.delete();
+            if (temporaryFiles.remove(file)) { file.delete(); PodScratchFiles.release(file.toPath()); }
         } catch (Exception ignored) { }
     }
 
@@ -537,6 +543,7 @@ public final class PodDeviceServices implements AutoCloseable {
         JSONObject temporary=fileCreateTemp(new JSONObject().put("directory","cloud-crypto"));
         try{
             File target=safeFile(temporary.getString("path"));int total=0;
+            MessageDigest digest=MessageDigest.getInstance("SHA-256");
             try(FileOutputStream output=new FileOutputStream(target)){
                 for(int i=0;i<parts.length();i++){
                     if(Thread.currentThread().isInterrupted()||args.has("deadlineMs")&&System.currentTimeMillis()>=args.getLong("deadlineMs"))throw new IOException("cloud_sync_deadline_exceeded");
@@ -545,11 +552,11 @@ public final class PodDeviceServices implements AutoCloseable {
                     try{File source=safeFile(required(part,"path"));if(!source.isFile()||source.length()!=size+28)throw new IOException("invalid_part");
                         plain=LocalPlaintextPart.read(source,decode(part,"aadBase64"),size,key,args.optBoolean("plaintext",false));
                     }catch(Exception invalid){throw new IOException("sealed_part_invalid_"+i);}
-                    try{output.write(plain);total+=plain.length;}finally{Arrays.fill(plain,(byte)0);}
+                    try{output.write(plain);digest.update(plain);total+=plain.length;}finally{Arrays.fill(plain,(byte)0);}
                 }
                 if(total!=length)throw new IOException("invalid_sealed_parts");
             }
-            return hashFile(target).put("path",temporary.getString("path"));
+            return new JSONObject().put("size",total).put("sha256",hexDigest(digest.digest())).put("path",temporary.getString("path"));
         }catch(Exception error){discardTemporary(temporary);throw error;}finally{Arrays.fill(key,(byte)0);}
     }
     private void closeSealedGzip(String id) throws IOException {
@@ -581,11 +588,7 @@ public final class PodDeviceServices implements AutoCloseable {
             }
             SealedGzipSession.Step step=stream.next(offset,deadline,(at,bytes)->{
                 File target=safeFile(prefix+at+".bin");File parent=target.getParentFile();if(!parent.isDirectory()&&!parent.mkdirs())throw new IOException("parent_unavailable");
-                // Every piece has its own fsynced temporary and atomic publish.
-                JSONObject temp=fileCreateTemp(new JSONObject().put("directory",root.toPath().relativize(parent.toPath()).toString()));
-                try{File staged=safeFile(temp.getString("path"));atomicWrite(staged,bytes);JSONObject hash=hashFile(staged);
-                    fileCommit(new JSONObject().put("path",temp.getString("path")).put("target",prefix+at+".bin").put("expectedSize",bytes.length).put("expectedSha256",hash.getString("sha256")));
-                }finally{discardTemporary(temp);}
+                publishOwnedBytes(target,prefix+at+".bin",bytes,sha256(bytes),true,deadline);
             });
             JSONObject result=new JSONObject().put("offset",step.offset).put("bytes",step.bytes).put("done",step.done);
             if(step.done){result.put("sha256",step.sha256);closeSealedGzip(prefix);}return result;
@@ -671,13 +674,17 @@ public final class PodDeviceServices implements AutoCloseable {
         try (FileInputStream in = new FileInputStream(f)) { if (offset > 0 && in.skip(offset) != offset) throw new IOException("seek_failed"); n = in.read(out); }
         if (n < 0) n = 0;
         JSONObject result = new JSONObject().put("offset", offset).put("size", f.length()).put("bytesRead", n).put("eof", offset + n >= f.length());
+        if(a.optBoolean("_podByteMode"))return PodBytePayload.output(a,result,n==out.length?out:Arrays.copyOf(out,n));
         String encoding = a.optString("encoding", "base64");
         if ("utf8".equals(encoding)) return result.put("text", new String(out, 0, n, StandardCharsets.UTF_8));
         if (!"base64".equals(encoding)) throw new IllegalArgumentException("invalid_encoding");
         return result.put("dataBase64", enc(Arrays.copyOf(out, n)));
     }
     private JSONObject fileWrite(JSONObject a) throws Exception {
-        File f = safeFile(required(a, "path")); byte[] data = decode(a, "dataBase64"); if (data.length > MAX_CHUNK_BYTES) throw new IllegalArgumentException("chunk_too_large");
+        return FileCommitGuard.locked(root,safeFile(required(a,"path")),()->fileWriteLocked(a));
+    }
+    private JSONObject fileWriteLocked(JSONObject a) throws Exception {
+        File f = safeFile(required(a, "path")); byte[] data = a.optBoolean("_podByteMode")?PodBytePayload.input(a):decode(a, "dataBase64"); if (data.length > MAX_CHUNK_BYTES) throw new IllegalArgumentException("chunk_too_large");
         File parent = f.getParentFile(); if (!parent.exists() && !parent.mkdirs()) throw new IOException("parent_unavailable");
         if (a.optBoolean("append", false)) {
             if (a.has("atomicReplace") && a.getBoolean("atomicReplace")) throw new IllegalArgumentException("append_cannot_replace");
@@ -688,31 +695,87 @@ public final class PodDeviceServices implements AutoCloseable {
         else try (FileOutputStream out = new FileOutputStream(f)) { out.write(data); out.getFD().sync(); }
         return new JSONObject().put("size", f.length());
     }
+    /** One REPORT decoder owns both text and its error provenance. Incomplete
+     * byte sequences remain in bytes until the next read (or actual EOF).
+     * Error marks travel with inserted characters, never with literal U+FFFD. */
+    private static final class Utf8TextReader extends java.io.Reader {
+        private final FileInputStream input;
+        private final boolean strict;
+        private final java.nio.charset.CharsetDecoder decoder=StandardCharsets.UTF_8.newDecoder()
+            .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+            .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT);
+        private final java.nio.ByteBuffer bytes=java.nio.ByteBuffer.allocate(8192);
+        private final java.nio.CharBuffer chars=java.nio.CharBuffer.allocate(8192);
+        private final java.util.BitSet errors=new java.util.BitSet(8192);
+        private boolean ended,finished,invalid,closed;
+        Utf8TextReader(File file,boolean strict)throws IOException {
+            this.input=new FileInputStream(file);this.strict=strict;bytes.limit(0);chars.limit(0);
+        }
+        private void fill()throws IOException {
+            chars.clear();errors.clear();
+            while(!finished){
+                java.nio.charset.CoderResult result=decoder.decode(bytes,chars,ended);
+                if(result.isError()){
+                    if(strict)result.throwException();
+                    if(!chars.hasRemaining())break;
+                    errors.set(chars.position());chars.put('\ufffd');
+                    bytes.position(bytes.position()+result.length());
+                }else if(result.isOverflow())break;
+                else if(ended){decoder.flush(chars);finished=true;break;}
+                else{
+                    bytes.compact();int at=bytes.position();
+                    int count=input.read(bytes.array(),at,bytes.remaining());
+                    if(count<0)ended=true;else bytes.position(at+count);
+                    bytes.flip();
+                }
+            }
+            chars.flip();
+        }
+        @Override public int read(char[] target,int offset,int length)throws IOException {
+            if(closed)throw new IOException("text_reader_closed");
+            if(offset<0||length<0||offset>target.length-length)throw new IndexOutOfBoundsException();
+            if(length==0)return 0;
+            int total=0;
+            while(total<length){
+                if(!chars.hasRemaining())fill();
+                if(!chars.hasRemaining())break;
+                int start=chars.position(),count=Math.min(length-total,chars.remaining()),bad=errors.nextSetBit(start);
+                if(bad>=0&&bad<start+count)invalid=true;
+                chars.get(target,offset+total,count);total+=count;
+            }
+            return total==0?-1:total;
+        }
+        boolean takeInvalidUtf8(){boolean value=invalid;invalid=false;return value;}
+        @Override public void close()throws IOException {closed=true;input.close();}
+    }
     private JSONObject fileOpenText(JSONObject a) throws Exception {
         if (textReaders.size() >= 8) throw new IllegalStateException("too_many_text_readers");
         File file = safeFile(required(a,"path"));
         if (!file.isFile()) throw new IOException("file_not_found");
         String id = "text-" + (++nextTextReader);
-        java.nio.charset.CharsetDecoder decoder=StandardCharsets.UTF_8.newDecoder();
-        java.nio.charset.CodingErrorAction errors=a.optBoolean("strictUtf8",false)?java.nio.charset.CodingErrorAction.REPORT:java.nio.charset.CodingErrorAction.REPLACE;
-        decoder.onMalformedInput(errors).onUnmappableCharacter(errors);
-        textReaders.put(id,new java.io.BufferedReader(new java.io.InputStreamReader(new FileInputStream(file),decoder)));
+        textReaders.put(id,new Utf8TextReader(file,a.optBoolean("strictUtf8",false)));
         return new JSONObject().put("id",id);
     }
     private JSONObject fileReadTextChunk(JSONObject a) throws Exception {
         String id = required(a,"id");
-        java.io.BufferedReader reader = textReaders.get(id);
+        Utf8TextReader reader = textReaders.get(id);
         if (reader == null) throw new IllegalArgumentException("unknown_text_reader");
         long requested = a.has("maxChars") ? exactFileSize(a,"maxChars") : 16384;
         if (requested < 1 || requested > 32768) throw new IllegalArgumentException("invalid_max_chars");
         int max=(int)requested;
-        char[] buffer = new char[max+1];int count = reader.read(buffer,0,max);
-        if (count < 0) { reader.close();textReaders.remove(id);return new JSONObject().put("text","").put("eof",true); }
-        // InputStreamReader produces valid pairs; keep a pair in one bridge reply.
-        if (count > 0 && Character.isHighSurrogate(buffer[count-1])) {
-            int next = reader.read();if (next >= 0) buffer[count++]=(char)next;
+        try {
+            char[] buffer = new char[max+1];int count = reader.read(buffer,0,max);
+            if (count < 0) { textReaders.remove(id);reader.close();return new JSONObject().put("text","").put("eof",true).put("invalidUtf8",reader.takeInvalidUtf8()); }
+            // Keep a Unicode pair in one bridge reply, including maxChars=1.
+            if (count > 0 && Character.isHighSurrogate(buffer[count-1])) {
+                int next = reader.read();if (next >= 0) buffer[count++]=(char)next;
+            }
+            return new JSONObject().put("text",new String(buffer,0,count)).put("eof",false).put("invalidUtf8",reader.takeInvalidUtf8());
+        } catch (Exception error) {
+            textReaders.remove(id);
+            try { reader.close(); } catch (IOException closing) { error.addSuppressed(closing); }
+            throw error;
         }
-        return new JSONObject().put("text",new String(buffer,0,count)).put("eof",false);
     }
     private JSONObject fileCloseText(JSONObject a) throws Exception {
         java.io.Reader reader = textReaders.remove(required(a,"id"));
@@ -802,9 +865,56 @@ public final class PodDeviceServices implements AutoCloseable {
         if (temporaryFiles.size() >= 8) throw new IllegalStateException("too_many_temporary_files");
         File directory = safeFile(required(a, "directory"));
         if (!directory.isDirectory() && !directory.mkdirs()) throw new IOException("parent_unavailable");
-        File file = Files.createTempFile(directory.toPath(), ".pod-write-", ".part").toFile();
+        File file = PodScratchFiles.create(directory.toPath(), ".pod-write-", ".part").toFile();
         temporaryFiles.add(file);
         return new JSONObject().put("path", root.toPath().relativize(file.toPath()).toString());
+    }
+    JSONObject copyFileRanges(JSONObject args, android.os.CancellationSignal cancel,
+                              PodFileProgress progress) throws Exception {
+        return copyFileRanges(args, cancel, PodSyncGuestFiles::open, progress);
+    }
+
+    JSONObject copyFileRanges(JSONObject args, android.os.CancellationSignal cancel,
+                              PodFileRanges.RangeOpen source, PodFileProgress progress) throws Exception {
+        if (closed) throw new IllegalStateException("service_closed");
+        String relative = args.optString("target", "");
+        if (relative.isEmpty()) return PodFileRanges.execute(root, args, cancel, source, progress);
+        File target = safeFile(relative);
+        if (!root.toPath().resolve(relative).equals(target.toPath())) throw new SecurityException("file_target_not_owned");
+        return FileCommitGuard.locked(root, target, () -> {
+            if (closed || !temporaryFiles.contains(target)) throw new SecurityException("file_target_not_owned");
+            return PodFileRanges.execute(root, args, cancel, source, progress);
+        });
+    }
+
+    synchronized JSONObject executeTrackedFile(String method, JSONObject args, android.os.CancellationSignal cancel,
+                                               PodFileProgress progress) throws Exception {
+        if (closed) throw new IllegalStateException("service_closed");
+        if ("file.hash".equals(method)) return hashFile(safeFile(required(args,"path")), cancel, progress);
+        return FileCommitGuard.locked(root,safeFile(required(args,"path")),safeFile(required(args,"target")),
+            () -> fileCommitLocked(args,cancel,progress));
+    }
+
+    JSONObject spoolStream(PodByteStreamServices streams, JSONObject args, android.os.CancellationSignal cancellation) throws Exception {
+        final JSONObject temporary;
+        synchronized(this){
+            if(closed)throw new IOException("File service closed");
+            temporary=fileCreateTemp(new JSONObject().put("directory","sync-frame"));
+        }
+        boolean published=false;
+        try {
+            final JSONObject result;
+            try (java.io.OutputStream output=Files.newOutputStream(safeFile(temporary.getString("path")).toPath(),
+                    java.nio.file.StandardOpenOption.WRITE,java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
+                result=streams.execute("stream.spool",args,cancellation,output);
+            }
+            cancellation.throwIfCanceled();
+            result.put("path",temporary.getString("path"));
+            published=true;
+            return result;
+        } finally {
+            if(!published)discardTemporary(temporary);
+        }
     }
     /** Hash files on the host with bounded memory; file contents never cross the bridge. */
     private JSONObject fileHash(JSONObject a) throws Exception {
@@ -812,11 +922,23 @@ public final class PodDeviceServices implements AutoCloseable {
         return hashFile(source);
     }
     private static JSONObject hashFile(File source) throws Exception {
+        return hashFile(source, null, ignored -> {});
+    }
+    private static JSONObject hashFile(File source, android.os.CancellationSignal cancel,
+                                       java.util.function.LongConsumer progress) throws Exception {
         if (!source.isFile()) throw new IOException("file_not_found");
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         long size = 0; byte[] chunk = new byte[65536];
         try (FileInputStream input = new FileInputStream(source)) {
-            int count; while ((count = input.read(chunk)) != -1) { digest.update(chunk, 0, count); size += count; }
+            int count;
+            while (true) {
+                if (cancel != null) cancel.throwIfCanceled();
+                count = input.read(chunk);
+                if (count < 0) break;
+                digest.update(chunk, 0, count);
+                size += count;
+                progress.accept(count);
+            }
         }
         return new JSONObject().put("size", size).put("sha256", hexDigest(digest.digest()));
     }
@@ -844,42 +966,96 @@ public final class PodDeviceServices implements AutoCloseable {
                 }
             }finally{Arrays.fill(buffer,(byte)0);}
             if(total!=expected)throw new IOException("file_compose_size_mismatch");
-            return fileCommit(new JSONObject().put("path",temp.getString("path")).put("target",a.getString("target")).put("expectedSize",expected).put("expectedSha256",expectedHash));
+            return fileCommit(new JSONObject().put("path",temp.getString("path")).put("target",a.getString("target")).put("expectedSize",expected).put("expectedSha256",expectedHash).put("syncDirectory",a.optBoolean("syncDirectory")));
         }finally{discardTemporary(temp);}
     }
     /** One bounded transfer, verified before atomic publication. Safe to retry
      * after a lost reply: an existing target must match the requested digest. */
     private JSONObject filePublishBytes(JSONObject a)throws Exception {
-        if(Thread.currentThread().isInterrupted()||a.has("deadlineMs")&&System.currentTimeMillis()>=a.getLong("deadlineMs"))throw new IOException("cloud_sync_deadline_exceeded");
+        checkFileDeadline(a.optLong("deadlineMs",Long.MAX_VALUE));
         File target=safeFile(required(a,"target"));long size=exactFileSize(a,"expectedSize");
         String digest=required(a,"expectedSha256");
         if(size>MAX_CHUNK_BYTES||!digest.matches("[a-f0-9]{64}"))throw new IllegalArgumentException("invalid_file_publication");
-        byte[] bytes=decode(a,"dataBase64");
-        if(bytes.length!=size||!hexDigest(MessageDigest.getInstance("SHA-256").digest(bytes)).equals(digest))throw new IOException("commit_checksum_mismatch");
-        boolean reused=target.isFile()&&target.length()==size&&hashFile(target).getString("sha256").equals(digest);
-        if(reused)return new JSONObject().put("path",a.getString("target")).put("size",size).put("sha256",digest).put("reused",true);
-        String directory=root.toPath().relativize(target.getParentFile().toPath()).toString();
-        JSONObject temp=fileCreateTemp(new JSONObject().put("directory",directory.isEmpty()?"publish":directory));
-        try{try(FileOutputStream out=new FileOutputStream(safeFile(temp.getString("path")))){out.write(bytes);}
-            return fileCommit(new JSONObject().put("path",temp.getString("path")).put("target",a.getString("target")).put("expectedSize",size).put("expectedSha256",digest));
-        }finally{discardTemporary(temp);}
+        byte[] bytes=a.optBoolean("_podByteMode")?PodBytePayload.input(a):decode(a,"dataBase64");
+        if(bytes.length!=size||!sha256(bytes).equals(digest))throw new IOException("commit_checksum_mismatch");
+        return publishOwnedBytes(target,a.getString("target"),bytes,digest,a.optBoolean("syncDirectory"),a.optLong("deadlineMs",Long.MAX_VALUE));
+    }
+    private JSONObject filePublishUtf8(JSONObject args)throws Exception {
+        long deadline=args.optLong("deadlineMs",Long.MAX_VALUE);
+        checkFileDeadline(deadline);
+        String text=args.getString("text"),pattern=required(args,"targetPattern"),token="{sha256}";
+        int marker=pattern.indexOf(token);
+        if(text.length()>65536||marker<0||marker!=pattern.lastIndexOf(token)||marker<=pattern.lastIndexOf('/'))
+            throw new IllegalArgumentException("invalid_utf8_publication");
+        byte[] bytes=text.getBytes(StandardCharsets.UTF_8);
+        String digest=sha256(bytes),path=pattern.replace(token,digest);
+        return publishOwnedBytes(safeFile(path),path,bytes,digest,args.optBoolean("syncDirectory"),deadline);
+    }
+    private static String sha256(byte[] bytes)throws Exception {
+        return hexDigest(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+    /** The caller owns the verified bytes. A private, fsynced temporary
+     * holds exactly those bytes, so publication can skip hashing it again. */
+    private JSONObject publishOwnedBytes(File target,String path,byte[] bytes,String digest,boolean syncDirectory,long deadline)throws Exception {
+        return FileCommitGuard.locked(root,target,()->{
+            checkFileDeadline(deadline);
+            File parent=target.getParentFile();
+            boolean reused=target.isFile()&&target.length()==bytes.length&&hashFile(target).getString("sha256").equals(digest);
+            if(!reused){
+                if(!parent.isDirectory()&&!parent.mkdirs()&&!parent.isDirectory())throw new IOException("parent_unavailable");
+                java.nio.file.Path temporary=PodScratchFiles.create(parent.toPath(),".pod-write-",".part");
+                try{
+                    try(FileOutputStream out=new FileOutputStream(temporary.toFile())){
+                        out.write(bytes);
+                        out.getFD().sync();
+                    }
+                    checkFileDeadline(deadline);
+                    Files.move(temporary,target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING);
+                }finally{
+                    try{Files.deleteIfExists(temporary);}finally{PodScratchFiles.release(temporary);}
+                }
+            }
+            if(syncDirectory)forceDirectoryChain(parent);
+            return new JSONObject().put("path",path).put("size",bytes.length).put("sha256",digest).put("reused",reused);
+        });
+    }
+    private static void checkFileDeadline(long deadline)throws IOException {
+        if(Thread.currentThread().isInterrupted()||System.currentTimeMillis()>=deadline)throw new IOException("cloud_sync_deadline_exceeded");
     }
     private static String hexDigest(byte[] bytes){char[] out=new char[bytes.length*2];String alphabet="0123456789abcdef";for(int i=0;i<bytes.length;i++){out[i*2]=alphabet.charAt((bytes[i]&255)>>>4);out[i*2+1]=alphabet.charAt(bytes[i]&15);}return new String(out);}
     /** Verify the complete staged file before atomically publishing its final path. */
     private JSONObject fileCommit(JSONObject a) throws Exception {
+        return FileCommitGuard.locked(root,safeFile(required(a,"path")),safeFile(required(a,"target")),()->fileCommitLocked(a,null,ignored -> {}));
+    }
+    private JSONObject fileCommitLocked(JSONObject a, android.os.CancellationSignal cancel,
+                                        PodFileProgress progress) throws Exception {
         File source = safeFile(required(a, "path")), target = safeFile(required(a, "target"));
         if (source.equals(target)) throw new IllegalArgumentException("same_commit_path");
         long expectedSize = exactFileSize(a, "expectedSize");
         String expectedHash = required(a, "expectedSha256");
         if (!expectedHash.matches("[0-9a-fA-F]{64}")) throw new IllegalArgumentException("invalid_expected_hash");
-        JSONObject actual = hashFile(source);
+        JSONObject actual = hashFile(source,cancel,progress);
         if (actual.getLong("size") != expectedSize || !actual.getString("sha256").equalsIgnoreCase(expectedHash)) throw new IOException("commit_checksum_mismatch");
         // This also flushes a staged file supplied by a caller other than file.write.
+        if (cancel != null) cancel.throwIfCanceled();
+        progress.phase("syncFile");
         try (java.io.RandomAccessFile file = new java.io.RandomAccessFile(source, "rw")) { file.getFD().sync(); }
+        // Presence of this field opts into CAS. JSON null means absent. Check
+        // under the same cross-guest/process lock as the final atomic rename.
+        if(a.has("expectedTargetSha256")) {
+            Object wanted=a.get("expectedTargetSha256");
+            if(wanted==JSONObject.NULL) { if(target.exists())throw new IOException("file_target_changed"); }
+            else {
+                if(!(wanted instanceof String)||!((String)wanted).matches("[a-f0-9]{64}"))throw new IllegalArgumentException("invalid_target_hash");
+                if(!target.isFile()||!hashFile(target,cancel,progress).getString("sha256").equals(wanted))throw new IOException("file_target_changed");
+            }
+        }
         boolean reused = false;
         if (target.isFile() && target.length() == expectedSize) {
-            reused = hashFile(target).getString("sha256").equalsIgnoreCase(expectedHash);
+            reused = hashFile(target,cancel,progress).getString("sha256").equalsIgnoreCase(expectedHash);
         }
+        if (cancel != null) cancel.throwIfCanceled();
+        progress.phase("publish");
         if (reused) {
             if (!source.delete()) throw new IOException("staged_file_cleanup_failed");
         } else {
@@ -888,7 +1064,12 @@ public final class PodDeviceServices implements AutoCloseable {
             // Do not replace a valid old file using a non-atomic fallback.
             Files.move(source.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         }
-        temporaryFiles.remove(source);
+        if(a.optBoolean("syncDirectory",false)){
+            progress.phase("syncDirectory");
+            forceDirectoryChain(target.getParentFile());
+            if(!source.getParentFile().equals(target.getParentFile()))forceDirectoryChain(source.getParentFile());
+        }
+        if (temporaryFiles.remove(source)) PodScratchFiles.release(source.toPath());
         return actual.put("path", required(a, "target")).put("reused", reused);
     }
     private static long exactFileSize(JSONObject a, String field) {
@@ -897,6 +1078,13 @@ public final class PodDeviceServices implements AutoCloseable {
         double size = ((Number)value).doubleValue();
         if (!Double.isFinite(size) || size < 0 || size > 9007199254740991d || size != Math.rint(size)) throw new IllegalArgumentException("invalid_" + field);
         return (long)size;
+    }
+    private JSONObject fileScratch(JSONObject args) throws Exception {
+        String relative = required(args, "path");
+        File directory = safeFile(relative);
+        if (!root.toPath().resolve(relative).equals(directory.toPath()))
+            throw new IOException("invalid_scratch_directory");
+        return new JSONObject().put("bytes", PodScratchFiles.orphanBytes(directory.toPath(), args.optBoolean("collect")));
     }
     private JSONObject fileList(JSONObject a) throws Exception {
         File directory = safeFile(required(a, "path"));
@@ -934,7 +1122,73 @@ public final class PodDeviceServices implements AutoCloseable {
     private JSONObject fileStat(JSONObject a) throws Exception {
         File f = safeFile(required(a, "path")); return new JSONObject().put("exists", f.exists()).put("file", f.isFile()).put("directory", f.isDirectory()).put("size", f.isFile() ? f.length() : 0).put("modified", f.exists() ? f.lastModified() : 0).put("changeToken", f.exists()?fileChangeToken(f):"missing").put("usableBytes", root.getUsableSpace());
     }
-    private JSONObject fileDelete(JSONObject a) throws Exception { File f = safeFile(required(a, "path")); boolean deleted = f.isFile() && f.delete(); if (deleted || !f.exists()) temporaryFiles.remove(f); return new JSONObject().put("deleted", deleted); }
+    private JSONObject fileSyncDirectory(JSONObject args)throws Exception {
+        File directory=safeFile(required(args,"path"));
+        checkFileDeadline(args.optLong("deadlineMs",Long.MAX_VALUE));
+        if(!directory.isDirectory())throw new IOException("not_directory");
+        forceDirectoryChain(directory);
+        return new JSONObject().put("synced",true);
+    }
+    private void forceDirectoryChain(File directory) throws IOException {
+        for(File parent=directory;parent!=null&&parent.toPath().startsWith(root.toPath());parent=parent.getParentFile())
+            try(FileChannel fd=FileChannel.open(parent.toPath(),StandardOpenOption.READ)){fd.force(true);}
+    }
+    private JSONObject fileDelete(JSONObject a) throws Exception {
+        File f=safeFile(required(a,"path"));
+        return FileCommitGuard.locked(root,f,()->{
+            boolean deleted=f.isFile()&&f.delete();
+            if(a.optBoolean("syncDirectory",false)){
+                if(f.exists())throw new IOException("staged_file_cleanup_failed");
+                if(f.getParentFile().isDirectory())forceDirectoryChain(f.getParentFile());
+            }
+            if ((deleted || !f.exists()) && temporaryFiles.remove(f)) PodScratchFiles.release(f.toPath());
+            return new JSONObject().put("deleted",deleted);
+        });
+    }
+
+    private JSONObject fileProjectJson(JSONObject args) throws Exception {
+        JSONObject result = projectJsonFile(args);
+        String kind = result.getString("kind");
+        android.util.Log.i("PodFileJson", "kind=" + kind + " bytes=" + args.getLong("size")
+                + " output=" + result.optString("json").length());
+        return result;
+    }
+
+    private JSONObject projectJsonFile(JSONObject args) throws Exception {
+        File file = safeFile(required(args, "path"));
+        long expected = args.getLong("size");
+        if (expected < 0 || !file.isFile() || file.length() != expected)
+            return new JSONObject().put("kind", "io");
+        byte[] selection = args.getJSONObject("selection").toString().getBytes(StandardCharsets.UTF_8);
+        byte[] tokens = args.getJSONArray("tokens").toString().getBytes(StandardCharsets.UTF_8);
+        byte[] rowField = args.optString("rowField", "").getBytes(StandardCharsets.UTF_8);
+        if (selection.length > 16384 || tokens.length > 1024 || rowField.length > 1024)
+            return new JSONObject().put("kind", "invalid_selection");
+        System.loadLibrary("podjs_android");
+        JSONObject temporary = rowField.length == 0 ? null
+                : fileCreateTemp(new JSONObject().put("directory", "projected-json"));
+        boolean published = false;
+        try (android.os.ParcelFileDescriptor input = android.os.ParcelFileDescriptor.open(file, android.os.ParcelFileDescriptor.MODE_READ_ONLY);
+             android.os.ParcelFileDescriptor output = temporary == null ? null
+                 : android.os.ParcelFileDescriptor.open(safeFile(temporary.getString("path")), android.os.ParcelFileDescriptor.MODE_WRITE_ONLY)) {
+            if (input.getStatSize() != expected) return new JSONObject().put("kind", "io");
+            byte[] result = nativeProjectJson(input.getFd(), selection, tokens, output == null ? -1 : output.getFd(), rowField);
+            if (result == null) return new JSONObject().put("kind", "io");
+            String text = new String(result, StandardCharsets.UTF_8);
+            if (text.startsWith("{")) {
+                JSONObject reply = new JSONObject().put("kind", "object").put("json", text);
+                if (temporary != null) reply.put("path", temporary.getString("path"));
+                published = true;
+                return reply;
+            }
+            if (text.matches("token:[0-7]")) return new JSONObject().put("kind", "token").put("index", text.charAt(6) - '0');
+            return new JSONObject().put("kind", text);
+        } finally {
+            if (temporary != null && !published) discardTemporary(temporary);
+        }
+    }
+
+    private static native byte[] nativeProjectJson(int fd, byte[] selection, byte[] tokens, int output, byte[] rowField);
 
     private File safeFile(String path) throws IOException {
         if (path.isEmpty() || path.startsWith("/") || path.indexOf('\0') >= 0) throw new IllegalArgumentException("invalid_path");

@@ -19,7 +19,7 @@ final class PodBenchmark {
     private static final LinkedHashMap<Long,Long> releaseSources=new LinkedHashMap<>();
     static synchronized void videoReleaseSource(java.util.function.LongUnaryOperator source){videoReleaseSource=source==null?seq->0:source;releaseSources.clear();}
     private static WeakReference<View> surface=new WeakReference<>(null);
-    private static final Set<String> CODES=new HashSet<>(Arrays.asList(("release_frame decoder_admission pool_stage swap_stage media_variant prepare_stage startup_stage home_first_frame douyin_request entry_start home_entry first_card refresh_start refresh_done player_visible gesture_down gesture_release player_paused previous_audio_absent previous_audio_stopped incoming_first_frame spinner_shown snap_back fling_done mute_changed player_audio_applied mixer_match login_entry login_tap qr_ready scan_accepted auth_persisted logout_start logout_feedback auth_cleared auth_state needs_login refreshing restore_state renderer_process prewarm_requested prewarm_ready prewarm_evicted prewarm_policy background_gate error_page error").split(" ")));
+    private static final Set<String> CODES=new HashSet<>(Arrays.asList(("release_frame decoder_admission feed_stage pool_stage swap_stage media_variant prepare_stage startup_stage home_first_frame douyin_request entry_start home_entry first_card refresh_start refresh_done player_visible gesture_down gesture_release player_paused previous_audio_absent previous_audio_stopped incoming_first_frame spinner_shown snap_back fling_done mute_changed player_audio_applied mixer_match login_entry login_tap qr_ready scan_accepted auth_persisted logout_start logout_feedback auth_cleared auth_state needs_login refreshing restore_state renderer_process prewarm_requested prewarm_ready prewarm_evicted prewarm_policy background_gate error_page error").split(" ")));
     private static final Set<String> NUMBERS=new HashSet<>(Arrays.asList("seq","attempt","delta","generation","source_generation","pid","active_tracks","buffered_ms","slots","http_status","retry_after_ms"));
     private static final Set<String> AUTH=new HashSet<>(Arrays.asList("login_entry","login_tap","qr_ready","scan_accepted","auth_persisted","renderer_process"));
     private static final Set<String> PRESENTED=new HashSet<>(Arrays.asList("home_first_frame","first_card","refresh_done","qr_ready","logout_feedback","needs_login","refreshing","spinner_shown"));
@@ -33,6 +33,11 @@ final class PodBenchmark {
     static void attach(View view,java.util.function.LongConsumer stats){firstCardStats=stats;surface=new WeakReference<>(view);if(view!=null&&startupSequence==0)try{startupSequence=begin("startup_stage",new JSONObject().put("startup_stage","process_start"),android.os.Process.getStartUptimeMillis());}catch(Exception ignored){}}
     static void startup(long seq,String stage){if(seq>0)try{mark("startup_stage",seq,new JSONObject().put("startup_stage",stage));}catch(Exception ignored){}}
 
+    static long videoPreparationSequence(JSONObject args){
+        long seq=args.optLong("startupSeq",0);
+        JSONObject action=args.optJSONObject("benchmark");
+        return seq>0?seq:action==null?0:action.optLong("seq",0);
+    }
     static long begin(String code,JSONObject fields){return begin(code,fields,SystemClock.uptimeMillis());}
     /** Native observers can preserve an uptime captured before applying policy. Guest cannot set it. */
     static synchronized long begin(String code,JSONObject fields,long now){
@@ -76,6 +81,7 @@ final class PodBenchmark {
             long seq=integer(args,"seq");if(!known(seq))return false;
             if(AUTH.contains(code)&&(!args.has("attempt")||integer(args,"attempt")==0))return false;
             if(code.equals("previous_audio_absent")&&(!"audiotrack".equals(args.optString("backend"))||!"absent".equals(args.optString("state"))||!args.has("generation")||!args.has("source_generation")))return false;
+            if(code.equals("feed_stage")&&(!args.has("feed_stage")||args.length()!=3))return false;
             if(code.equals("douyin_request")){
                 for(String key:Arrays.asList("category","http_status","douyin_status_code","challenge","signing_ok","cookie_present","retry_after_ms","error_code"))if(!args.has(key))return false;
                 if(args.length()<10||args.length()>16||integer(args,"http_status")>599)return false;
@@ -97,15 +103,15 @@ final class PodBenchmark {
                 else if(key.equals("selected")){if(!code.equals("media_variant")||!(value instanceof Boolean))return false;}
                 else if(key.equals("pool_stage")){if(!code.equals("pool_stage")||!Arrays.asList("select","neighbour","refill_start","refill_end").contains(value))return false;}
                 else if(Arrays.asList("source_ordinal","slot_ordinal","pool_generation","queue_index","anchor_index").contains(key)){if(!Arrays.asList("pool_stage","prewarm_requested","prewarm_evicted","prepare_stage","release_frame").contains(code)||integer(args,key)>9_007_199_254_740_991L)return false;}
-                else if(key.equals("swap_stage")){if(!code.equals("swap_stage")||!Arrays.asList("promote_enter","surface_promoted","play_command","texture_updated","rendered_first_frame","ui_confirm","observer_armed","window_commit_1","window_commit_2").contains(value))return false;}
-                else if(key.equals("prepare_stage")){if(!code.equals("prepare_stage")||!Arrays.asList("start","dispatched","network_open","network_start","network_first_byte","network_end","decoder_configured","format_ready","first_frame","timeout","cancel","adopt","retire","release").contains(value))return false;}
+                else if(key.equals("swap_stage")){if(!code.equals("swap_stage")||!Arrays.asList("promote_enter","surface_promoted","play_command","texture_updated","rendered_first_frame","ui_confirm","observer_armed","window_commit_1","window_commit_2","live_frame_latched").contains(value))return false;}
+                else if(key.equals("prepare_stage")){if(!code.equals("prepare_stage")||!Arrays.asList("start","dispatched","network_open","network_start","network_first_byte","network_end","decoder_configured","format_ready","first_frame","timeout","cancel","adopt","retire","release","cache_first_byte","codec_admission_wait","codec_admission_denied","codec_factory","codec_factory_failed","admission_deferred","admission_retry","admission_exhausted").contains(value))return false;}
                 else if((key.equals("network_bytes")||key.equals("position_bytes")||key.equals("cache_network_bytes")||key.equals("cache_read_bytes")||key.equals("decoder_index")||key.equals("decoder_instances")||key.equals("admission_ms")||key.equals("deadline_ms")||key.equals("cache_range_requests")||key.equals("cache_bytes")||key.equals("cache_entry")||key.equals("range_requests")||key.equals("ttfb_ms")||key.equals("steady_ms"))){if(!code.equals("prepare_stage")||integer(args,key)>MAX)return false;}
                 else if(key.equals("decoded_visible")||key.equals("playback_ready")){if(!code.equals("release_frame")||!(value instanceof Boolean))return false;}
                 else if(key.equals("frame_kind")){if(!code.equals("release_frame")||!Arrays.asList("live","cached","none").contains(value))return false;}
                 else if(key.equals("target_generation")){if(!code.equals("release_frame")||integer(args,key)>MAX)return false;}
                 else if(key.equals("surface_ready")){if(!code.equals("prepare_stage")||!(value instanceof Boolean))return false;}
                 else if(key.equals("playback_state")){if(!code.equals("prepare_stage")||integer(args,key)>4)return false;}
-                else if(key.equals("startup_stage")){if(!code.equals("startup_stage")||!Arrays.asList("stock_saved","process_start","home_mounted","home_tap","entry_mounted","play_tap","headers_ready","preview_start","preview_ready","source_ready","persist_start","persist_done","backdrop_start","backdrop_done","player_mounted","prepare_start","prepare_admitted","player_constructed","prepare_dispatched","video_format_ready","decoder_configured","decoded_first_frame","initial_frame_adopted").contains(value))return false;}
+                else if(key.equals("startup_stage")){if(!code.equals("startup_stage")||!Arrays.asList("stock_saved","process_start","home_mounted","home_tap","entry_mounted","play_tap","headers_ready","preview_start","preview_ready","source_ready","persist_start","persist_done","backdrop_start","backdrop_done","player_mounted","prepare_start","prepare_admitted","player_constructed","prepare_dispatched","video_format_ready","decoder_configured","decoded_first_frame","initial_frame_adopted","candidate_start","candidate_ready","playback_frame_adopted").contains(value))return false;}
                 else if(key.equals("duration_ms")){if(!(code.equals("startup_stage")||code.equals("prepare_stage"))||integer(args,key)>600000)return false;}
                 else if(key.equals("visibility_reason")){if(!code.equals("player_visible")||!Arrays.asList("ready","inactive","route_offset","lifecycle","player_error","network_prompt","native_hidden","native_unfocused").contains(value))return false;}
                 else if(key.equals("player_state")){if(!code.equals("player_visible")||!Arrays.asList("idle","preparing","buffering","ready","playing","paused","ended","stopped","error","unknown").contains(value))return false;}
@@ -123,6 +129,7 @@ final class PodBenchmark {
                 else if(PodVideoFailure.field(key)){if(!(code.equals("error")||code.equals("error_page")||code.equals("prepare_stage"))||!PodVideoFailure.accept(key,value))return false;}
                 else if(Arrays.asList("request_queue_ms","request_sign_ms","request_transport_ms","request_text_ms","request_status_ms","response_bytes").contains(key)){if(!code.equals("douyin_request")||integer(args,key)>(key.equals("response_bytes")?67108864L:600000L))return false;}
                 else if(key.equals("douyin_status_code")){if(!code.equals("douyin_request")||!(value instanceof Number))return false;double n=((Number)value).doubleValue();if(!Double.isFinite(n)||n!=((Number)value).longValue()||n < -1||n>Integer.MAX_VALUE)return false;}
+                else if(key.equals("feed_stage")){if(!code.equals("feed_stage")||!Set.of("credentials","request_config","transport","auth_queue","request_auth","request_io","request_file_projection","request_decode","request_status","transport_done","projecting","project_upload","project_native","project_fallback","mapping","mapping_done","storage_wait","storage_enter","seen_read","persist_wait","ready","failed").contains(value))return false;}
                 else if(key.equals("category")){if(!code.equals("douyin_request")||!Arrays.asList("feed","detail","auth_probe","media").contains(value))return false;}
                 else if(key.equals("error_code")){if(!code.equals("douyin_request")||!Arrays.asList("success","forbidden","http","signing","challenge","empty","blocked","api_status","timeout","cancelled","network","cooldown","client_limit","decode").contains(value))return false;}
                 else if(key.equals("challenge")||key.equals("signing_ok")||key.equals("cookie_present")){if(!code.equals("douyin_request")||!(value instanceof Boolean))return false;}
@@ -204,10 +211,10 @@ final class PodBenchmark {
             swapStage(action,"observer_armed",action.sourceGeneration);
             committingVideos.put(seq,ready);
             final long[] commitAt={-1};
-            ready.cancelCommit=PodAfterPaint.await(ready.retainedFrame||surface.get()==null?view:surface.get(),new Handler(Looper.getMainLooper()),ready.retainedFrame?1:2,(frame,at)->{commitAt[0]=at;swapStage(action,frame==1?"window_commit_1":"window_commit_2",action.sourceGeneration,at);},committed->{
+            ready.cancelCommit=PodAfterPaint.await(ready.retainedFrame||surface.get()==null?view:surface.get(),new Handler(Looper.getMainLooper()),ready.retainedFrame?1:2,1000,(frame,at)->{commitAt[0]=at;swapStage(action,frame==1?"window_commit_1":"window_commit_2",action.sourceGeneration,at);},committed->{
                 synchronized(PodBenchmark.class){if(committingVideos.get(seq)!=ready)return;committingVideos.remove(seq);}
                 if(committed&&view.isAttachedToWindow()&&view.isShown()&&view.hasWindowFocus()&&view.getAlpha()>0&&guard.getAsBoolean()){emit(action.event("incoming_first_frame"),commitAt[0]);if(action.delta==2)try{emit(action.event("fling_done").put("delta",2),commitAt[0]);}catch(Exception ignored){}}
-                else emit(action.event("error"),SystemClock.uptimeMillis());
+                else try{emit(action.event("error").put("failure_code",committed?"stale":"timeout").put("failure_stage","bounds").put("exception_kind","unknown").put("reason",committed?"stale":"timeout"),SystemClock.uptimeMillis());}catch(Exception ignored){}
             });
         }
     }

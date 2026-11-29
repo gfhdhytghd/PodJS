@@ -81,13 +81,14 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             // SCREEN_OFF can precede Activity.onPause. Run a nonvisual guest turn
             // inline so durable checkpoints complete before this receiver returns.
             hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
-            try {nativePumpServices(host);drainHostEffects(false,true);}
+            try {pumpNativeServices(host,false);drainHostEffects(false,true);}
             finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
         }
     };
     private final ExecutorService network = Executors.newCachedThreadPool();
     private final Map<Integer, HttpURLConnection> requests = new ConcurrentHashMap<>();
     private boolean frameScheduled;
+    private boolean previousFrameOom;
     private int activeTouchCount;
     private void requestFrame() {
         if(Looper.myLooper()!=Looper.getMainLooper()){serviceHandler.post(this::requestFrame);return;}
@@ -99,6 +100,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTime) {
             frameScheduled=false;
+            if(android.util.Log.isLoggable("PodInput",android.util.Log.DEBUG)&&inputReceipt!=inputFrameReceipt){inputFrameReceipt=inputReceipt;if(inputFrameLogs++<512)android.util.Log.i("PodInput","frame receipt="+inputReceipt+" frames="+idleFramePasses+" active="+(active?1:0)+" epoch_ms="+System.currentTimeMillis());}
             if (host != 0 && active) {
                 hangPhase(MainThreadWatchdog.Phase.FRAME);
                 try {
@@ -108,7 +110,15 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                     nativeAccessibilityEnabled(host, enabled); accessibilityEnabled = enabled;
                     if (!enabled) accessibility.clear();
                 }
-                nativeFrame(host, frameTime);idleFramePasses++;
+                boolean oom = nativeFrame(host, frameTime);
+                if (oom) {
+                    PodProcessMemoryBudget.recoverGuestMemory();
+                    // Give a transient failure one recovery frame even when
+                    // the last touch ended and the UI would otherwise idle.
+                    if (!previousFrameOom) requestFrame();
+                }
+                previousFrameOom = oom;
+                idleFramePasses++;
                 long nativeDone = android.os.SystemClock.elapsedRealtimeNanos();
                 if (enabled) {
                     byte[] semantics = nativeAccessibilitySnapshot(host, accessibilityMetadata);
@@ -191,6 +201,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                     if(serviceResultTrace.enabled && command.optString("label").matches("[a-zA-Z][a-zA-Z0-9_.:-]{0,79}"))
                         android.util.Log.i("PodJSService", "guest label="+command.optString("label")+" ms="+command.optLong("elapsedMs")+" exclusiveMs="+command.optLong("exclusiveMs")+" beginEpochMs="+command.optLong("beginEpochMs")+" endEpochMs="+command.optLong("endEpochMs")+(command.has("units")?" units="+command.optLong("units"):""));
                 }
+                else if (command.optString("t").startsWith("shell.")) {
+                    PodShellProvider.effect(this,command,this::receiveServiceEvent);
+                }
                 else if (command.optString("t").startsWith("service.")) {
                     if (serviceResultTrace.enabled) {
                         if ("service.request".equals(command.optString("t"))) serviceResultTrace.request(command.optInt("id"),command.optString("method"),command.optJSONObject("args")==null?null:command.optJSONObject("args").optString("traceLabel",null),command.optJSONObject("args")==null?null:command.optJSONObject("args").optString("sql",null));
@@ -206,7 +219,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private void pumpServicesWhileSuspended() {
         if (host == 0 || lifecycleState == 0) return;
         hangPhase(MainThreadWatchdog.Phase.SERVICE);
-        try {nativePumpServices(host);drainHostEffects(false);}
+        try {pumpNativeServices(host,false);drainHostEffects(false);}
         finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
     }
 
@@ -216,7 +229,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if(jobContinuation!=null)serviceHandler.removeCallbacks(jobContinuation);
         queuedJobTurn=null;jobContinuation=null;effectsPending=false;
         if(hangWatchdog!=null){hangWatchdog.close();hangWatchdog=null;}
-        host = handle;activeTouchCount=0;
+        host = handle;activeTouchCount=0;previousFrameOom=false;
         if(handle!=0)services.attachBenchmark(this);
         renderCheckpoint.reset();
         serviceTraceGuestEnabled=false;
@@ -250,7 +263,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             queuedJobTurn=null;jobContinuation=null;
             hangPhase(MainThreadWatchdog.Phase.JOBS);
             try{
-                nativePumpJobs(owner.handle);
+                if (nativePumpJobs(owner.handle)) PodProcessMemoryBudget.recoverGuestMemory();
                 drainHostEffects(lifecycleState==0);
             }finally{
                 hangPhase(MainThreadWatchdog.Phase.IDLE);
@@ -264,6 +277,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         serviceHandler.postDelayed(jobContinuation,HostTurnQueue.YIELD_MS);
     }
     private void destroyHost() {
+        PodShellProvider.detach(this);
         long previous = host;
         setHost(0);
         queuedServiceTurn = null;
@@ -382,28 +396,39 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             nativePostEvent(owner.handle, bytes);
         },category,callbackMethod,callbackStatus);
     }
+    private void queueServiceRetry(HostLifetime owner, long delayMs) {
+        if (queuedServiceTurn == owner) return;
+        queuedServiceTurn = owner;
+        serviceHandler.postDelayed(() -> {
+            if (queuedServiceTurn != owner) return;
+            queuedServiceTurn = null;
+            pumpServiceResults(owner);
+        }, delayMs);
+    }
+
     private void pumpServiceResults(HostLifetime owner) {
         if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("Service turns require the main looper");
         if (!ownsHost(owner)) return;
         if (serviceTurnRunning) {
-            // A nested host callback may request one later turn, never recursively
-            // enter QuickJS or wait for another operation to finish.
-            if (queuedServiceTurn != owner) {
-                queuedServiceTurn = owner;
-                serviceHandler.post(() -> {
-                    if (queuedServiceTurn != owner) return;
-                    queuedServiceTurn = null;
-                    pumpServiceResults(owner);
-                });
-            }
+            queueServiceRetry(owner, 0);
             return;
         }
         serviceTurnRunning = true;
         try {
-            if (lifecycleState == 0) nativePumpServiceResults(owner.handle);
-            else nativePumpServices(owner.handle);
-            if (ownsHost(owner)) drainHostEffects(lifecycleState == 0);
+            boolean deferred = pumpNativeServices(owner.handle,lifecycleState == 0);
+            if (ownsHost(owner)) {
+                if (deferred) queueServiceRetry(owner, 250);
+                drainHostEffects(lifecycleState == 0);
+            }
         } finally { serviceTurnRunning = false;requestFrame(); }
+    }
+
+    private boolean pumpNativeServices(long handle, boolean resultsOnly) {
+        // Keep these in sync with the status codes in podjs_runtime.h.
+        final int serviceDeferred = -4, guestOutOfMemory = -5;
+        int status = resultsOnly ? nativePumpServiceResults(handle) : nativePumpServices(handle);
+        if (status == guestOutOfMemory) PodProcessMemoryBudget.recoverGuestMemory();
+        return status == serviceDeferred || status == guestOutOfMemory;
     }
 
     public PodRuntimeView(Context context, String targetId) {
@@ -435,6 +460,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         long servicesBegan = PodStartupTrace.now();
         services = new PodServices(context, this::receiveServiceEvent);
+        services.attachByteBridge(new PodServices.ByteBridge(){
+            public byte[] take(int id){return host==0?null:nativeTakeBytes(host,id);}
+            public int put(byte[] bytes){return host==0?0:nativePutBytes(host,bytes);}
+            public void drop(int id){if(host!=0)nativeDropBytes(host,id);}
+        });
         services.attachPaintAwaiter(complete->PodAfterPaint.await(this,serviceHandler,complete));
         services.enableDeviceServiceTrace(serviceResultTrace.enabled);
         if(PodServices.memoryEnabled(context))services.attachMemoryProvider(()->{
@@ -643,6 +673,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     @Override protected void onDetachedFromWindow() {
+        touchReleasePolicy.reset();
         PodSystemFontFallback.cancelWarm();
         if (screenCheckpointRegistered) {
             getContext().unregisterReceiver(screenCheckpoint);
@@ -673,7 +704,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     private int tracedInputs, tracedMoves;
+    private int inputReceipt, inputMoves, inputLogs, inputFrameLogs, inputFrameReceipt;
+    private final PodTouchReleasePolicy touchReleasePolicy=new PodTouchReleasePolicy();
     @Override public boolean onTouchEvent(MotionEvent event) {
+        if(android.util.Log.isLoggable("PodInput",android.util.Log.DEBUG)){
+            int action=event.getActionMasked();if(action==MotionEvent.ACTION_DOWN)inputMoves=0;else if(action==MotionEvent.ACTION_MOVE)inputMoves=Math.min(1000000,inputMoves+1);
+            if(action!=MotionEvent.ACTION_MOVE){inputReceipt++;if(inputLogs++<512)android.util.Log.i("PodInput","runtime action="+action+" event_ms="+event.getEventTime()+" received_ms="+android.os.SystemClock.uptimeMillis()+" epoch_ms="+System.currentTimeMillis()+" moves="+inputMoves+" active="+(active?1:0)+" frames="+idleFramePasses+" receipt="+inputReceipt);}
+        }
         if(serviceResultTrace.enabled){
             if(event.getActionMasked()==MotionEvent.ACTION_DOWN)tracedMoves=0;
             else if(event.getActionMasked()==MotionEvent.ACTION_MOVE)tracedMoves=Math.min(1000000,tracedMoves+1);
@@ -689,14 +726,20 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             nativePostEvent(host, "{\"t\":\"touchCancel\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
         int count = Math.min(event.getPointerCount(), 8);
+        boolean terminalMove=touchReleasePolicy.observe(event.getActionMasked(),event.getPointerCount(),count>0?event.getPointerId(0):-1,
+                count>0?event.getX(0):0,count>0?event.getY(0):0,android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop());
         int[] ids = new int[count]; float[] xy = new float[count * 2];
-        if (event.getActionMasked() != MotionEvent.ACTION_UP && event.getActionMasked() != MotionEvent.ACTION_CANCEL) {
+        if (terminalMove || event.getActionMasked() != MotionEvent.ACTION_UP && event.getActionMasked() != MotionEvent.ACTION_CANCEL) {
             for (int i = 0; i < count; i++) {
                 ids[i] = event.getPointerId(i);
                 xy[i * 2] = event.getX(i);
                 xy[i * 2 + 1] = event.getY(i);
             }
-        } else count = 0;
+        }
+        // DOWN injection can block longer than an adb swipe's duration, leaving
+        // only DOWN/UP. Keep the actual endpoint; the queue preserves both edges.
+        if(terminalMove)nativeInput(host,ids,xy,count,0);
+        if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL)count=0;
         activeTouchCount=count;nativeInput(host, ids, xy, count, 0);requestFrame();
         return true;
     }
@@ -826,6 +869,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(services!=null)services.acousticFocus(focused);}
 
     public void setLifecycle(int state) {
+        if(state!=0)touchReleasePolicy.reset();
         lifecycleState=state;
         hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
         try {
@@ -870,7 +914,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private void flushActivityState() {
         if(host==0)return;
         hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
-        try {nativePumpServices(host);drainHostEffects(false,true);}
+        try {pumpNativeServices(host,false);drainHostEffects(false,true);}
         finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
     }
     public String savedActivityState() { flushActivityState(); return services.activityState.saved(); }
@@ -886,6 +930,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     private static native String nativeMemoryStats(long host);
+    private static native byte[] nativeTakeBytes(long host,int id);
+    private static native int nativePutBytes(long host,byte[] bytes);
+    private static native void nativeDropBytes(long host,int id);
     private static native void nativePostEvent(long host, byte[] event);
     private static native void nativeAccessibilityEnabled(long host, boolean enabled);
     private static native byte[] nativeAccessibilitySnapshot(long host, long[] metadata);
@@ -904,13 +951,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native void nativeResize(long host, Surface surface, int width, int height);
     private static native void nativeDetachSurface(long host);
     private static native void nativeInput(long host, int[] ids, float[] xy, int count, int rotaryMilliDegrees);
-    private static native void nativePumpServices(long host);
-    private static native void nativePumpServiceResults(long host);
-    private static native void nativePumpJobs(long host);
+    private static native int nativePumpServices(long host);
+    private static native int nativePumpServiceResults(long host);
+    private static native boolean nativePumpJobs(long host);
     private static native boolean nativeHasPendingJobs(long host);
     private static native boolean nativeHasContent(long host);
     private static native void nativeRenderCheckpoint(long host,long sequence);
-    private static native void nativeFrame(long host, long frameTimeNanos);
+    private static native boolean nativeFrame(long host, long frameTimeNanos);
     private static native boolean nativeNeedsFrame(long host);
     private static native boolean nativeBeginRendererTiming(long host,int capacity);
     private static native long[] nativeEndRendererTiming(long host);

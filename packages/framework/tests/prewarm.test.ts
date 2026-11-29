@@ -40,6 +40,60 @@ class Model {
 }
 const source=(n:number)=>({key:String(n)}),options=(n:number)=>({url:'https://fixture.invalid/'+n,bounds:{x:0,y:0,width:233,height:233}});
 
+test('one cold foreground prepare waits for memory sampling before retrying the same source',async()=>{
+ const model=new Model(),prepare=model.port.prepare;
+ const requests:unknown[]=[];
+ const refusal=Object.assign(new Error('video_memory_budget_deferred'),{code:'decoder_admission_deferred'});
+ model.port.prepare=(args)=>{
+  requests.push(args);
+  return requests.length===1?{result:Promise.reject(refusal),cancel(){}}:prepare(args);
+ };
+ let resume!:()=>void;
+ const wait=()=>({result:new Promise<void>(resolve=>{resume=resolve;}),cancel(){}});
+ const pool=new VideoSessionPool(model.port,wait);
+ const result=pool.prepare(source(1),options(1)).result.catch(error=>error);
+ await model.advance(0);
+ expect(requests).toHaveLength(1);
+ expect(resume).toBeFunction();
+ resume();await model.advance(500);
+ expect(await result).toMatchObject({state:'playing'});
+ expect(requests).toHaveLength(2);
+ expect(requests[1]).toBe(requests[0]);
+});
+
+test('GEMINI deferred foreground prepare retries with the latest rotation',async()=>{
+ const model=new Model(),prepare=model.port.prepare;
+ const rotations:(number|undefined)[]=[];
+ const refusal=Object.assign(new Error('video_memory_budget_deferred'),{code:'decoder_admission_deferred'});
+ model.port.prepare=args=>{
+  rotations.push(args.transform?.rotationDeg);
+  return rotations.length===1?{result:Promise.reject(refusal),cancel(){}}:prepare(args);
+ };
+ let resume!:()=>void;
+ const pool=new VideoSessionPool(model.port,()=>({result:new Promise<void>(resolve=>{resume=resolve;}),cancel(){}}));
+ const pending=pool.prepare(source(1),{...options(1),transform:{rotationDeg:0}}).result;
+ await model.advance(0);
+ await pool.setTransform({rotationDeg:270}).catch(()=>{});
+ resume();await model.advance(500);await pending;
+ expect(rotations).toEqual([0,270]);
+});
+
+test('retiring the route while waiting for memory never submits another prepare',async()=>{
+ const model=new Model();let calls=0,resume!:()=>void;
+ model.port.prepare=()=>{
+  calls++;
+  return {result:Promise.reject(Object.assign(new Error('video_memory_budget_deferred'),{code:'decoder_admission_deferred'})),cancel(){}};
+ };
+ const pool=new VideoSessionPool(model.port,()=>({result:new Promise<void>(resolve=>{resume=resolve;}),cancel(){}}));
+ const result=pool.prepare(source(1),options(1)).result.catch(error=>error);
+ await model.advance(0);
+ expect(resume).toBeFunction();
+ await pool.releaseAll();
+ resume();await model.advance(500);
+ expect(await result).toBeInstanceOf(Error);
+ expect(calls).toBe(1);
+});
+
 test('production pool: both neighbours under 3x CPU cost and queued restore load; model thresholds only',async()=>{
  const m=new Model(),pool=new VideoSessionPool(m.port);expect(await pool.supportsPrewarm()).toBe(true);
  const start=pool.prepare(source(10),options(10)).result;await m.advance(400);await start;m.foregroundMedia=true;
@@ -498,4 +552,30 @@ for(const method of ['setTransform','setLoop'] as const)test(`DYWAIT-B ${method}
  port[method]=async()=>{throw {code:'decode_error'};};
  await expect(method==='setTransform'?pool.setTransform({scaleMode:'standard'}):pool.setLoop(false)).rejects.toMatchObject({code:'decode_error'});
  await pool.releaseAll();
+});
+
+
+test('NOPLAY pending adoption claims the host deadline before applying foreground transform',async()=>{
+ const m=new Model(),pool=new VideoSessionPool(m.port);await pool.supportsPrewarm();
+ const active=pool.prepare(source(1),options(1));await m.advance(400);await active.result;
+ let resolveWarm!:(value:VideoSessionState)=>void,claimed=false;const events:string[]=[];
+ const original=m.port.prepare;m.port.prepare=(o:any)=>{if(!o.prewarm)return original(o);m.prepareCount++;m.states.set(o.sessionId,{...m.value(o.sessionId,true),hasRenderedFirstFrame:false,state:'buffering'});return {result:new Promise<VideoSessionState>(resolve=>{resolveWarm=resolve;}),cancel:()=>{m.cancelCount++;}};};
+ m.port.promote=async(id:string,o:any)=>{events.push('claim');expect(o.transform).toEqual({rotationDeg:90});claimed=true;const value={...m.states.get(id)!,prewarming:false,presented:true};m.states.set(id,value);return value;};
+ m.port.setTransform=async(id:string)=>{events.push('transform');if(!claimed)throw Error('transform reached an unclaimed expiring standby');return m.states.get(id)!;};
+ const warm=pool.prewarm(source(2),options(2)).catch(()=>undefined);await m.advance(1);
+ const selected=pool.prepare(source(2),{...options(2),transform:{rotationDeg:90}});selected.result.catch(()=>{});await m.advance(40);
+ await expect(selected.result).resolves.toMatchObject({hasRenderedFirstFrame:false});expect(events).toEqual(['claim','transform']);expect(m.prepareCount).toBe(2);
+ resolveWarm(m.value('retired',true));await warm;await pool.releaseAll();
+});
+
+test('NOPLAY only the closed expired-prewarm acknowledgement permits a cold foreground fallback',async()=>{
+ for(const expired of [true,false]){
+  const m=new Model(),pool=new VideoSessionPool(m.port);await pool.supportsPrewarm();const active=pool.prepare(source(1),options(1));await m.advance(400);await active.result;
+  const warm=pool.prewarm(source(2),options(2)).catch(()=>undefined);
+  const error=Object.assign(Error(expired?'video_prewarm_unavailable':'video_not_ready'),{code:'not_ready'});m.port.promote=async()=>{throw error;};m.port.retire=async id=>m.states.get(id)!;
+  const selected=pool.prepare(source(2),options(2));selected.result.catch(()=>{});await m.advance(800);
+  if(expired){await expect(selected.result).resolves.toMatchObject({hasRenderedFirstFrame:true});expect(m.prepareCount).toBe(3);}
+  else{await expect(selected.result).rejects.toBe(error);expect(m.prepareCount).toBe(2);}
+  await warm;await pool.releaseAll();
+ }
 });

@@ -152,6 +152,7 @@ async function build(target: Target, project?: ResolvedPodProject, diagnosticJsS
   const bundleHash = fnv1a64(readFileSync(js));
   const manifest = {
     schema: 1,
+    ...(project?.config.memoryBudgetMb === undefined ? {} : {memoryBudgetBytes: project.config.memoryBudgetMb * 1_000_000}),
     target: profile.id,
     hostAbi: systemFonts ? 4 : project?.config.resources?.glyphCache ? 3 : profile.hostAbi,
     logicalViewport: profile.logicalViewport,
@@ -177,6 +178,8 @@ async function build(target: Target, project?: ResolvedPodProject, diagnosticJsS
     }} : {}),
     background,
     backgroundServices: project?.config.backgroundServices ?? [],
+    shellCommands: project?.config.shellCommands ?? [],
+    shellReadOnlyCommands: project?.config.shellReadOnlyCommands ?? [],
     ...(project && manifestWorkManagerTakeover(project.config.appId, project.config.android?.workManagerTakeover) ? { androidWorkManagerTakeover: project.config.android!.workManagerTakeover } : {}),
   };
   writeProjectManifest(out, manifest, project?.assets ?? {}, shareFonts ? pakFontAliases(pakBytes) : []);
@@ -184,7 +187,7 @@ async function build(target: Target, project?: ResolvedPodProject, diagnosticJsS
   writeAndroidSplash(out,project?.config.android?.splash,project?.androidTheme);
   if (target === "android-watch" || target === "wearos-watch") {
     const platform = target === "android-watch" ? "android" : "wearos";
-    writeAndroidManifest(out, readFileSync(join(ROOT, "platforms", platform, "app/src/main/AndroidManifest.xml"), "utf8"), project?.config.capabilities ?? []);
+    writeAndroidManifest(out, readFileSync(join(ROOT, "platforms", platform, "app/src/main/AndroidManifest.xml"), "utf8"), project?.config.capabilities ?? [], project?.config.android);
   }
   console.log(`pod: built ${profile.id} -> ${out}`);
   return project;
@@ -224,7 +227,7 @@ async function packageTarget(target: Target, project?: ResolvedPodProject, relea
     gradleArgs.push(`-PpodReleaseDebuggable=${overrides.debuggable}`);
     if (!project && overrides.versionCode !== undefined) gradleArgs.push(`-PpodVersionCode=${overrides.versionCode}`);
     const plan = androidPackagePlan(release, project?.androidSigning);
-    run(["./gradlew", "--max-workers=2", ...gradleArgs, ...plan.tasks.map(task => `${app}:${task}`), ":runtime:assembleRelease"], join(ROOT, "platforms/android"));
+    run(["./gradlew", "--no-daemon", "-Dorg.gradle.workers.max=2", "--max-workers=2", ...gradleArgs, ...plan.tasks.map(task => `${app}:${task}`), ":runtime:assembleRelease"], join(ROOT, "platforms/android"));
     if (plan.release && project?.androidSigning) {
       const module = target === "android-watch" ? "android/app" : "wearos/app";
       // Keep APKs outside the directory Gradle packages as runtime assets.

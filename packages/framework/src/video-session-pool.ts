@@ -1,5 +1,5 @@
 import {benchmark,type VideoBenchmarkAction} from './benchmark.ts';
-import {videoSessions,hostOperation,delay,type HostOperation,type VideoBounds,type VideoTransform,type VideoFrameCapture,type VideoFrame,type VideoPrepare,type VideoSessionCapabilities,type VideoSessionState,type VideoSessionTransitionState,type VideoState} from './services.ts';
+import {videoSessions,hostOperation,delay,type HostOperation,type VideoBounds,type VideoTransform,type VideoFrameCapture,type VideoFrame,type VideoPrepare,type VideoSessionCapabilities,type VideoSessionState,type VideoSessionTransition,type VideoSessionTransitionState,type VideoState} from './services.ts';
 import type {VideoPagerDirection} from './video-paging.ts';
 type VideoDecoderProfile=Pick<VideoPrepare,'videoMime'|'videoWidth'|'videoHeight'>;
 
@@ -7,7 +7,7 @@ export interface VideoSessionPort {
   captureFrame?(sessionId:string,options:VideoFrameCapture):Promise<VideoFrame>;
   capabilities(profile?:VideoDecoderProfile):Promise<VideoSessionCapabilities>;
   prepare(options:Parameters<typeof videoSessions.prepare>[0]):HostOperation<VideoSessionState>;
-  play(sessionId:string):Promise<VideoSessionState>;
+  play(sessionId:string,options?:{backgroundPlayback?:boolean}):Promise<VideoSessionState>;
   retire(sessionId:string,handoff?:boolean):Promise<VideoSessionState>;
   pause(sessionId:string,benchmark?:VideoBenchmarkAction,handoff?:boolean):Promise<VideoSessionState>;
   seek(sessionId:string,positionMs:number):Promise<VideoSessionState>;
@@ -15,12 +15,13 @@ export interface VideoSessionPort {
   release(sessionId:string):Promise<{sessionId:string;released:boolean}>;
   setBounds(sessionId:string,bounds:VideoBounds):Promise<VideoSessionState>;
   state(sessionId:string):Promise<VideoSessionState>;
-  setTransform(sessionId:string,transform:{rotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState>;
+  setTransform(sessionId:string,transform:{rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState>;
   setVolume(sessionId:string,volume:number,crownDirection?:-1|1):Promise<VideoSessionState>;
   setMuted?(sessionId:string,muted:boolean):Promise<VideoSessionState>;
   setLoop(sessionId:string,loop:boolean):Promise<VideoSessionState>;
-  promote(sessionId:string,options:{replaceSessionId?:string;bounds?:VideoBounds;autoplay?:boolean;loop?:boolean;adoptPreparing?:boolean;benchmark?:VideoBenchmarkAction}):Promise<VideoSessionState>;
-  transition(options:{fromSessionId:string;toSessionId:string;progress:number;direction:VideoPagerDirection;bounds?:VideoBounds;benchmark?:VideoBenchmarkAction;trackPointer?:boolean}):Promise<VideoSessionTransitionState>;
+  setSpeed?(sessionId:string,speed:number):Promise<VideoSessionState>;
+  promote(sessionId:string,options:{replaceSessionId?:string;bounds?:VideoBounds;autoplay?:boolean;loop?:boolean;adoptPreparing?:boolean;transform?:VideoTransform;backgroundPlayback?:boolean;benchmark?:VideoBenchmarkAction}):Promise<VideoSessionState>;
+  transition(options:VideoSessionTransition):Promise<VideoSessionTransitionState>;
 }
 
 const defaultSessionPort:VideoSessionPort={
@@ -30,18 +31,23 @@ const defaultSessionPort:VideoSessionPort={
 
 let nextPoolId=1;
 const state=(value:VideoSessionState):VideoState=>({
-  appliedVolume:value.appliedVolume,audioTrackSelected:value.audioTrackSelected,bufferedMs:value.bufferedMs,networkStalled:value.networkStalled,presented:value.presented,metrics:value.metrics,ok:value.ok,state:value.state,positionMs:value.positionMs,durationMs:value.durationMs,completedLoops:value.completedLoops,loop:value.loop,
+  decoderAdmissionDeferred:value.decoderAdmissionDeferred,
+  isBuffering:value.isBuffering,playWhenReady:value.playWhenReady,nativePlaybackState:value.nativePlaybackState,playbackSuppressionReason:value.playbackSuppressionReason,loading:value.loading,frameHandoffPending:value.frameHandoffPending,appliedVolume:value.appliedVolume,audioTrackSelected:value.audioTrackSelected,bufferedMs:value.bufferedMs,networkStalled:value.networkStalled,presented:value.presented,metrics:value.metrics,ok:value.ok,state:value.state,positionMs:value.positionMs,durationMs:value.durationMs,completedLoops:value.completedLoops,loop:value.loop,
   width:value.width,height:value.height,volume:value.volume,volumeMax:value.volumeMax??15,volumeIndex:value.volumeIndex,muted:value.muted,
-  hasCachedFirstFrame:value.hasCachedFirstFrame,sourceGeneration:value.sourceGeneration,errorCode:value.errorCode,hasRenderedFirstFrame:value.hasRenderedFirstFrame,
+  hasCachedFirstFrame:value.hasCachedFirstFrame,sourceGeneration:value.sourceGeneration,errorCode:value.errorCode,hasRenderedFirstFrame:value.hasRenderedFirstFrame,speed:value.speed,
 });
 
-/** Retained surfaces, bounded by native codec and byte budgets. Three slots retain immediate neighbours; five retain two on each side.
- * Two-slot hosts retain the selected/likely neighbour.
- * Slot-local revisions prevent one neighbour cancelling the other. */
+/** One active player and one next/selected neighbour by default. An opted-in
+ * host can also bind a pixel-only standby. Native admission bounds codecs
+ * across every purpose, including transient replacements. */
 interface WarmSlot<S> {direction?:'next'|'prev';id:string;source?:S;identity?:string;ready:boolean;revision:number;recentlyActive?:boolean;prepareSeq?:number;operation?:HostOperation<VideoSessionState>;pending?:Promise<VideoState>}
 export class VideoSessionPool<Source extends {key:string}> {
   private initialPreparation?:{key:string;identity:string;generation:number;operation:HostOperation<VideoState>};
-  private prepareIdentity(options:VideoPrepare){return JSON.stringify([options.url,options.videoUrl,options.audioUrl,options.type,options.videoMime,options.videoWidth,options.videoHeight,Object.entries(options.headers??{}).sort()]);}
+  private prepareIdentity(options:VideoPrepare){return JSON.stringify([options.bypassCache,options.cacheOnlyPrepare,options.url,options.videoUrl,options.audioUrl,options.type,options.videoMime,options.videoWidth,options.videoHeight,options.maxVideoShortEdge,Object.entries(options.headers??{}).sort()]);}
+  protected readonly cacheOnlyAdmissionRetry:boolean=false;
+  private prepareNative(options:Parameters<VideoSessionPort['prepare']>[0]){
+    return this.port.prepare(this.cacheOnlyAdmissionRetry?{...options,cacheOnlyAdmissionRetry:true}:options);
+  }
   /** Begin a user-requested foreground prepare while navigation is being saved.
    * Hidden bounds retain the surface. The first visible prepare adopts it once. */
   prime(source:Source,options:VideoPrepare):HostOperation<VideoState>{
@@ -56,7 +62,9 @@ export class VideoSessionPool<Source extends {key:string}> {
   traceNeighbour(key:string,index:number,anchor:number){benchmark.begin('pool_stage',{pool_stage:'neighbour',source_ordinal:this.ordinal(key),queue_index:index,anchor_index:anchor,pool_generation:this.generation});}
   private loop=false;
   private transform:VideoTransform={};
+  private readonly poolId=nextPoolId++;
   private activeId:string;
+  private backgroundPlayback=false;
   private activeKey:string|undefined;
   private activeSource:Source|undefined;
   private activeIdentity:string|undefined;
@@ -75,9 +83,10 @@ export class VideoSessionPool<Source extends {key:string}> {
   private dragEpoch=0;
   private dragTracksPointer=false;
   private nativeDragKey:string|undefined;
-  private latestTransition:{slot:WarmSlot<Source>;trackPointer:boolean;dragEpoch:number;key:string;epoch:number;revision:number;fromId:string;toId:string;progress:number;direction:VideoPagerDirection;bounds:VideoBounds;benchmark?:VideoBenchmarkAction}|undefined;
-  constructor(private readonly port:VideoSessionPort=defaultSessionPort){
-    const id=nextPoolId++;
+  private latestTransition:(VideoSessionTransition & {slot:WarmSlot<Source>;dragEpoch:number;key:string;epoch:number;revision:number})|undefined;
+  constructor(private readonly port:VideoSessionPort=defaultSessionPort,private readonly waitForBudget=delay,
+              private readonly extraPixelStandby=false){
+    const id=this.poolId;
     this.activeId=`vp${id}a`;this.slots=Array.from({length:7},(_,i)=>({id:`vp${id}${String.fromCharCode(98+i)}`,ready:false,revision:0}));
   }
   async diagnostics(){
@@ -90,7 +99,8 @@ export class VideoSessionPool<Source extends {key:string}> {
   async supportsPrewarm(profile:VideoDecoderProfile={}):Promise<boolean>{
     const c=await this.port.capabilities(profile);
     this.independentKeyframes=c.independentKeyframes===true;
-    this.capacity=Math.max(1,Math.min(8,this.independentKeyframes?4:c.decoderLimit,c.maxSessions??2));
+    const pixelSlot=this.extraPixelStandby&&this.independentKeyframes&&c.decoderLimit>=2;
+    this.capacity=Math.max(1,Math.min(pixelSlot?3:Math.min(2,c.decoderLimit),c.maxSessions??2));
     this.keyframeCache=c.keyframeCache===true;
     this.slots.sort((a,b)=>Number(b===this.selected)-Number(a===this.selected)||Number(b.direction==='next')-Number(a.direction==='next'));
     await Promise.all(this.slots.slice(this.capacity-1).filter(s=>s.source||s.operation).map(s=>this.evict(s,'capacity')));
@@ -109,6 +119,7 @@ export class VideoSessionPool<Source extends {key:string}> {
   }
   retainNeighbours(keys:readonly string[]){for(const slot of this.slots)if(slot.source&&!keys.includes(slot.source.key))this.evict(slot,'stale');}
   prepare(source:Source,options:VideoPrepare):HostOperation<VideoState>{
+    this.backgroundPlayback=options.backgroundPlayback===true;
     this.transform={...(options.transform??this.transform)};
     options={...options,transform:this.transform};
     this.cancelNeighbourhood();
@@ -125,7 +136,7 @@ export class VideoSessionPool<Source extends {key:string}> {
         if(!current())throw Error('stale initial video preparation');
         let value=await this.syncLoop(this.activeId);
         if(!current())throw Error('stale initial video preparation');
-        if(options.autoplay===true)value=await this.port.play(this.activeId);
+        if(options.autoplay===true)value=await this.port.play(this.activeId,{backgroundPlayback:this.backgroundPlayback});
         if(!current())throw Error('stale initial video preparation');
         return state(value);
       }).finally(()=>{settled=true;});
@@ -138,17 +149,30 @@ export class VideoSessionPool<Source extends {key:string}> {
     if(warming)return this.adoptPreparing(warming,source,options);
     const own=++this.generation;this.activePrepareSeq=undefined;this.loop=options.loop===true;this.activeKey=source.key;this.activeSource=source;this.activeIdentity=this.prepareIdentity(options);
     const retired=this.slots.filter(slot=>slot.source||slot.operation).map(slot=>({slot,revision:slot.revision}));
-    if(!this.keyframeCache)for(const {slot} of retired)void this.evict(slot,'stale');
-    // Explicit sessions are foreground-only. Do not leak a legacy preference
-    // into the native API (which correctly rejects backgroundPlayback=true).
-    const {backgroundPlayback,...foreground}=options;
-    const operation=this.port.prepare({...foreground,sessionId:this.activeId,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(this.activeId),prewarm:false,autoplay:options.autoplay===true});
-    return {cancel:()=>operation.cancel(),result:operation.result.then(value=>{
-      if(own!==this.generation)throw new Error('stale video session preparation');
+    for(const {slot} of retired)void this.evict(slot,'stale');
+    const foreground={...options,sessionId:this.activeId,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(this.activeId),prewarm:false,autoplay:options.autoplay===true};
+    let operation=this.prepareNative(foreground),wait:HostOperation<void>|undefined,cancelled=false;
+    const current=()=>!cancelled&&own===this.generation;
+    const result=(async()=>{
+      let value:VideoSessionState;
+      try{value=await operation.result;}catch(error){
+        const failure=error as {code?:string;message?:string}|undefined;
+        if(!current()||failure?.code!=='decoder_admission_deferred'||failure.message!=='video_memory_budget_deferred')throw error;
+        // The outgoing surface can still be in the last PSS observation.
+        // Give the process sampler one cycle, then reserve for the same source.
+        wait=this.waitForBudget(1100);
+        await wait.result;
+        if(!current())throw new Error('stale video session preparation');
+        wait=undefined;
+        operation=this.prepareNative(this.transform===foreground.transform?foreground:{...foreground,transform:this.transform});
+        value=await operation.result;
+      }
+      if(!current())throw new Error('stale video session preparation');
       // Reveal a cached native frame before releasing unrelated codec leases.
       if(this.keyframeCache)for(const {slot,revision} of retired)if(slot.revision===revision)void this.evict(slot,'stale');
       return this.syncLoop(this.activeId).then(state);
-    })};
+    })();
+    return {result,cancel:()=>{cancelled=true;(wait??operation).cancel();}};
   }
   /** A released gesture owns this source now. Keep its in-flight transport,
    * extractor and decoder instead of cancelling them and preparing it again. */
@@ -169,17 +193,24 @@ export class VideoSessionPool<Source extends {key:string}> {
     const result=(async()=>{
       const loop=this.loop;
       let promoted:VideoSessionState;
-      try{if(Object.keys(this.transform).length)await this.port.setTransform(id,this.transform);promoted=await this.port.promote(id,{replaceSessionId:replacedId,bounds:options.bounds,autoplay:options.autoplay===true,loop,adoptPreparing:true,...(options.benchmark?{benchmark:options.benchmark}:{})});}
+      try{
+        // Claim the pending decoder and cancel its speculative deadline in one
+        // host command. Transform-first could lose the slot at the 10s boundary.
+        promoted=await this.port.promote(id,{replaceSessionId:replacedId,bounds:options.bounds,autoplay:options.autoplay===true,loop,adoptPreparing:true,transform:this.transform,backgroundPlayback:this.backgroundPlayback,...(options.benchmark?{benchmark:options.benchmark}:{})});
+        // Older hosts ignore the atomic transform argument.
+        if(Object.keys(this.transform).length)await this.port.setTransform(id,this.transform);
+      }
       catch(error){
         const failure=error as {code?:string;message?:string};
         // Native expiry can win between guest selection and host promotion.
         // Only this absent-session acknowledgement permits one cold prepare.
         // Transport, authorization and decoder failures remain terminal.
-        if(failure.code!=='invalid_argument'||failure.message!=='unknown_video_session'||cancelled||own!==this.generation)throw error;
-        const {backgroundPlayback,...foreground}=options;
+        const expired= failure.code==='not_ready'&&failure.message==='video_prewarm_unavailable'||failure.code==='invalid_argument'&&failure.message==='unknown_video_session';
+        if(!expired||cancelled||own!==this.generation)throw error;
+        const foreground=options;
         await this.port.retire(replacedId,true).catch(()=>undefined);
         if(cancelled||own!==this.generation)throw Error('stale video session adoption');
-        recovery=this.port.prepare({...foreground,sessionId:id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(id),prewarm:false,autoplay:options.autoplay===true});
+        recovery=this.prepareNative({...foreground,sessionId:id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(id),prewarm:false,autoplay:options.autoplay===true});
         promoted=await recovery.result;
       }
       if(cancelled||own!==this.generation)throw Error('stale video session adoption');
@@ -194,7 +225,7 @@ export class VideoSessionPool<Source extends {key:string}> {
     })().finally(()=>{settled=true;});
     return {result,cancel:()=>{if(cancelled||settled)return;cancelled=true;if(own===this.generation){this.generation++;operation?.cancel();recovery?.cancel();}}};
   }
-  async prewarm(source:Source,options:VideoPrepare,direction?:'next'|'prev',background=false):Promise<VideoState>{
+  async prewarm(source:Source,options:VideoPrepare & {retainKeyframe?:boolean},direction?:'next'|'prev',background=false):Promise<VideoState>{
     if(source.key===this.activeKey)return this.state();
     let slot=this.slots.find(s=>s.source?.key===source.key);
     if(slot?.ready&&slot.identity===this.prepareIdentity(options))return this.port.state(slot.id).then(state);
@@ -209,14 +240,15 @@ export class VideoSessionPool<Source extends {key:string}> {
     // claim the same temporarily empty slot while its old codec is closing.
     target.recentlyActive=false;target.source=source;target.identity=this.prepareIdentity(options);target.ready=false;target.direction=direction;
     const seq=benchmark.begin('prewarm_requested',{generation:own,direction,source_ordinal:this.ordinal(source.key),slot_ordinal:this.slotOrdinal(target.id),pool_generation:this.generation});target.prepareSeq=seq;
-    const {backgroundPlayback,...foreground}=options;
+    const {backgroundPlayback,retainKeyframe,...foreground}=options;
     let operation:HostOperation<VideoSessionState>|undefined;
     const valid=()=>own===target.revision&&target.source?.key===source.key;
     const pending=(async()=>{try{
       if(released)await released;
       if(!valid())throw new Error('stale video session prewarm reservation');
       let preparedLoop=this.loop;
-      operation=this.port.prepare({...foreground,transform:this.transform,loop:preparedLoop,sessionId:target.id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(target.id),prepareSeq:seq,prewarm:true,autoplay:false,muted:false});
+      operation=this.prepareNative({...foreground,transform:this.transform,loop:preparedLoop,sessionId:target.id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(target.id),prepareSeq:seq,prewarm:true,autoplay:false,muted:false,
+        ...(retainKeyframe&&this.independentKeyframes?{keyframeOnly:true,retainKeyframe:true}:{})});
       target.operation=operation;
       const value=await operation.result;
       if(!valid())throw new Error('stale video session prewarm');
@@ -236,11 +268,11 @@ export class VideoSessionPool<Source extends {key:string}> {
   /** Decode the bounded neighbourhood once, retaining pixels after codec eviction.
    * Loaders run serially and must use already-authorized media (no detail fetch).
    * The nearest two live standbys are restored last on small codec budgets. */
-  async warmNeighbourhood(loaders:readonly (()=>Promise<{source:Source;options:VideoPrepare;direction:'next'|'prev'}|undefined>)[]):Promise<void>{
-    if(this.independentKeyframes||!this.keyframeCache||this.capacity<2)return;
+  async warmNeighbourhood(loaders:readonly (()=>Promise<{source:Source;options:VideoPrepare;direction:'next'|'prev';onFailure?:(error:unknown)=>void}|undefined>)[]):Promise<void>{
+    if(this.capacity<=2||this.independentKeyframes||!this.keyframeCache)return;
     this.cancelNeighbourhood();const revision=this.neighbourhoodRevision,generation=this.generation;
     const current=()=>revision===this.neighbourhoodRevision&&generation===this.generation;
-    const nearest:{source:Source;options:VideoPrepare;direction:'next'|'prev'}[]=[];
+    const nearest:{source:Source;options:VideoPrepare;direction:'next'|'prev';onFailure?:(error:unknown)=>void}[]=[];
     const loaded:typeof nearest=[];
     const deadline=Date.now()+30_000;
     const foregroundReady=async()=>{
@@ -262,7 +294,7 @@ export class VideoSessionPool<Source extends {key:string}> {
           catch(error){
             const value=error as {code?:string;message?:string};
             if(!current())return;
-            if(value.message!=='video_foreground_busy'&&value.code!=='cancelled')throw error;
+            if(value.message!=='video_foreground_busy'&&value.code!=='cancelled'){entry.onFailure?.(error);throw error;}
             if(Date.now()>=deadline)return;
             this.neighbourhoodWait=delay(250);await this.neighbourhoodWait.result;this.neighbourhoodWait=undefined;
           }
@@ -273,7 +305,7 @@ export class VideoSessionPool<Source extends {key:string}> {
       for(const entry of live){
         if(!current()||!await foregroundReady())return;
         try{await this.prewarm(entry.source,entry.options,entry.direction,true);}
-        catch(error){if(String((error as {code?:unknown})?.code)==='resource_exhausted'){await this.supportsPrewarm(entry.options);return;}throw error;}
+        catch(error){if(String((error as {code?:unknown})?.code)==='resource_exhausted'){await this.supportsPrewarm(entry.options);return;}if(current())entry.onFailure?.(error);throw error;}
       }
     }finally{if(current())this.neighbourhoodSlot=undefined;}
   }
@@ -300,7 +332,7 @@ export class VideoSessionPool<Source extends {key:string}> {
     if(!current())return;
     this.neighbourhoodSlot=slot;
     const {backgroundPlayback,...foreground}=options;
-    const operation=this.port.prepare({...foreground,sessionId:slot.id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(slot.id),prewarm:true,keyframeOnly:true,autoplay:false});
+    const operation=this.prepareNative({...foreground,sessionId:slot.id,sourceOrdinal:this.ordinal(source.key),slotOrdinal:this.slotOrdinal(slot.id),prewarm:true,keyframeOnly:true,autoplay:false});
     slot.operation=operation;
     try{const value=await operation.result;if(!value.keyframeAvailable)throw Error('keyframe_unavailable');}
     finally{if(slot.operation===operation)slot.operation=undefined;}
@@ -319,32 +351,34 @@ export class VideoSessionPool<Source extends {key:string}> {
   /** Rebound and programmatic transitions must never reacquire a live pointer. */
   endDrag(){this.dragTracksPointer=false;this.invalidateNativeDrag();}
   private invalidateNativeDrag(){this.dragEpoch++;this.nativeDragKey=undefined;this.latestTransition=undefined;}
-  async transition(progress:number,direction:VideoPagerDirection,bounds:VideoBounds,benchmark?:VideoBenchmarkAction):Promise<void>{
+  async transition(progress:number,direction:VideoPagerDirection,bounds:VideoBounds,benchmark?:VideoBenchmarkAction,rotationDeg?:number):Promise<void>{
     if(this.promoting)throw Error('stale video session transition during promotion');
     const slot=this.selected??this.slots.find(s=>s.ready);if(!slot?.source||!(slot.ready||this.independentKeyframes&&slot.operation))throw new Error('video session target is not prewarmed');
-    const key=JSON.stringify([this.generation,slot.revision,this.activeId,slot.id,direction,bounds]);
+    const key=JSON.stringify([this.generation,slot.revision,this.activeId,slot.id,direction,bounds,rotationDeg]);
     if(!benchmark&&this.nativeDragKey===key)return;
-    this.selected=slot;this.latestTransition={slot,trackPointer:this.dragTracksPointer,dragEpoch:this.dragEpoch,key,epoch:this.generation,revision:slot.revision,fromId:this.activeId,toId:slot.id,progress:Math.max(0,Math.min(1,progress)),direction,bounds,...(benchmark?{benchmark}:{})};
+    this.selected=slot;this.latestTransition={slot,trackPointer:this.dragTracksPointer,dragEpoch:this.dragEpoch,key,epoch:this.generation,revision:slot.revision,fromSessionId:this.activeId,toSessionId:slot.id,progress:Math.max(0,Math.min(1,progress)),direction,bounds,rotationDeg,...(benchmark?{benchmark}:{})};
     if(this.transitionRunning)return this.transitionRunning;
     this.transitionRunning=(async()=>{while(this.latestTransition){
-      const {slot,dragEpoch,key,epoch,revision,fromId,toId,...next}=this.latestTransition;this.latestTransition=undefined;
-      if(epoch!==this.generation||revision!==slot.revision||fromId===toId||!next.benchmark&&this.nativeDragKey===key)continue;
-      const reply=await this.port.transition({fromSessionId:fromId,toSessionId:toId,...next});
+      const {slot,dragEpoch,key,epoch,revision,...next}=this.latestTransition;this.latestTransition=undefined;
+      if(epoch!==this.generation||revision!==slot.revision||next.fromSessionId===next.toSessionId||!next.benchmark&&this.nativeDragKey===key)continue;
+      const reply=await this.port.transition(next);
       if(reply.nativeTracking===true&&dragEpoch===this.dragEpoch&&epoch===this.generation&&revision===slot.revision)this.nativeDragKey=key;
     }})();
     try{await this.transitionRunning;}finally{this.transitionRunning=undefined;}
   }
-  async promote(direction:VideoPagerDirection,bounds:VideoBounds,autoplay=true,benchmark?:VideoBenchmarkAction,retainKeys:readonly string[]=[]):Promise<{source:Source;state:VideoState}>{
+  async promote(direction:VideoPagerDirection,bounds:VideoBounds,autoplay=true,benchmark?:VideoBenchmarkAction,retainKeys:readonly string[]=[],transform?:VideoTransform):Promise<{source:Source;state:VideoState}>{
     const slot=this.selected??this.slots.find(s=>s.ready),target=slot?.source;if(!slot||!target||!slot.ready)throw new Error('video session target is not prewarmed');
     if(this.promoting)throw Error('stale video session promotion');
     this.endDrag();this.promoting=true;
+    const previousTransform=this.transform;
     try{
     if(this.transitionRunning)await this.transitionRunning;
     const own=this.generation,id=slot.id,identity=slot.identity,prepareSeq=slot.prepareSeq;
     const loop=this.loop;
     // The ready receipt can outlive its cached pixels. A committed selection
     // still owns this authorized source and may finish preparing on black.
-    const promoted=await this.port.promote(id,{replaceSessionId:this.activeId,bounds,autoplay,loop,adoptPreparing:true,...(benchmark?{benchmark}:{})});
+    const promotionTransform=this.transform===previousTransform?transform:this.transform;
+    const promoted=await this.port.promote(id,{replaceSessionId:this.activeId,bounds,autoplay,loop,adoptPreparing:true,transform:promotionTransform,backgroundPlayback:this.backgroundPlayback,...(benchmark?{benchmark}:{})});
     // A fast swipe can retire the initial active before it decoded anything.
     // Retain its source, but never label that surface ready without host proof.
     const retired=typeof promoted.replacedHasRenderedFirstFrame==='boolean'?{hasRenderedFirstFrame:promoted.replacedHasRenderedFirstFrame,state:'prewarmed'}:await this.port.state(this.activeId).catch(()=>undefined);
@@ -356,6 +390,12 @@ export class VideoSessionPool<Source extends {key:string}> {
     slot.recentlyActive=true;slot.id=this.activeId;slot.direction=direction==='up'?'prev':'next';slot.source=this.activeSource;slot.identity=this.activeIdentity;slot.ready=!!this.activeSource&&(retired?.hasRenderedFirstFrame===true||promoted.replacedHasCachedFirstFrame===true)&&retired?.state!=='error';slot.revision++;
     this.activeId=id;this.activeKey=target.key;this.activeSource=target;this.activeIdentity=identity;this.selected=undefined;
     for(const other of this.slots)if(other!==slot&&!retainKeys.includes(other.source?.key??''))this.evict(other,'stale');
+    if(transform&&this.transform===previousTransform){
+      this.transform={...transform};
+      const sameTransform=(Object.keys({...previousTransform,...transform}) as (keyof VideoTransform)[])
+        .every(key=>previousTransform[key]===transform[key]);
+      if(!sameTransform)this.updateNeighbourTransforms();
+    }
     return {source:target,state:state(promoted)};
     }finally{this.promoting=false;}
   }
@@ -366,8 +406,10 @@ export class VideoSessionPool<Source extends {key:string}> {
     // whose receipt failed; a reused slot belongs to a newer request.
     void work.catch(async()=>{if(slot.revision===revision&&slot.id===id)await this.evict(slot,'failure');}).catch(()=>{});
   }
-  async setLoop(loop:boolean):Promise<void>{this.loop=loop;for(const slot of this.slots.filter(s=>s.ready))this.neighbourUpdate(slot,this.syncLoop(slot.id));if(this.activeKey)await this.syncLoop(this.activeId);}
-  play():Promise<VideoState>{return this.port.play(this.activeId).then(state);}
+  async setLoop(loop:boolean):Promise<void>{if(loop===this.loop)return;this.loop=loop;for(const slot of this.slots.filter(s=>s.ready))this.neighbourUpdate(slot,this.syncLoop(slot.id));if(this.activeKey)await this.syncLoop(this.activeId);}
+  /** Active session only; neighbours start at 1x and the caller re-applies its speed after a page change. */
+  setSpeed(speed:number):Promise<VideoState>{if(!this.port.setSpeed)return Promise.reject(Object.assign(new Error("video.session.setSpeed is unavailable"),{code:"unsupported"}));return this.port.setSpeed(this.activeId,speed).then(state);}
+  play():Promise<VideoState>{return this.port.play(this.activeId,{backgroundPlayback:this.backgroundPlayback}).then(state);}
   retire(handoff=false):Promise<VideoState>{this.cancelNeighbourhood();return this.port.retire(this.activeId,handoff).then(state);}
   pause(benchmark?:VideoBenchmarkAction,handoff=false):Promise<VideoState>{return this.port.pause(this.activeId,benchmark,handoff).then(state);}
   seek(positionMs:number):Promise<VideoState>{return this.port.seek(this.activeId,positionMs).then(state);}
@@ -376,16 +418,19 @@ export class VideoSessionPool<Source extends {key:string}> {
   // receipt without ending the recognizer's still-active physical gesture.
   setBounds(bounds:VideoBounds):Promise<VideoState>{this.invalidateNativeDrag();return this.port.setBounds(this.activeId,bounds).then(state);}
   state():Promise<VideoState>{return this.port.state(this.activeId).then(state);}
-  async setTransform(transform:VideoTransform):Promise<VideoState>{
-    this.transform={...transform};
+  private updateNeighbourTransforms(){
     // Include cached and decoding neighbours. Their pixels and native drag
     // offsets stay in place; changing presentation must never re-prepare media.
     const neighbours=this.slots.filter(s=>s.source&&(s.ready||s.operation));
     for(const slot of neighbours)this.neighbourUpdate(slot,this.port.setTransform(slot.id,this.transform));
+  }
+  async setTransform(transform:VideoTransform,updateNeighbours=true):Promise<VideoState>{
+    this.transform={...transform};
+    if(updateNeighbours)this.updateNeighbourTransforms();
     const active=await this.port.setTransform(this.activeId,this.transform);
     return state(active);
   }
   setMuted(muted:boolean):Promise<VideoState>{if(!this.port.setMuted)return Promise.reject(new Error("unsupported"));return this.port.setMuted(this.activeId,muted).then(state);}
   setVolume(volume:number,crownDirection?:-1|1):Promise<VideoState>{return this.port.setVolume(this.activeId,volume,crownDirection).then(state);}
-  async releaseAll():Promise<void>{this.endDrag();this.cancelNeighbourhood();this.initialPreparation?.operation.cancel();this.initialPreparation=undefined;this.generation++;this.latestTransition=undefined;this.activeKey=undefined;this.activeSource=undefined;this.activeIdentity=undefined;await Promise.allSettled([this.port.release(this.activeId),...this.slots.map(s=>this.evict(s,'release'))]);}
+  async releaseAll():Promise<void>{this.endDrag();this.cancelNeighbourhood();this.initialPreparation?.operation.cancel();this.initialPreparation=undefined;this.generation++;this.latestTransition=undefined;this.activeKey=undefined;this.activeSource=undefined;this.activeIdentity=undefined;const retiredId=this.activeId;this.activeId=`vp${this.poolId}r${this.generation}a`;await Promise.allSettled([this.port.release(retiredId),...this.slots.map(s=>this.evict(s,'release'))]);}
 }

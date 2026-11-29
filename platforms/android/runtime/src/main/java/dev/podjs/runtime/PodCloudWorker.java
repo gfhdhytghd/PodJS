@@ -18,7 +18,8 @@ public final class PodCloudWorker extends Worker {
         "sql.query","sql.execute","sql.transaction","sql.notify","secure.keys","secure.get","secure.set","secure.delete","secure.update","secure.compareAndSet","secure.acquire","secure.release",
         "crypto.v2.signingKey","crypto.v2.sign","crypto.v2.verify","crypto.v2.encrypt","crypto.v2.decrypt","crypto.v2.gunzip","crypto.random","crypto.hash","crypto.hmacSha256","crypto.verifyP256","crypto.ecdhPublicKey","crypto.ecdhUnwrap","crypto.hkdfSha256",
         "crypto.aesGcmEncrypt","crypto.aesGcmDecrypt","crypto.largeAesGcmEncrypt","crypto.gunzipSealedParts","crypto.closeSealedGzip","crypto.openSealedParts","crypto.largeAesGcmDecrypt","crypto.gzip","crypto.gunzip",
-        "log.append","http.download","uri.parse","file.list","file.createTemp","file.read","file.write","file.publishBytes","file.stat","file.hash","file.commit","file.compose","file.delete",
+        "log.append","http.download","uri.parse","file.list","file.createTemp","file.read","file.write","file.publishBytes","file.publishUtf8","file.syncDirectory","file.stat","file.hash","file.commit","file.compose","file.delete",
+        "file.resumable.stage","file.resumable.status","file.resumable.missing","file.resumable.finalize","file.resumable.release",
         "file.gzip","file.gunzip","file.htmlText","file.openText","file.readTextChunk","file.closeText"
     )));
     public PodCloudWorker(Context context,WorkerParameters params){super(context,params);}
@@ -121,8 +122,8 @@ public final class PodCloudWorker extends Worker {
                     if(isStopped()){status="stopped";outcomeCode="stopped";if(queuedToken!=null){PodCloudWork.next(context,queuedToken,requestId,false,manualToken==null);return Result.success();}return getRunAttemptCount()<3?Result.retry():Result.failure();}
                     String code=outcome.optString("code"),guestStatus=outcome.optString("status");outcomeCode=CloudWorkerOutcome.code(code);
                     if(CloudWorkerOutcome.benign(code)){status="yielded";PodCloudWork.chargeCpuFor(context,queuedToken,android.os.Process.getElapsedCpuTime()-cpuBegan,false);if(manualToken!=null)PodCloudWork.yielded(context,manualToken,requestId);return Result.success();}
-                    status="deadline_exceeded".equals(code)?"deadline_exceeded":"completed".equals(code)&&"success".equals(guestStatus)?"success":"completed".equals(code)&&"retry".equals(guestStatus)?"retry":"guest_failed";
-                    if(("deadline_exceeded".equals(code)||"completed".equals(code)&&"retry".equals(guestStatus))&&queuedToken!=null){
+                    status="memory_budget_deferred".equals(code)?"retry":"deadline_exceeded".equals(code)?"deadline_exceeded":"completed".equals(code)&&"success".equals(guestStatus)?"success":"completed".equals(code)&&"retry".equals(guestStatus)?"retry":"guest_failed";
+                    if(("memory_budget_deferred".equals(code)||"deadline_exceeded".equals(code)||"completed".equals(code)&&"retry".equals(guestStatus))&&queuedToken!=null){
                         boolean progress="completed".equals(code)&&outcome.optBoolean("progress",false);
                         boolean bounded="completed".equals(code)&&"bounded".equals(outcome.optString("retryClass"));
                         PodCloudWork.chargeCpuFor(context,queuedToken,android.os.Process.getElapsedCpuTime()-cpuBegan,progress);

@@ -13,6 +13,10 @@ import android.widget.EditText;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import java.io.Closeable;
+import java.io.IOException;
+import java.net.SocketException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ExecutorService;
@@ -22,6 +26,9 @@ import java.util.concurrent.Future;
 final class PodServices implements Closeable {
     private java.util.function.Consumer<String> debugExternalSink;
     interface Sink { void complete(String event); }
+    interface ByteBridge {byte[] take(int id);int put(byte[] bytes);void drop(int id);}
+    private ByteBridge byteBridge;
+    void attachByteBridge(ByteBridge bridge){byteBridge=bridge;}
     private final Context context;
     final PodActivityState activityState = new PodActivityState();
     final PodModalState modalState = new PodModalState();
@@ -84,6 +91,13 @@ final class PodServices implements Closeable {
             }catch(Exception error){main.post(()->done.accept(null));}
         });
     }
+    private Runnable unsubscribeMemory=()->{};
+    private void trimMemory(int level){
+        if(closed)return;
+        if(level>0){imageWorkers.execute(()->{try{images.execute("image.release",new JSONObject());}catch(Exception ignored){}});textWorker.execute(paragraphLayouts::clear);sqlWorker.execute(()->{if(database!=null&&!database.inTransaction())database.execSQL("PRAGMA shrink_memory");});}
+        PodMediaMemoryAccounting.trim(level);
+        try{sink.complete(new JSONObject().put("t","memory.pressure").put("level",level).toString());}catch(Exception ignored){}
+    }
     private final Handler main = new Handler(Looper.getMainLooper());
     interface PaintAwaiter {Runnable await(java.util.function.Consumer<Boolean> complete);}
     private PaintAwaiter paintAwaiter;
@@ -96,7 +110,9 @@ final class PodServices implements Closeable {
     },"Pod"+lane+(headlessWork?"BG":"FG")));}
     private final ExecutorService worker = serviceExecutor("Device");
     private final ExecutorService contentWorker = serviceExecutor("Content");
+    private final ExecutorService rangeWorker = serviceExecutor("FileRanges");
     private PodDeviceServices contentDevice;
+    private PodResumableObjects resumableObjects;
     private PodContentFiles contentFiles;
     private volatile PodHttpServices contentHttp;
     // Secure UI actions bypass this guest's file/cache queue as well as headless work.
@@ -134,8 +150,9 @@ final class PodServices implements Closeable {
     private final PodBleProvisionServices provisioning;
     private final PodBluetoothPermission provisionPermission;
     private final PodNetworkServices networks;
+    private final ExecutorService frameRevocation=serviceExecutor("FrameRevocation");
     private final ExecutorService streamWorkers=Executors.newFixedThreadPool(9);
-    private final ExecutorService imageWorkers=Executors.newFixedThreadPool(4);
+    private final ExecutorService imageWorkers=Executors.newFixedThreadPool(PodProcessMemoryBudget.limit()>0?1:4);
     private final PodBrowserServices browser;
     private PodBackgroundServices background;
     private volatile PodSyncServices sync;
@@ -268,7 +285,7 @@ final class PodServices implements Closeable {
         volatile PodSiteChallengeServices.Callback challengeCallback;
         String videoSessionId;
     }
-    PodServices(Context context, Sink sink) { long step=PodStartupTrace.now(); PodTakeover.requireReady(context); this.context = context; this.sink = sink; unsubscribeData=ProcessDataSignals.subscribe(context.getPackageName(),topic->main.post(()->{if(!closed&&!headlessWork)try{sink.complete(new JSONObject().put("t","sql.changed").put("topic",topic).toString());}catch(Exception ignored){}})); textBitmapStats=memoryEnabled(context)?new PodTextRasterServices.Stats():null; device = new PodDeviceServices(context); PodStartupTrace.stage("servicesDevice",step);step=PodStartupTrace.now(); media = new PodMediaServices(context, event -> { if (!closed) sink.complete(event); }); PodStartupTrace.stage("servicesAudio",step);step=PodStartupTrace.now(); videoDecoderBudget=new PodVideoDecoderBudget(PodVideoSessionServices.MAX_SESSIONS); mediaPrefixCache=new PodMediaPrefixCache(new java.io.File(context.getCacheDir(),"podjs-media-prefix"));mediaPrefixCache.frameRoot=PodTakeover.filesRoot(context);mediaPrefixCache.batteryPercent=()->{android.os.BatteryManager b=(android.os.BatteryManager)context.getSystemService(Context.BATTERY_SERVICE);return b==null?-1:b.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);};mediaPrefixCache.setResultSink(event->main.post(()->{if(!closed)sink.complete(event.toString());})); PodStartupTrace.stage("servicesCache",step);step=PodStartupTrace.now();video = new PodVideoServices(context,videoDecoderBudget,mediaPrefixCache); videoSessions=new PodVideoSessionServices(context,videoDecoderBudget,mediaPrefixCache); PodStartupTrace.stage("servicesVideo",step);step=PodStartupTrace.now(); mediaSurfaces = new PodMediaSurfaceServices(context); inlineText = new PodInlineTextInput(context,event->{if(!closed)sink.complete(event);}); images = new PodImageServices(context); http = new PodHttpServices(context); byteStreams = new PodByteStreamServices(context); webSockets = new PodWebSocketServices(context,byteStreams); discovery = new PodDiscoveryServices(context); bleDiscovery = new PodBleDiscoveryServices(context); provisioning=new PodBleProvisionServices(context); provisionPermission=new PodBluetoothPermission(context,0x5056,PodBlePermissions.required(android.os.Build.VERSION.SDK_INT,false,true)); PodStartupTrace.stage("servicesIo",step);step=PodStartupTrace.now(); networks = new PodNetworkServices(context,event->{if(!closed)sink.complete(event);}); browser = new PodBrowserServices(context); browserAuth = new PodBrowserAuthServices(context); siteChallenge = new PodSiteChallengeServices(context);  PodStartupTrace.stage("servicesNetwork",step);step=PodStartupTrace.now();acoustic=new PodAcousticServices(context);guidedWifi=new PodGuidedWifiServices(context,acoustic); PodStartupTrace.stage("servicesAcoustic",step);step=PodStartupTrace.now();
+    PodServices(Context context, Sink sink) { unsubscribeMemory=PodProcessMemoryBudget.observe(this::trimMemory); long step=PodStartupTrace.now(); PodTakeover.requireReady(context); this.context = context; this.sink = sink; unsubscribeData=ProcessDataSignals.subscribe(context.getPackageName(),topic->main.post(()->{if(!closed&&!headlessWork)try{sink.complete(new JSONObject().put("t","sql.changed").put("topic",topic).toString());}catch(Exception ignored){}})); textBitmapStats=memoryEnabled(context)?new PodTextRasterServices.Stats():null; device = new PodDeviceServices(context); PodStartupTrace.stage("servicesDevice",step);step=PodStartupTrace.now(); media = new PodMediaServices(context, event -> { if (!closed) sink.complete(event); }); PodStartupTrace.stage("servicesAudio",step);step=PodStartupTrace.now(); videoDecoderBudget=new PodVideoDecoderBudget(PodVideoSessionServices.MAX_SESSIONS); mediaPrefixCache=new PodMediaPrefixCache(new java.io.File(context.getCacheDir(),"podjs-media-prefix"));mediaPrefixCache.frameRoot=PodTakeover.filesRoot(context);mediaPrefixCache.batteryPercent=()->{android.os.BatteryManager b=(android.os.BatteryManager)context.getSystemService(Context.BATTERY_SERVICE);return b==null?-1:b.getIntProperty(android.os.BatteryManager.BATTERY_PROPERTY_CAPACITY);};mediaPrefixCache.setResultSink(event->main.post(()->{if(!closed)sink.complete(event.toString());})); PodStartupTrace.stage("servicesCache",step);step=PodStartupTrace.now();video = new PodVideoServices(context,videoDecoderBudget,mediaPrefixCache); videoSessions=new PodVideoSessionServices(context,videoDecoderBudget,mediaPrefixCache); PodStartupTrace.stage("servicesVideo",step);step=PodStartupTrace.now(); mediaSurfaces = new PodMediaSurfaceServices(context); inlineText = new PodInlineTextInput(context,event->{if(!closed)sink.complete(event);}); images = new PodImageServices(context); http = new PodHttpServices(context); byteStreams = new PodByteStreamServices(context,(lease,objects,chunks)->resumable().stageGroup(lease,objects,chunks)); webSockets = new PodWebSocketServices(context,byteStreams); discovery = new PodDiscoveryServices(context); bleDiscovery = new PodBleDiscoveryServices(context); provisioning=new PodBleProvisionServices(context); provisionPermission=new PodBluetoothPermission(context,0x5056,PodBlePermissions.required(android.os.Build.VERSION.SDK_INT,false,true)); PodStartupTrace.stage("servicesIo",step);step=PodStartupTrace.now(); networks = new PodNetworkServices(context,event->{if(!closed)sink.complete(event);}); browser = new PodBrowserServices(context); browserAuth = new PodBrowserAuthServices(context); siteChallenge = new PodSiteChallengeServices(context);  PodStartupTrace.stage("servicesNetwork",step);step=PodStartupTrace.now();acoustic=new PodAcousticServices(context);guidedWifi=new PodGuidedWifiServices(context,acoustic); PodStartupTrace.stage("servicesAcoustic",step);step=PodStartupTrace.now();
         acousticPermission=new PodBluetoothPermission(context,0x5045,new String[]{android.Manifest.permission.RECORD_AUDIO});
         guidedPermission=new PodBluetoothPermission(context,0x5046,android.os.Build.VERSION.SDK_INT>=33?new String[]{android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.ACCESS_FINE_LOCATION,android.Manifest.permission.NEARBY_WIFI_DEVICES}:new String[]{android.Manifest.permission.RECORD_AUDIO,android.Manifest.permission.ACCESS_FINE_LOCATION});
         notificationPermission=new PodNotificationPermission(context); bluetoothPermission=new PodBluetoothPermission(context); discoveryPermission=new PodBluetoothPermission(context,0x5044,PodBleDiscoveryServices.permissions()); location=new PodLocationServices(context); }
@@ -313,8 +330,24 @@ final class PodServices implements Closeable {
         if (closed) return;
         if (command.optInt("version") != 1) { failure(id,"unsupported","Unsupported service version"); return; }
         if (id <= 0 || requests.containsKey(id)) { failure(id,"invalid_argument","Invalid request id"); return; }
-        String method = command.getString("method");
+        String requestedMethod = command.getString("method");
+        boolean binary=requestedMethod.endsWith(".bytes");
+        final String method=binary?requestedMethod.substring(0,requestedMethod.length()-6):requestedMethod;
         JSONObject args = command.getJSONObject("args");
+        args.remove("_podBytes");args.remove("_podByteMode");
+        if(binary){
+            if(byteBridge==null||!java.util.Arrays.asList("stream.read","stream.write","stream.framedData","file.read","file.write","file.resumable.stage","file.publishBytes").contains(method)){failure(id,"unsupported","Byte method unavailable");return;}
+            if("file.read".equals(method)){
+                Object max=args.opt("maxBytes");double n=max instanceof Number?((Number)max).doubleValue():65536;
+                if(!(max==null||max instanceof Number)||n<1||n>65536||n!=Math.rint(n)){failure(id,"invalid_argument","Invalid byte read size");return;}
+            }
+            args.put("_podByteMode",true);
+            if(args.has("byteHandle")){
+                byte[] bytes=byteBridge.take(args.getInt("byteHandle"));args.remove("byteHandle");
+                if(bytes==null){failure(id,"invalid_argument","Unknown byte attachment");return;}
+                args.put("_podBytes",bytes);
+            }
+        }
         Request request = new Request();
         request.method = method;
         // Closing an owned session must not wait behind its blocked receive/RPC.
@@ -431,10 +464,13 @@ final class PodServices implements Closeable {
         if (method.startsWith("video.session.")) {
             request.videoSessionId=args.optString("sessionId",null);
             videoSessions.dispatch(method,args,new PodVideoSessionServices.Callback(){
+                public void stateChanged(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.stateChanged").put("value",value).toString()); } catch(Exception ignored) {} }
+                public void progress(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.progress").put("value",value).toString()); } catch(Exception ignored) {} }
                 public void volumeChanged(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.audioChanged").put("value",value).toString()); } catch(Exception ignored) {} }
                 public void firstFrame(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.firstFrame").put("value",value).toString()); } catch(Exception error) { android.util.Log.w("PodJS","Video first frame event unavailable"); } }
                 public void complete(JSONObject value){if(requests.remove(id,request))reply(id,true,value,null,null);}
                 public void fail(String code,String message){if(requests.remove(id,request))failure(id,code,message);}
+                public void fail(String code,String message,int mirrorIndex){if(requests.remove(id,request))reply(id,false,null,code,message,mirrorIndex);}
             });
             return;
         }
@@ -443,14 +479,17 @@ final class PodServices implements Closeable {
         }
         if (method.equals("video.cache.local.hide")) {main.post(()->{if(mediaPrefixCache.startupPreview!=null)mediaPrefixCache.startupPreview.hide(args.optLong("token"));if(requests.remove(id,request))reply(id,true,new JSONObject(),null,null);});return;}
         if (method.startsWith("video.cache.")) {
-            streamWorkers.execute(()->{try{JSONObject result=mediaPrefixCache.execute(method,args);if(requests.remove(id,request))reply(id,true,result,null,null);}catch(Exception error){if(requests.remove(id,request))failure(id,mediaPrefixCache.trafficStopped()?"media_traffic_stopped":"media_cache_error","Media prefix operation failed");}});return;
+            streamWorkers.execute(()->{try{JSONObject result=mediaPrefixCache.execute(method,args,()->!closed&&requests.get(id)==request);if(requests.remove(id,request))reply(id,true,result,null,null);}catch(Exception error){PodMediaPrefixFailure.record(method,error,mediaPrefixCache);if(requests.remove(id,request))failure(id,error instanceof PodVideoShortEdge.Rejected?PodVideoShortEdge.ERROR:PodMediaPrefixFailure.code(error,mediaPrefixCache.trafficStopped()),"Media prefix operation failed");}});return;
         }
         if (method.startsWith("video.")) {
             video.dispatch(method, args, new PodVideoServices.Callback() {
+                public void stateChanged(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.stateChanged").put("value",value).toString()); } catch(Exception ignored) {} }
+                public void progress(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.progress").put("value",value).toString()); } catch(Exception ignored) {} }
                 public void volumeChanged(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.audioChanged").put("value",value).toString()); } catch(Exception ignored) {} }
                 public void firstFrame(JSONObject value) { try { if(!closed)sink.complete(new JSONObject().put("t","video.firstFrame").put("value",value).toString()); } catch(Exception error) { android.util.Log.w("PodJS","Video first frame event unavailable"); } }
                 public void complete(JSONObject value) { if (requests.remove(id,request)) reply(id,true,value,null,null); }
                 public void fail(String code,String message) { if (requests.remove(id,request)) failure(id,code,message); }
+                public void fail(String code,String message,int mirrorIndex){if(requests.remove(id,request))reply(id,false,null,code,message,mirrorIndex);}
             });
             return;
         }
@@ -484,6 +523,20 @@ final class PodServices implements Closeable {
             request.future = imageWorkers.submit(() -> { try { JSONObject value=images.execute(method,args); if(requests.remove(id,request)) reply(id,true,value,null,null); else images.discard(value); } catch(Exception error) { if(requests.remove(id,request)) failure(id,error instanceof SecurityException?"permission_denied":error instanceof IllegalArgumentException?"invalid_argument":"image_error",error.getMessage()); } });
             return;
         }
+        if ("shell.diagnostics".equals(method)) {
+            main.post(()->{
+                if(closed||!requests.remove(id,request))return;
+                try {
+                    JSONObject sql=new JSONObject();
+                    for(String methodName:new String[]{"sql.query","sql.execute","sql.transaction","sql.gzipJson"})sql.put(methodName,new JSONObject().put("count",0).put("queueNs",0).put("workNs",0).put("cpuNs",0).put("failures",0));
+                    for(java.util.Map.Entry<String,long[]> e:workStats.shellSql().entrySet()){
+                        long[] row=e.getValue();sql.put(e.getKey(),new JSONObject().put("count",row[0]).put("queueNs",row[1]).put("workNs",row[2]).put("cpuNs",row[3]).put("failures",row[4]));
+                    }
+                    PodProcessMemoryReader.Snapshot memory=PodProcessMemoryReader.get(context).snapshot();
+                    reply(id,true,new JSONObject().put("pssKb",memory.totalKiB).put("pssLocalKb",memory.localKiB).put("pssGraphicsKb",memory.graphicsKiB).put("pssCorrectionKb",memory.correctionKiB).put("pssProtectedQueryAgeMs",memory.protectedQueryAgeMs).put("pssProtectedMayBeCached",true).put("decoderInstances",PodVideoAnalytics.liveDecoderInstances()).put("decoderLeases",videoDecoderBudget.inUse()).put("sql",sql).put("videoSessions",videoSessions.shellCounters()),null,null);
+                }catch(Exception ignored){failure(id,"unavailable","Diagnostics unavailable");}
+            });return;
+        }
         if ("debug.memoryStats".equals(method)) {
             main.post(()->{
                 if(closed||!requests.containsKey(id))return;
@@ -502,6 +555,16 @@ final class PodServices implements Closeable {
             });
             return;
         }
+        if ("takeover.openSupport".equals(method)) {
+            main.post(()->{
+                if(closed||!requests.remove(id,request))return;
+                try {
+                    request.cancellation.throwIfCanceled();
+                    context.startActivity(new android.content.Intent(context,PodTakeoverSupportActivity.class).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK));
+                    reply(id,true,new JSONObject(),null,null);
+                }catch(Exception error){failure(id,"unavailable","Migration diagnostic receipts unavailable");}
+            });return;
+        }
         if ("takeover.status".equals(method)) {
             if (requests.remove(id,request)) reply(id,true,PodTakeover.status(context),null,null);
             return;
@@ -515,6 +578,19 @@ final class PodServices implements Closeable {
                 Object value=bridge.getMethod("execute",Context.class,String.class,JSONObject.class,java.util.function.Consumer.class).invoke(null,context,method,args,debugExternalSink);
                 reply(id,true,value,null,null);
             } catch(Exception error) { failure(id,"unavailable","Debug external interface unavailable"); }
+            return;
+        }
+        if ("device.info".equals(method)) {
+            if (!requests.remove(id, request)) return;
+            try {
+                request.cancellation.throwIfCanceled();
+                reply(id, true, new JSONObject()
+                    .put("brand", android.os.Build.BRAND)
+                    .put("manufacturer", android.os.Build.MANUFACTURER)
+                    .put("model", android.os.Build.MODEL)
+                    .put("device", android.os.Build.DEVICE)
+                    .put("product", android.os.Build.PRODUCT), null, null);
+            } catch (Exception error) { failure(id, "device_info_error", "Device information unavailable"); }
             return;
         }
         if ("battery.percent".equals(method)) {
@@ -559,6 +635,21 @@ final class PodServices implements Closeable {
             } catch (Exception error) { failure(id, "lifecycle_error", error.getMessage()); }
             return;
         }
+        if ("settings.openWifi".equals(method)) {
+            main.post(() -> {
+                if (closed || !requests.remove(id, request)) return;
+                try {
+                    request.cancellation.throwIfCanceled();
+                    PodSystemSettings.openWifi(context);
+                    reply(id, true, JSONObject.NULL, null, null);
+                } catch (android.content.ActivityNotFoundException error) {
+                    failure(id, "settings_unavailable", "Network settings unavailable");
+                } catch (Exception error) {
+                    failure(id, "settings_error", "Cannot open network settings");
+                }
+            });
+            return;
+        }
         if ("app.finishTask".equals(method)) {
             main.post(() -> {
                 if (closed || !requests.remove(id, request)) return;
@@ -576,9 +667,10 @@ final class PodServices implements Closeable {
         }
         if ("ui.toast".equals(method)) {
             String message = args.optString("message", "");
+            int durationMs = (int) Math.max(1000L, Math.min(10000L, args.optLong("durationMs", PodToast.DEFAULT_DURATION_MS)));
             main.post(() -> {
                 if (closed || !requests.remove(id, request)) return;
-                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_SHORT).show();
+                PodToast.show(context, message, durationMs);
                 reply(id, true, JSONObject.NULL, null, null);
             });
             return;
@@ -648,13 +740,14 @@ final class PodServices implements Closeable {
             return;
         }
         args.put("requestId", id);
+        final boolean trackedFile = args.optBoolean("trackProgress") && ("file.hash".equals(method) || "file.commit".equals(method));
         if(method.startsWith("provision."))request.cancellation.setOnCancelListener(()->provisioning.cancelOperation(method,args,request.cancelReason));
         // Only shared device/secure work uses this gate. Network transfers and
         // main-thread dialogs never hold an admission ticket while awaiting IO.
-        if (!("secure.get".equals(method)&&!headlessWork&&device.hasWarmSecureStore()) && !method.endsWith(".release") && (method.startsWith("secure.") || method.startsWith("crypto.") || method.startsWith("file.") || "log.append".equals(method) || "uri.parse".equals(method)))
+        if (!("secure.get".equals(method)&&!headlessWork&&device.hasWarmSecureStore()) && !method.endsWith(".release") && !method.equals("file.copyRanges") && !trackedFile && (method.startsWith("secure.") || method.startsWith("crypto.") || method.startsWith("file.") || "log.append".equals(method) || "uri.parse".equals(method)))
             request.priority = HostWorkPriority.DEVICE.reserve(headlessWork);
         final long queuedAt=System.nanoTime();
-        try { request.future = (method.startsWith("provision.") || method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.") || method.startsWith("discovery.") ? streamWorkers : method.startsWith("content.") ? contentWorker : method.startsWith("http.") ? transfers : method.startsWith("sql.") ? sqlWorker : method.startsWith("text.") ? textWorker : method.startsWith("secure.") ? secureWorker : worker).submit(() -> {
+        try { request.future = (method.equals("stream.framedRevoke") ? frameRevocation : method.startsWith("provision.") || method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.") || method.startsWith("discovery.") ? streamWorkers : (method.equals("file.copyRanges") || trackedFile) ? rangeWorker : method.startsWith("content.") ? contentWorker : method.startsWith("http.") ? transfers : method.startsWith("sql.") ? sqlWorker : method.startsWith("text.") ? textWorker : method.startsWith("secure.") ? secureWorker : worker).submit(() -> {
             long workAt=0,cpuAt=android.os.Debug.threadCpuTimeNanos();boolean workSuccess=false;
             try {
                 if (request.priority != null) request.priority.enter();
@@ -665,7 +758,15 @@ final class PodServices implements Closeable {
                 request.cancellation.throwIfCanceled();
                 workAt=System.nanoTime();
                 Object value;
-                if ("content.http".equals(method) || "content.http.release".equals(method)) {
+                if (method.startsWith("file.resumable.")) {
+                    byte[] reference = method.equals("file.resumable.stage") && args.has("fileChunk")
+                        ? byteStreams.takeChunk(args.getJSONObject("fileChunk")) : null;
+                    value=resumable().execute(method,args,reference);
+                } else if ("file.copyRanges".equals(method)) {
+                    value=device.copyFileRanges(args,request.cancellation,fileProgress(id,request,args));
+                } else if (trackedFile) {
+                    value=device.executeTrackedFile(method,args,request.cancellation,fileProgress(id,request,args));
+                } else if ("content.http".equals(method) || "content.http.release".equals(method)) {
                     if(contentHttp==null)contentHttp=new PodHttpServices(context);
                     value=contentHttp.execute("content.http.release".equals(method)?"http.release":"http.download",args);
                 } else if (method.startsWith("content.files.")) {
@@ -678,6 +779,8 @@ final class PodServices implements Closeable {
                     if(!java.util.Arrays.asList("crypto.v2.encrypt","crypto.v2.decrypt","crypto.v2.gunzip","crypto.hash","crypto.hmacSha256","crypto.hkdfSha256","crypto.random","crypto.aesGcmDecrypt","crypto.gzip").contains(nativeMethod))throw new SecurityException("unsupported_content_crypto");
                     if(contentDevice==null)contentDevice=new PodDeviceServices(context);
                     value=contentDevice.execute(nativeMethod,args);
+                } else if ("stream.spool".equals(method)) {
+                    value=device.spoolStream(byteStreams,args,request.cancellation);
                 } else if (method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.")) {
                     value=method.startsWith("websocket.")?webSockets.execute(method,args,request.cancellation):byteStreams.execute(method,args,request.cancellation);
                 } else if (method.startsWith("provision.")) {
@@ -715,17 +818,20 @@ final class PodServices implements Closeable {
                 if (requests.remove(id, request)) reply(id, true, value, null, null);
                 else if ("provision.start".equals(method) && value instanceof JSONObject) provisioning.cancel(((JSONObject)value).optString("sessionId"),request.cancelReason);
                 else if ("discovery.networkSubscribe".equals(method)) networks.discard(args.getString("subscriptionId"));
+                else if ("stream.claim".equals(method) && value instanceof JSONObject) byteStreams.discard((JSONObject)value);
+                else if (("stream.prepareFile".equals(method)||"stream.readFile".equals(method)) && value instanceof JSONObject) byteStreams.discard(new JSONObject().put("id",args.getString("id")));
                 else if ("websocket.connect".equals(method) && value instanceof JSONObject) webSockets.discard((JSONObject)value);
                 else if (("rfcomm.listen".equals(method) || "rfcomm.accept".equals(method) || "tcp.listen".equals(method) || "tcp.accept".equals(method)) && value instanceof JSONObject) byteStreams.discard((JSONObject)value);
                 else if ("file.openText".equals(method) && value instanceof JSONObject) device.discardTextReader((JSONObject)value);
-                else if (("crypto.openSealedParts".equals(method) || "crypto.largeAesGcmEncrypt".equals(method) || "crypto.largeAesGcmDecrypt".equals(method) || "crypto.gzip".equals(method) || "crypto.gunzip".equals(method) || "file.htmlText".equals(method) || "file.createTemp".equals(method) || "file.gzip".equals(method) || "file.gunzip".equals(method)) && value instanceof JSONObject) device.discardTemporary((JSONObject)value);
+                else if (("crypto.openSealedParts".equals(method) || "crypto.largeAesGcmEncrypt".equals(method) || "crypto.largeAesGcmDecrypt".equals(method) || "crypto.gzip".equals(method) || "crypto.gunzip".equals(method) || "file.htmlText".equals(method) || "file.projectJson".equals(method) || "stream.spool".equals(method) || "file.createTemp".equals(method) || "file.gzip".equals(method) || "file.gunzip".equals(method)) && value instanceof JSONObject) device.discardTemporary((JSONObject)value);
                 else if ("text.raster".equals(method)) PodTextRasterServices.discard(context,value);
                 else if ("http.download".equals(method) && value instanceof JSONObject) http.discard((JSONObject)value);
                 else if ("content.http".equals(method) && value instanceof JSONObject) contentHttp.discard((JSONObject)value);
             } catch (Exception error) {
                 if (requests.remove(id, request)) failure(id,
                     error instanceof SecureStoreLimits.Failure ? ((SecureStoreLimits.Failure)error).code : error instanceof SecurityException ? "permission_denied" : error instanceof ProvisioningSession.Failure ? "provision_"+((ProvisioningSession.Failure)error).reason : error instanceof UnsupportedOperationException ? "unsupported" : error instanceof IllegalArgumentException ? "invalid_argument" : "host_error",
-                    error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage());
+                    error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(),
+                    error instanceof SocketTimeoutException || error instanceof SocketException || error instanceof UnknownHostException);
             } finally {
                 if (request.priority != null) request.priority.close();
                 long ended=System.nanoTime(),chars=0;
@@ -831,18 +937,28 @@ final class PodServices implements Closeable {
             catch (RuntimeException unavailable) { if(modalDialog!=null)modalDialog.dismiss();modalInput=null;modalDialog=null;modalKey=null;modalTitle=null;requests.remove(id,request);failure(id,"unavailable","Cannot show text input"); }
         });
     }
+    private synchronized PodResumableObjects resumable() throws Exception {
+        if(resumableObjects==null)resumableObjects=new PodResumableObjects(context);
+        return resumableObjects;
+    }
+
     private SQLiteDatabase db() {
         if (database == null) {
             java.io.File path = PodTakeover.database(context);
             try {PodRoomV18Converter.checkDatabaseFamily(path);}catch(java.io.IOException unsafe){throw new IllegalStateException("migration_storage_invalid",unsafe);}
-            SQLiteDatabase opened = path.equals(context.getDatabasePath("podjs.sqlite"))
-                ? context.openOrCreateDatabase("podjs.sqlite", Context.MODE_PRIVATE, null)
-                : SQLiteDatabase.openOrCreateDatabase(path, null);
+            // Configure the pool before it opens any connections. Android rejects
+            // changes to synchronous while a connection is in a transaction.
+            SQLiteDatabase.OpenParams options = new SQLiteDatabase.OpenParams.Builder()
+                    .addOpenFlags(SQLiteDatabase.CREATE_IF_NECESSARY)
+                    .setSynchronousMode("FULL") // Also supported before the API 33 constant.
+                    .build();
+            SQLiteDatabase opened = SQLiteDatabase.openDatabase(context.getDatabasePath(path.getPath()), options);
             try {
             opened.setForeignKeyConstraintsEnabled(true);
             // Sync transactions touch more than the default 25 distinct SQL
             // shapes. Keep SQLite's bounded per-connection prepared cache warm.
-            opened.setMaxSqlCacheSize(100);
+            opened.setMaxSqlCacheSize(PodProcessMemoryBudget.limit()>0?24:100);
+            if(PodProcessMemoryBudget.limit()>0)opened.execSQL("PRAGMA cache_size=-512");
             database=opened; // Publish only the fully initialized connection.
             }catch(RuntimeException|Error failure){PodTakeoverCoordinator.closeAfterFailure(opened,failure);throw failure;}
         }
@@ -853,8 +969,25 @@ final class PodServices implements Closeable {
             return sqlForeground(method,args,cancellation);
         }
     }
+    private static long synchronous(SQLiteDatabase database){
+        try(android.database.sqlite.SQLiteStatement query=database.compileStatement("PRAGMA synchronous")){
+            return query.simpleQueryForLong();
+        }
+    }
+
+    private Object fullTransaction(JSONObject args,CancellationSignal cancellation,PodTransferFence fence)throws Exception {
+        JSONObject options=new JSONObject(args.toString()).put("guardedFull",true);
+        if(fence==null)return sqlForeground("sql.transaction",options,cancellation);
+        return fence.publish(()->sqlForeground("sql.transaction",options,cancellation));
+    }
+
     private Object sqlForeground(String method, JSONObject args, CancellationSignal cancellation) throws Exception {
         if ("sql.notify".equals(method)) {ProcessDataSignals.publish(context.getPackageName(),args.getString("topic"));return JSONObject.NULL;}
+        if ("sql.transactionGuarded".equals(method)) {
+            PodTransferFence fence=byteStreams.guard(args.getString("channel"),args.getLong("epoch"));
+            return fullTransaction(args,cancellation,fence);
+        }
+        if ("sql.transactionFull".equals(method)) return fullTransaction(args,cancellation,null);
         if ("sql.transaction".equals(method)) {
             JSONArray statements = args.getJSONArray("statements");
             if (statements.length() > 2048) throw new IllegalArgumentException("Transaction too large");
@@ -867,6 +1000,8 @@ final class PodServices implements Closeable {
             else if ("exclusive".equals(mode)) db().beginTransaction();
             else throw new IllegalArgumentException("Invalid SQL transaction mode");
             try {
+                if(args.optBoolean("guardedFull")&&synchronous(db())<2)
+                    throw new IOException("LOCAL_IO");
                 for (int i=0;i<statements.length();i++) {
                     cancellation.throwIfCanceled();
                     if(statements.getJSONObject(i).has("program")) PodSqlProgram.execute(db(),statements.getJSONObject(i).getJSONObject("program"),cancellation);
@@ -944,14 +1079,62 @@ final class PodServices implements Closeable {
         }
     }
     private void failure(int id,String code,String message) { reply(id,false,null,code,message); }
+    private void failure(int id,String code,String message,boolean nativeTransportFailure) {
+        reply(id,false,null,code,message,-1,nativeTransportFailure);
+    }
+    private PodFileProgress fileProgress(int id, Request request, JSONObject args) {
+        if (!args.optBoolean("trackProgress")) return ignored -> {};
+        return new PodFileProgress() {
+            long bytes;
+            long next;
+            @Override public void accept(long count) {
+                bytes += count;
+                long now = android.os.SystemClock.elapsedRealtime();
+                if (count <= 0 || now < next) return;
+                next = now + 1000;
+                emit(null);
+            }
+            @Override public void phase(String name) {
+                emit(name);
+            }
+            private void emit(String phase) {
+                if (requests.get(id) != request) return;
+                try {
+                    JSONObject value = new JSONObject().put("bytes", bytes);
+                    if (phase != null) value.put("phase", phase);
+                    sink.complete(new JSONObject().put("t","service.progress").put("id",id).put("value",value).toString());
+                } catch (Exception ignored) { /* Progress does not change the transaction result. */ }
+            }
+        };
+    }
     private void reply(int id,boolean ok,Object value,String code,String message) {
+        reply(id,ok,value,code,message,-1);
+    }
+    private void reply(int id,boolean ok,Object value,String code,String message,int mirrorIndex) {
+        reply(id,ok,value,code,message,mirrorIndex,false);
+    }
+    private void reply(int id,boolean ok,Object value,String code,String message,int mirrorIndex,boolean nativeTransportFailure) {
         try {
             JSONObject event = new JSONObject().put("t","service.result").put("id",id).put("ok",ok);
             if(ok) event.put("value",value == null ? JSONObject.NULL : value);
-            else event.put("code",code).put("message",message);
+            else{
+                event.put("code",code).put("message",message);
+                // Carry the exception type without changing the public service error code.
+                if(nativeTransportFailure)event.put("nativeTransportFailure",true);
+                if(PodVideoShortEdge.ERROR.equals(code)&&(mirrorIndex==0||mirrorIndex==1))event.put("mirrorIndex",mirrorIndex);
+            }
             // Serialize on the calling (worker) thread; the main thread only hands the
             // finished string to the guest so large replies cannot stall frames.
+            final byte[] payload=value instanceof JSONObject&&((JSONObject)value).opt("_podBytes") instanceof byte[]?(byte[])((JSONObject)value).remove("_podBytes"):null;
             final String json = event.toString();
+            if(payload!=null){
+                main.post(()->{if(closed)return;int handle=0;try{
+                    handle=byteBridge.put(payload);
+                    if(handle==0){failure(id,"busy","Byte bridge full");return;}
+                    sink.complete(new JSONObject(json).put("byteHandle",handle).toString());
+                }catch(Exception error){if(handle!=0)byteBridge.drop(handle);failure(id,"host_error","Byte completion failed");}});
+                return;
+            }
             if (PERF_TRACE && json.length() > 65536) android.util.Log.i("PodJSPerf", "large service reply id=" + id + " chars=" + json.length());
             main.post(() -> { if(!closed) sink.complete(json); });
         } catch(Exception error) { throw new IllegalStateException(error); }
@@ -986,6 +1169,7 @@ final class PodServices implements Closeable {
         if(request.dialog != null) request.dialog.dismiss();
     }
     @Override public void close() {
+        unsubscribeMemory.run();
         closed=true;unsubscribeData.run();
         if(debugExternalSink!=null)try {Class.forName("dev.podjs.debug.PodDebugExternal").getMethod("close",java.util.function.Consumer.class).invoke(null,debugExternalSink);}catch(Exception ignored){} finally{debugExternalSink=null;}
         acoustic.close();guidedWifi.close();acousticWorkers.shutdownNow();
@@ -1009,7 +1193,8 @@ final class PodServices implements Closeable {
         main.post(browser::close);
         http.close();if(contentHttp!=null)contentHttp.close();
         provisioning.close(); networks.close(); bleDiscovery.close(); discovery.close(); webSockets.close(); byteStreams.close();
-        streamWorkers.shutdownNow();
+        streamWorkers.shutdownNow();frameRevocation.shutdown();
+        rangeWorker.shutdownNow();
         transfers.shutdownNow();
         textWorker.execute(paragraphLayouts::clear);
         textWorker.shutdown();

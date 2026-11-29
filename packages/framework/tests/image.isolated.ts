@@ -31,9 +31,11 @@ const ops = {
 const realHost = await import("@pocketjs/framework/host");
 mock.module("@pocketjs/framework/host", () => ({ ...realHost, getOps: () => ops }));
 
+const timers:{milliseconds:number;resolve():void;cancelled:boolean}[]=[];
 const realServices = await import("../src/services.ts");
 mock.module("../src/services.ts", () => ({
   ...realServices,
+  delay:(milliseconds:number)=>{let resolve!:()=>void,reject!:(e:Error)=>void;const result=new Promise<void>((yes,no)=>{resolve=yes;reject=no;});const timer={milliseconds,resolve,cancelled:false};timers.push(timer);return {result,cancel(){timer.cancelled=true;reject(Error('cancelled'));}};},
   base64ToBytes: (value: string) => new Uint8Array(Buffer.from(value, "base64")),
   hostOperation: (method: string, args: Record<string, unknown>) => {
     hostMethods.push(method);
@@ -191,7 +193,7 @@ test("configurable concurrency, zero retention, dispose and host recreation",asy
   await tick();release();next.dispose();expect(next.stats().cached).toBe(0);
 });
 test("retained LRU evicts the oldest and revive refreshes recency",async()=>{
-  const local=createImageLoader({sourceProvider:provider,retainedBytes:2*512*512*4});
+  const local=createImageLoader({sourceProvider:provider,retainedBytes:2*rgba.byteLength});
   const bind=(url:string)=>local.bind({loader:local,source:{url,filePath:url},width:512,height:512},{id:nextNode++} as never);
   const a=bind("a"),b=bind("b");await tick();a();b();
   const revived=bind("a");revived();const c=bind("c");await tick();c();
@@ -232,4 +234,69 @@ test("file-only component displays a local decoded frame without a download",asy
  try{createRoot(stop=>{dispose=stop;RemoteImage({source:{url:'',filePath:'local-media-frames/first.jpg'},loader,width:2,height:1});});
   await tick();await tick();expect(imageFiles).toContain('local-media-frames/first.jpg');expect(pendingDownloads.size).toBe(0);expect(calls.some(c=>c[0]==='setImage'&&c[2]===41)).toBe(true);
  }finally{dispose?.();}
+});
+
+test("budget denial keeps a placeholder, retries lower quality, and replaces only after recovery",async()=>{
+ const previous=pod.memoryBudgetBytes;pod.memoryBudgetBytes=()=>128000000;
+ const {dispatchMemoryPressure}=await import('../src/memory');
+ let uploads=0;pod.uploadTextureFile=()=>++uploads===1?-2:50+uploads;
+ const errors:unknown[]=[],local=createImageLoader({sourceProvider:provider});
+ try{
+  const stop=local.bind({loader:local,source:{url:'local',filePath:'owned.png'},width:128,height:64,onError:error=>errors.push(error)},{id:nextNode++} as never);
+  await tick();expect(errors).toEqual([]);expect(timers.at(-1)?.milliseconds).toBe(750);
+  expect(calls.filter(c=>c[0]==='setImage')).toEqual([]);
+  timers.at(-1)!.resolve();await tick();expect(calls.filter(c=>c[0]==='setImage').at(-1)?.[2]).toBe(52);
+  dispatchMemoryPressure({t:'memory.pressure',level:3});dispatchMemoryPressure({t:'memory.pressure',level:0});
+  expect(timers.at(-1)?.milliseconds).toBe(1500);expect(calls.filter(c=>c[0]==='freeTexture')).toHaveLength(0);
+  timers.at(-1)!.resolve();await tick();expect(calls.filter(c=>c[0]==='setImage').at(-1)?.[2]).toBe(53);
+  expect(calls.filter(c=>c[0]==='freeTexture')).toEqual([['freeTexture',52]]);
+  stop();local.dispose();expect(calls.filter(c=>c[0]==='freeTexture')).toEqual([['freeTexture',52],['freeTexture',53]]);
+ }finally{local.dispose();pod.memoryBudgetBytes=previous;delete pod.uploadTextureFile;}
+});
+
+test.each([
+  {width:512,height:128,allocation:262144,expected:1},
+  {width:256,height:64,allocation:65536,expected:1},
+  {width:256,height:64,allocation:1048576,expected:3},
+])("idle cache charges host allocation for %j and trims under pressure",async ({width,height,allocation,expected})=>{
+  const previous=pod.memoryBudgetBytes;
+  pod.memoryBudgetBytes=()=>256000000;
+  pod.uploadTextureFile=()=>61;
+  pod.textureAllocationBytes=()=>allocation;
+  const {dispatchMemoryPressure}=await import("../src/memory.ts");
+  const local=createImageLoader({sourceProvider:provider});
+  const errors:unknown[]=[],cached:number[]=[];
+  const bind=()=>local.bind({loader:local,source:{url:"local",filePath:"fixture.png"},width,height,onError:e=>errors.push(e)},{id:nextNode++} as never);
+  try {
+    for(let pass=0;pass<3;pass++){
+      deferredDecode={result:Promise.resolve({path:"images/wide.rgba",width,height}),cancel(){}};
+      const off=bind();
+      await tick();
+      off();
+      cached.push(local.stats().cached);
+    }
+    const decodes=hostMethods.filter(method=>method==="image.decode").length;
+    console.log(JSON.stringify({width,height,allocation,binds:3,decodes,cached,errors:errors.length}));
+    expect(errors).toEqual([]);
+    expect(decodes).toBe(expected);
+    const active=bind();
+    await tick();
+    const freed=calls.filter(call=>call[0]==="freeTexture").length;
+    dispatchMemoryPressure({t:"memory.pressure",level:3});
+    expect(calls.filter(call=>call[0]==="freeTexture")).toHaveLength(freed);
+    active();
+    expect(local.stats().cached).toBe(0);
+    dispatchMemoryPressure({t:"memory.pressure",level:0});
+    if(expected===1){
+      const off=bind();await tick();off();
+      expect(local.stats().cached).toBe(1);
+      dispatchMemoryPressure({t:"memory.pressure",level:3});
+      expect(local.stats().cached).toBe(0);
+    }
+  } finally {
+    dispatchMemoryPressure({t:"memory.pressure",level:0});
+    local.dispose();
+    pod.memoryBudgetBytes=previous;
+    delete pod.textureAllocationBytes;
+  }
 });

@@ -10,7 +10,7 @@ const emitted: Record<string, unknown>[] = [];
 };
 
 const api = await import("../src/watch.ts");
-const { secureStorage, battery, debugPerformance, application, sharing, displayPower, silencePlayback, HostServiceError, hostOperation, sqlite, browser, browserAuth, mediaVolume, speech, timeInput, textInput, textLayout, fileChunks, uri, rfcomm, tcp, byteStreams, webSockets, discovery, onNetworkChange } = await import("../src/services.ts");
+const { systemSettings, secureStorage, device, battery, debugPerformance, application, sharing, displayPower, silencePlayback, HostServiceError, hostOperation, sqlite, browser, browserAuth, mediaVolume, speech, timeInput, textInput, textLayout, fileChunks, uri, rfcomm, tcp, byteStreams, webSockets, discovery, onNetworkChange, onInternetAvailabilityChange } = await import("../src/services.ts");
 const host = (globalThis as unknown as { pod: { capabilities: () => string } }).pod;
 
 beforeEach(() => {
@@ -19,6 +19,27 @@ beforeEach(() => {
 afterEach(() => { events.length = 0; emitted.length = 0; });
 
 describe("host services", () => {
+ test('Wi-Fi settings navigation is capability gated and forwards host settlement',async()=>{
+  await expect(systemSettings.openWifi()).rejects.toMatchObject({code:'unsupported'});
+  expect(emitted).toHaveLength(0);
+  host.capabilities=()=>JSON.stringify(['host.lifecycle']);
+  const opened=systemSettings.openWifi(),request=emitted.at(-1)!;
+  expect(request).toMatchObject({method:'settings.openWifi',args:{}});
+  events.push({t:'service.result',id:request.id,ok:true,value:null});api.__pumpPodEvents();await opened;
+  const unavailable=systemSettings.openWifi(),next=emitted.at(-1)!;
+  events.push({t:'service.result',id:next.id,ok:false,code:'settings_unavailable',message:'Network settings unavailable'});api.__pumpPodEvents();
+  await expect(unavailable).rejects.toMatchObject({code:'settings_unavailable'});
+ });
+ test('device metadata is gated and exposes only public Build fields',async()=>{
+  await expect(device.info()).rejects.toMatchObject({code:'unsupported'});expect(emitted).toHaveLength(0);
+  host.capabilities=()=>JSON.stringify(['device.info']);
+  const result=device.info(),request=emitted.at(-1)!;
+  expect(request).toMatchObject({method:'device.info',args:{}});
+  const value={brand:'OnePlus',manufacturer:'OPLUS',model:'OPWWE231',device:'OPWWE231',product:'OPWWE231'};
+  events.push({t:'service.result',id:request.id,ok:true,value});api.__pumpPodEvents();
+  expect(await result).toEqual(value);
+ });
+
  test('diagnostic controls stay private and real status callbacks retain settlement/order with slow labels',async()=>{
   const realClock=Date.now;let now=0;const seen:string[]=[];
   const remove=api.__onHostEvent(event=>seen.push(String(event.t)));
@@ -137,6 +158,13 @@ describe("host services", () => {
     host.capabilities=()=>JSON.stringify(["net.discovery"]);const result=discovery.networkSnapshot();expect(emitted[0]).toMatchObject({method:"discovery.networkSnapshot",args:{}});
     const value={active:true,internet:true,validated:true,wifi:false,cellular:false,bluetooth:true};events.push({t:"service.result",id:emitted[0].id,ok:true,value});api.__pumpPodEvents();await expect(result).resolves.toEqual(value);
   });
+  test("debug internet status remains separate from real LAN and route fields",async()=>{
+    host.capabilities=()=>JSON.stringify(["net.discovery"]);
+    const result=discovery.networkSnapshot(),request=emitted.at(-1)!;
+    const value={snapshotSequence:23,active:true,internet:false,validated:false,wifi:true,localWifi:true,cellular:false,bluetooth:false,internetStatusOverride:"bluetooth"};
+    events.push({t:"service.result",id:request.id,ok:true,value});api.__pumpPodEvents();
+    await expect(result).resolves.toEqual(value);
+  });
   test("sharing requires capability and forwards the unmodified chooser text",async()=>{
     await expect(sharing.environment()).rejects.toMatchObject({code:"unsupported"});expect(emitted).toHaveLength(0);
     host.capabilities=()=>JSON.stringify(["system.share"]);
@@ -155,6 +183,37 @@ describe("host services", () => {
     host.capabilities=()=>JSON.stringify(["net.discovery"]);let delivered=0,errors=0;const stop=onNetworkChange(()=>delivered++,()=>errors++),request=emitted.at(-1)!;const subscriptionId=(request.args as {subscriptionId:string}).subscriptionId;stop();
     expect(emitted.at(-2)).toMatchObject({t:"service.cancel",id:request.id});const release=emitted.at(-1)!;expect(release).toMatchObject({method:"discovery.networkUnsubscribe",args:{subscriptionId}});
     events.push({t:"service.result",id:request.id,ok:true,value:{subscriptionId}},{t:"service.result",id:release.id,ok:true,value:{released:true}},{t:"network.changed",subscriptionId,value:{source:"default",reason:"lost"}});api.__pumpPodEvents();await Promise.resolve();expect(delivered).toBe(0);expect(errors).toBe(0);
+  });
+  test("internet availability opts in to debug notifications separately from route callbacks",async()=>{
+    host.capabilities=()=>JSON.stringify(["net.discovery"]);
+    let routeChanges=0,availabilityChanges=0;
+    const stopRoute=onNetworkChange(()=>routeChanges++),route=emitted.at(-1)!;
+    const stopAvailability=onInternetAvailabilityChange(()=>availabilityChanges++),availability=emitted.at(-1)!;
+    const routeId=(route.args as {subscriptionId:string}).subscriptionId;
+    const availabilityId=(availability.args as {subscriptionId:string}).subscriptionId;
+    try{
+      expect(route.args).toEqual({subscriptionId:routeId});
+      expect(availability.args).toEqual({subscriptionId:availabilityId,observeDebugOverride:true});
+      for(const [request,subscriptionId] of [[route,routeId],[availability,availabilityId]] as const){
+        events.push({t:"service.result",id:request.id,ok:true,value:{subscriptionId}});
+        events.push({t:"network.debugOverrideChanged",subscriptionId});
+      }
+      api.__pumpPodEvents();
+      expect([routeChanges,availabilityChanges]).toEqual([0,1]);
+      for(const subscriptionId of [routeId,availabilityId]){
+        events.push({t:"network.changed",subscriptionId,value:{source:"default",reason:"available"}});
+      }
+      api.__pumpPodEvents();
+      expect([routeChanges,availabilityChanges]).toEqual([1,2]);
+    }finally{
+      stopRoute();
+      stopAvailability();
+      for(const request of emitted.slice(-2))events.push({t:"service.result",id:request.id,ok:true,value:{released:true}});
+      events.push({t:"network.debugOverrideChanged",subscriptionId:availabilityId});
+      api.__pumpPodEvents();
+      await Promise.resolve();
+    }
+    expect([routeChanges,availabilityChanges]).toEqual([1,2]);
   });
   test("unavailable network observation reports failure without a native request",async()=>{
     let failure:unknown;const stop=onNetworkChange(()=>{throw new Error("unexpected network event");},error=>{failure=error;});await Promise.resolve();expect(failure).toMatchObject({code:"unsupported"});expect(emitted).toHaveLength(0);stop();expect(emitted).toHaveLength(0);
@@ -209,6 +268,16 @@ describe("host services", () => {
     const write=byteStreams.write("stream-1",new Uint8Array([1,2]),900),sent=emitted.at(-1)!;expect(sent).toMatchObject({method:"stream.write",args:{id:"stream-1",dataBase64:"AQI=",timeoutMs:900}});
     events.push({t:"service.result",id:sent.id,ok:true,value:{written:2}});api.__pumpPodEvents();await expect(write.result).resolves.toEqual({written:2});
   });
+  test("native stream handoff needs stream capability and returns the new owner",async()=>{
+    await expect(byteStreams.claim("original").result).rejects.toMatchObject({code:"unsupported"});
+    expect(emitted).toHaveLength(0);
+    host.capabilities=()=>JSON.stringify(["net.stream"]);
+    const claim=byteStreams.claim("original"),request=emitted.at(-1)!;
+    expect(request).toMatchObject({method:"stream.claim",args:{id:"original"}});
+    events.push({t:"service.result",id:request.id,ok:true,value:{id:"owner"}});
+    api.__pumpPodEvents();
+    await expect(claim.result).resolves.toEqual({id:"owner"});
+  });
   test("TCP listeners require their own capability and cancellable accept is dispatched separately",async()=>{
     await expect(tcp.listen().result).rejects.toMatchObject({code:"unsupported"});expect(emitted).toHaveLength(0);
     host.capabilities=()=>JSON.stringify(["net.tcp","net.stream"]);
@@ -231,7 +300,7 @@ describe("host services", () => {
       {call:()=>fileChunks.gzip("plain",32),method:"file.gzip",args:{path:"plain",maxOutputBytes:32},value:{path:"temporary",size:32,sha256:"h"}},
       {call:()=>fileChunks.gzipBytes("YQ=="),method:"file.gzipBytes",args:{dataBase64:"YQ=="},value:{dataBase64:"eA=="}},
       {call:()=>fileChunks.openText("temporary"),method:"file.openText",args:{path:"temporary"},value:{id:"text-1"}},
-      {call:()=>fileChunks.readTextChunk("text-1",7),method:"file.readTextChunk",args:{id:"text-1",maxChars:7},value:{text:"汉😀",eof:false}},
+      {call:()=>fileChunks.readTextChunk("text-1",7),method:"file.readTextChunk",args:{id:"text-1",maxChars:7},value:{text:"汉😀",eof:false,invalidUtf8:false}},
       {call:()=>fileChunks.closeText("text-1"),method:"file.closeText",args:{id:"text-1"},value:{closed:true}},
     ];
     for(const row of calls)await expect(row.call()).rejects.toMatchObject({code:"unsupported"});
@@ -724,6 +793,20 @@ test('pure codec scheduler yields without a runtime.timer host capability',async
  const before=emitted.length;await (globalThis as any).__podYieldCodecTurn();expect(emitted).toHaveLength(before);
 });
 
+test("video speed is range checked, capability gated and targets the player/session",async()=>{
+ const {video,videoSessions}=await import('../src/services.ts');
+ await expect(video.setSpeed(1.5)).rejects.toMatchObject({code:'unsupported'});
+ expect(emitted).toHaveLength(0);host.capabilities=()=>JSON.stringify(['media.video','media.video.sessions']);
+ for(const bad of [.25,2.5,Number.NaN])expect(()=>video.setSpeed(bad)).toThrow();
+ expect(emitted).toHaveLength(0);
+ for(const sessionId of [undefined,'active']){
+  const task=sessionId?videoSessions.setSpeed(sessionId,1.25):video.setSpeed(1.25),request=emitted.at(-1)!;
+  expect(request).toMatchObject({method:sessionId?'video.session.setSpeed':'video.setSpeed',args:sessionId?{sessionId,speed:1.25}:{speed:1.25}});
+  const value={state:'playing',positionMs:10,speed:1.25};events.push({t:'service.result',id:request.id,ok:true,value});api.__pumpPodEvents();
+  expect(await task).toMatchObject(value);
+ }
+});
+
 test("video repeat changes are capability gated and target the retained player/session",async()=>{
  const {video,videoSessions}=await import('../src/services.ts');
  await expect(video.setLoop(true)).rejects.toMatchObject({code:'unsupported'});
@@ -805,9 +888,9 @@ test('silent video opt-in and explicit crown intent reach both native backends',
  const {video,videoSessions}=await import('../src/services.ts');
  for(const backend of [video,videoSessions]){
   const session=backend===videoSessions;
-  const options={bounds:{x:0,y:0,width:100,height:100},respectSilentMode:true};
+  const options={bounds:{x:0,y:0,width:100,height:100},respectSilentMode:true,compactProgress:true};
   const op=session?videoSessions.prepare({...options,sessionId:'active'}):video.prepare(options);
-  let request=emitted.at(-1)!;expect(request.args).toMatchObject({respectSilentMode:true});
+  let request=emitted.at(-1)!;expect(request.args).toMatchObject({respectSilentMode:true,compactProgress:true});
   events.push({t:'service.result',id:request.id,ok:true,value:{ok:true}});api.__pumpPodEvents();await op.result;
   for(const direction of [1,-1] as const){
    const task=session?videoSessions.setVolume('active',.5,direction):video.setVolume(.5,direction);
@@ -831,4 +914,16 @@ test('numeric idle diagnostics preserve SQL arguments and cannot change settleme
   events.push({t:'service.result',id:failure.id,ok:false,code:'original_failure',message:'original failure'});api.__pumpPodEvents();
   await expect(failed.result).rejects.toMatchObject({code:'original_failure'});
  }finally{setServiceDiagnostics(undefined);}
+});
+
+test('native playback transitions and compact progress use separate session-scoped payloads and unsubscribe',async()=>{
+ const {onVideoStateChanged,onVideoProgress}=await import('../src/services');
+ const states:unknown[]=[],progress:unknown[]=[];
+ const remove=onVideoStateChanged(value=>states.push(value)),removeProgress=onVideoProgress(value=>progress.push(value));
+ const value={state:'ended',positionMs:1000,sessionId:'active',sourceGeneration:9};
+ const tick={sessionId:'active',sourceGeneration:9,positionMs:400,durationMs:1000,bufferedMs:600,networkStalled:false};
+ events.push({t:'video.progress',value:tick},{t:'video.stateChanged',value});api.__pumpPodEvents();
+ expect(states).toEqual([value]);expect(progress).toEqual([tick]);
+ remove();removeProgress();events.push({t:'video.progress',value:tick},{t:'video.stateChanged',value});api.__pumpPodEvents();
+ expect(states).toHaveLength(1);expect(progress).toHaveLength(1);
 });

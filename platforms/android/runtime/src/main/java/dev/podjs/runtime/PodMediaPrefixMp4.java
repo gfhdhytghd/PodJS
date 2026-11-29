@@ -1,6 +1,8 @@
 package dev.podjs.runtime;
 
+import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
 
 /** Locate top-level MP4 metadata without walking the uncached mdat payload. */
 final class PodMediaPrefixMp4 {
@@ -36,6 +38,9 @@ final class PodMediaPrefixMp4 {
     /** Cache complete moov independently of the sample prefix, including tail-moov MP4s. */
     static void cacheMetadata(PodMediaPrefixCache cache,PodMediaPrefixCache.Job job)throws Exception {cacheMetadata(cache,job,false);}
     static void cacheMetadata(PodMediaPrefixCache cache,PodMediaPrefixCache.Job job,boolean firstFrame)throws Exception {
+        cacheMetadata(cache,job,firstFrame,false);
+    }
+    static void cacheMetadata(PodMediaPrefixCache cache,PodMediaPrefixCache.Job job,boolean firstFrame,boolean metadataOnly)throws Exception {
         PodMediaPrefixCache.Entry e=job.entry;
         if(e.length<8||e.file.length()<8)return;
         byte[] first=new byte[8];try(java.io.RandomAccessFile file=new java.io.RandomAccessFile(e.file,"r")){file.readFully(first);}if(integer(first,4)!=FTYP)return;
@@ -72,6 +77,8 @@ final class PodMediaPrefixMp4 {
                     if(e.tail().length()<count)cache.saveTail(job,cache.loadRange(job,start,(int)count),PodMediaPrefixCache.MAX_ENTRY);
                     try(java.io.RandomAccessFile input=new java.io.RandomAccessFile(e.tail(),"r")){input.seek(position-(e.length-e.tail().length()));input.readFully(moov);}
                 }
+                if(PodMediaPrefixSamples.exceedsShortEdge(moov,e.maxVideoShortEdge))throw new PodVideoShortEdge.Rejected();
+                if(metadataOnly)return;
                 e.sampleEnd=PodMediaPrefixSamples.prefix(moov,e.length,1500);
                 e.keyframeEnd=PodMediaPrefixSamples.firstKeyframe(moov,e.length);
                 // Extractor reads ahead in bounded blocks. Retain that guard in the contiguous
@@ -87,6 +94,31 @@ final class PodMediaPrefixMp4 {
             }
             position+=size;
         }
+    }
+    /** Read only complete cached MP4 metadata. No missing range is fetched during recovery. */
+    static boolean cachedExceeds(File prefix,File tail,long total,int limit){
+        try(RandomAccessFile front=new RandomAccessFile(prefix,"r");
+            RandomAccessFile back=tail!=null&&tail.isFile()?new RandomAccessFile(tail,"r"):null){
+            long suffix=back==null?total:total-back.length();
+            for(long position=0,boxes=0;boxes<32&&position<=total-8;boxes++){
+                RandomAccessFile input=position<=front.length()-8?front:position>=suffix?back:null;
+                if(input==null)return false;
+                long offset=input==front?position:position-suffix;
+                input.seek(offset);
+                long size=Integer.toUnsignedLong(input.readInt());int type=input.readInt(),header=8;
+                if(size==1){size=input.readLong();header=16;}
+                if(size==0)size=total-position;
+                if(size<header||size>total-position)return false;
+                if(type==MOOV){
+                    if(size>512*1024||size>input.length()-offset)return false;
+                    byte[] moov=new byte[(int)size];
+                    input.seek(offset);input.readFully(moov);
+                    return PodMediaPrefixSamples.exceedsShortEdge(moov,limit);
+                }
+                position+=size;
+            }
+        }catch(IOException unavailable){}
+        return false;
     }
     private static int integer(byte[] b,int p){return (b[p]&255)<<24|(b[p+1]&255)<<16|(b[p+2]&255)<<8|(b[p+3]&255);}
 }

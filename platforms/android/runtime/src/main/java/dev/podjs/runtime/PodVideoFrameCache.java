@@ -19,6 +19,7 @@ import java.util.concurrent.Executors;
  * restored picture grants no playback capability or prefix registration. */
 final class PodVideoFrameCache {
     static final int MAX_EDGE=320,MAX_ENTRIES=6;
+    static final long CAPTURE_PROMISE_BYTES=(long)MAX_EDGE*MAX_EDGE*8+400*1024;
     static final ExecutorService IO=new java.util.concurrent.ThreadPoolExecutor(1,1,0L,java.util.concurrent.TimeUnit.MILLISECONDS,new java.util.concurrent.ArrayBlockingQueue<>(4),r->{Thread t=new Thread(r,"PodVideoFrames");t.setDaemon(true);return t;},new java.util.concurrent.ThreadPoolExecutor.AbortPolicy());
     private final File root;
     PodVideoFrameCache(File files){root=new File(files,"video-frames");}
@@ -34,13 +35,14 @@ final class PodVideoFrameCache {
         TreeMap<String,String> headers=new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         JSONObject raw=source.optJSONObject("headers");int bytes=0;
         if(raw!=null){if(raw.length()>32)throw new IllegalArgumentException("invalid_frame_headers");for(Iterator<String> it=raw.keys();it.hasNext();){String name=it.next(),value=raw.getString(name);bytes+=name.length()+value.length();if(!name.matches("[!#$%&'*+.^_`|~0-9a-zA-Z-]+")||value.indexOf('\r')>=0||value.indexOf('\n')>=0||bytes>32768)throw new IllegalArgumentException("invalid_frame_headers");headers.put(name.toLowerCase(Locale.ROOT),value);}}
-        JSONArray urls=new JSONArray();boolean present=false,allPersistent=true;
+        JSONArray urls=new JSONArray();boolean present=false,allPersistent=true;int shortEdgeLimit=source.optInt(PodVideoShortEdge.KEY);
         for(String name:new String[]{"url","videoUrl","audioUrl"}){
             String value=source.optString(name,"");if(!value.isEmpty())present=true;
             if(value.length()>32768)throw new IllegalArgumentException("invalid_frame_source");
             if(value.startsWith(PodMediaPrefixCache.SCHEME+":")){
                 if(cache==null)throw new IllegalArgumentException("media_cache_registration_missing");
                 PodMediaPrefixCache.Entry entry=cache.target(value);
+                if(entry.maxVideoShortEdge>0)shortEdgeLimit=entry.maxVideoShortEdge;
                 if(entry.persistent)value="podjs-content://"+entry.token;
                 else {allPersistent=false;value=entry.remote;for(Map.Entry<String,String> h:entry.headers.entrySet())headers.put(h.getKey().toLowerCase(Locale.ROOT),h.getValue());}
             }
@@ -51,7 +53,9 @@ final class PodVideoFrameCache {
         if(!present)throw new IllegalArgumentException("frame_source_required");
         if(allPersistent)headers.clear(); // Explicit rendition identity owns both bytes and pixels.
         JSONArray pairs=new JSONArray();for(Map.Entry<String,String> h:headers.entrySet())pairs.put(new JSONArray().put(h.getKey()).put(h.getValue()));
-        return hash(new JSONArray().put(urls).put(pairs).toString());
+        JSONArray identity=new JSONArray().put(urls).put(pairs);
+        if(shortEdgeLimit>0)identity.put(shortEdgeLimit);
+        return hash(identity.toString());
     }
     static Bitmap capture(TextureView view,boolean rendered,long generation,JSONObject args)throws Exception {
         if(view==null||!rendered||generation!=args.getLong("sourceGeneration")||view.getWidth()<1||view.getHeight()<1)throw new IllegalStateException("frame_source_changed");
@@ -59,6 +63,39 @@ final class PodVideoFrameCache {
         Bitmap bitmap=view.getBitmap(Math.max(1,(int)(view.getWidth()*scale)),Math.max(1,(int)(view.getHeight()*scale)));
         if(bitmap==null)throw new IllegalStateException("frame_unavailable");return bitmap;
     }
+    static void captureAndSave(File root, String key, String binding, long generation, long position,
+            TextureView texture, PodVideoDirectOutput direct, JSONObject args, AutoCloseable memory,
+            android.os.Handler main, java.util.function.Consumer<JSONObject> complete) throws Exception {
+        JSONObject absent = new JSONObject().put("available", false);
+        java.util.function.Consumer<Bitmap> save = frame -> {
+            if (frame == null) {
+                PodMediaMemoryAccounting.close(memory);
+                complete.accept(absent);
+                return;
+            }
+            PodMediaMemoryAccounting.commitResource(memory);
+            try {
+                IO.execute(() -> {
+                    try {
+                        JSONObject result = new PodVideoFrameCache(root).save(key, binding, generation, position, frame);
+                        main.post(() -> complete.accept(result));
+                    } catch (Exception | OutOfMemoryError unavailable) {
+                        main.post(() -> complete.accept(absent));
+                    } finally { frame.recycle(); PodMediaMemoryAccounting.close(memory); }
+                });
+            } catch (java.util.concurrent.RejectedExecutionException busy) {
+                frame.recycle();
+                PodMediaMemoryAccounting.close(memory);
+                complete.accept(absent);
+            }
+        };
+        if (direct.capture(MAX_EDGE, save)) return;
+        Bitmap frame;
+        try { frame = capture(texture, true, generation, args); }
+        catch (Exception | OutOfMemoryError unavailable) { frame = null; }
+        save.accept(frame);
+    }
+
     synchronized JSONObject save(String key,String binding,long generation,long position,Bitmap frame)throws Exception {
         if(frame.getWidth()>MAX_EDGE||frame.getHeight()>MAX_EDGE)throw new IllegalArgumentException("frame_too_large");
         root.mkdirs();String token=hash(key+"\n"+binding);File image=new File(root,token+".jpg"),meta=new File(root,token+".json");

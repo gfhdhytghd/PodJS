@@ -3,6 +3,8 @@
   "version": "0.1.0",
   "type": "module",
   "exports": {
+    "./verified-chunk-store": "./src/verified-chunk-store.ts",
+    "./resumable-object": "./src/resumable-object.ts",
     ".": "./src/index.ts",
     "./watch": "./src/watch.ts",
     "./testing/bun-runtime": "./testing/bun-runtime.ts",
@@ -22,6 +24,7 @@
     "./media-surface": "./src/media-surface.tsx",
     "./bytes": "./src/bytes.ts",
     "./async-bytes": "./src/async-bytes.ts",
+    "./stroke-arc": "./src/StrokeArc.tsx",
     "./watch-ui": "./src/watch-ui.ts",
     "./navigation": "./src/navigation.ts",
     "./windowed-list": "./src/windowed-list.ts",
@@ -59,8 +62,10 @@
     "./frame-stream": "./src/frame-stream.ts",
     "./variable-list": "./src/variable-list.tsx",
     "./text-environment": "./src/text-environment.ts",
+    "./font-geometry": "./src/font-geometry.ts",
     "./text-carets": "./src/text-carets.ts",
     "./text-lines": "./src/text-lines.ts",
+    "./atlas-text": "./src/atlas-text.ts",
     "./text-anchor": "./src/text-anchor.ts",
     "./theme-schedule": "./src/theme-schedule.ts",
     "./json-numbers": "./src/json-numbers.ts",
@@ -103,6 +108,7 @@
     "./benchmark": "./src/benchmark.ts",
     "./testing/solid-preload": "./testing/solid-preload.ts",
     "./p256": "./src/p256.ts",
+    "./p256-public-key": "./src/p256-public-key.ts",
     "./content-worker": "./src/content-worker.ts",
     "./content-files": "./src/content-files.ts",
     "./content-sha256": "./src/content-sha256.ts",
@@ -114,7 +120,10 @@
     "./sql-state-journal": "./src/sql-state-journal.ts",
     "./sql-program": "./src/sql-program.ts",
     "./sql-authenticated-cache": "./src/sql-authenticated-cache.ts",
-    "./chunked-aead": "./src/chunked-aead.ts"
+    "./chunked-aead": "./src/chunked-aead.ts",
+    "./shell": "./src/shell.ts",
+    "./shell-error": "./src/shell-error.ts",
+    "./memory": "./src/memory.ts"
   },
   "dependencies": {
     "@pocketjs/framework": "file:../../vendor/pocketjs",

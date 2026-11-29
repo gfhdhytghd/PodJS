@@ -10,6 +10,17 @@ import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLog;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=30)
 public class PodBenchmarkTest {
+ @Test public void feedStagesOnlyCarryClosedWaitPoints()throws Exception {
+  ShadowLog.clear();
+  JSONObject row=new JSONObject().put("code","feed_stage").put("feed_stage","project_upload");
+  long seq=PodBenchmark.dispatch(row.toString());assertTrue(seq>0);
+  row.put("seq",seq).put("feed_stage","mapping");
+  assertEquals(seq,PodBenchmark.dispatch(row.toString()));
+  assertEquals(seq,PodBenchmark.dispatch(row.put("feed_stage","request_auth").toString()));
+  assertEquals(0,PodBenchmark.dispatch(new JSONObject(row.toString()).put("cursor","PRIVATE").toString()));
+  assertEquals(0,PodBenchmark.dispatch(row.put("feed_stage","PRIVATE").toString()));
+  assertEquals(3,ShadowLog.getLogsForTag("DYBENCH").size());
+ }
  @org.junit.Test public void coldPrepareStagesStayClosedAndNativeAdoptionDoesNotInventADecode() throws Exception {
   long seq=PodBenchmark.begin("entry_start",new org.json.JSONObject());
   for(String stage:new String[]{"prepare_admitted","player_constructed","prepare_dispatched","video_format_ready","initial_frame_adopted"})
@@ -93,4 +104,14 @@ public class PodBenchmarkTest {
   assertEquals(seq,PodBenchmark.mark("startup_stage",seq,new JSONObject().put("startup_stage","stock_saved").put("slots",3)));
   assertEquals(0,PodBenchmark.mark("startup_stage",seq,new JSONObject().put("startup_stage","stock_saved").put("slots",4)));
  }
+ @Test public void missingPresentationProofEmitsATypedTimeoutInsteadOfAnUnclassifiedPlayerError()throws Exception{
+  ShadowLog.clear();long seq=PodBenchmark.begin("gesture_down",new JSONObject());
+  android.view.View view=new android.view.View(org.robolectric.RuntimeEnvironment.getApplication());
+  PodBenchmark.watchVideo(view,new PodBenchmark.VideoAction(seq,1,2,1),()->true);
+  PodBenchmark.dispatch(new JSONObject().put("video_frame",seq).put("generation",1).toString());
+  List<ShadowLog.LogItem> logs=ShadowLog.getLogsForTag("DYBENCH");
+  assertTrue(logs.stream().anyMatch(row->row.msg.contains("code=error ")&&row.msg.contains("failure_code=timeout")&&row.msg.contains("failure_stage=bounds")));
+  assertFalse(logs.stream().anyMatch(row->row.msg.contains("code=incoming_first_frame ")));
+ }
+
 }

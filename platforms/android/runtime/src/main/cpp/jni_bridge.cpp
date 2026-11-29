@@ -1,3 +1,5 @@
+#include <malloc.h>
+#include "process_memory_budget.h"
 #include <jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
@@ -133,7 +135,7 @@ static int32_t systemFontMetrics(uintptr_t userdata,float px,uint32_t bold,uint3
   else if(values&&env->GetArrayLength(values)==4){jint data[4];env->GetIntArrayRegion(values,0,4,data);for(int i=0;i<4;i++)output[i]=uint32_t(data[i]);result=0;}
   if(values)env->DeleteLocalRef(values);if(attached)host->vm->DetachCurrentThread();return result;
 }
-static void renderFrame(Host* h, int64_t frameTimeNanos = 0);
+static bool renderFrame(Host* h, int64_t frameTimeNanos = 0);
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeProbeGlyphCache(JNIEnv* env,jclass,jlong p,jbyteArray input,jint slot) {
   auto* h=reinterpret_cast<Host*>(p);if(!h||!input||slot<0||slot>63)return nullptr;
   jsize n=env->GetArrayLength(input);if(n>1024)return nullptr;std::vector<uint8_t> text(n),result(65537);
@@ -338,7 +340,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeC
   const char* t = env->GetStringUTFChars(target, nullptr); const char* d = env->GetStringUTFChars(dataDir, nullptr);
   if (std::string(t) != "android-watch" && std::string(t) != "wearos-watch") { fail(env, "PodJS target mismatch"); return 0; }
   ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
-const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"device.haptics\",\"host.lifecycle\",\"host.theme\",\"display.round\",\"input.back\",\"net.http\",\"data.fs\",\"data.sqlite\",\"text.layout\",\"text.raster\",\"text.environment\",\"input.text\",\"input.text.state\",\"input.time\",\"device.location\",\"device.battery\",\"data.secure\",\"crypto.basic\",\"data.files.chunks\",\"data.uri\",\"media.audio\",\"debug.acoustic\",\"media.tts\",\"media.tts.spectrum\",\"media.video\",\"media.video.sessions\",\"runtime.timer\",\"display.power\",\"system.toast\",\"data.images\",\"system.browser.challenge\",\"system.browser.auth\",\"system.browser.auth.status\",\"net.download\",\"net.rfcomm\",\"net.tcp\",\"net.stream\",\"net.websocket\",\"net.discovery\",\"net.ble.provision\",\"system.browser\",\"system.browser.siteData\",\"system.browser.availability\",\"system.browser.inApp\",\"system.browser.inApp.state\",\"system.browser.inApp.theme\",\"system.share\",\"background.scheduled\",\"notification.local\",\"companion.sync.state\",\"companion.sync.message\",\"companion.sync.file\",\"host.takeover\"]";
+const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"device.haptics\",\"host.lifecycle\",\"host.theme\",\"display.round\",\"input.back\",\"net.http\",\"data.fs\",\"data.sqlite\",\"text.layout\",\"text.raster\",\"text.environment\",\"input.text\",\"input.text.state\",\"input.time\",\"device.location\",\"device.battery\",\"device.info\",\"data.secure\",\"crypto.basic\",\"data.files.chunks\",\"data.files.resumable\",\"data.uri\",\"media.audio\",\"debug.acoustic\",\"media.tts\",\"media.tts.spectrum\",\"media.video\",\"media.video.sessions\",\"runtime.timer\",\"display.power\",\"system.toast\",\"data.images\",\"system.browser.challenge\",\"system.browser.auth\",\"system.browser.auth.status\",\"net.download\",\"net.rfcomm\",\"net.tcp\",\"net.stream\",\"net.websocket\",\"net.discovery\",\"net.ble.provision\",\"system.browser\",\"system.browser.siteData\",\"system.browser.availability\",\"system.browser.inApp\",\"system.browser.inApp.state\",\"system.browser.inApp.theme\",\"system.share\",\"background.scheduled\",\"notification.local\",\"companion.sync.state\",\"companion.sync.message\",\"companion.sync.file\",\"host.takeover\"]";
   // Positional fields: struct_size, target_id, host_abi, raster_density, ... raster_density must
   // match the CLI build density (packages/cli/src/cli.ts); host ABI lives in the macro, not here.
   constexpr uint32_t kRasterDensity = 2;
@@ -346,6 +348,7 @@ const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"devi
       density, POD_DISPLAY_ROUND, 0, 0, 0, 0, d, capabilities};
   const double runtimeBegan = monoMs();
   auto host = std::make_unique<Host>(); host->runtime = pod_runtime_create(&config);
+  if(host->runtime)pod_runtime_bytes_enable(host->runtime);
   const double runtimeCreated = monoMs();
   if (!host->runtime) {
     ANativeWindow_release(window);
@@ -520,21 +523,32 @@ extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nati
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeResize(JNIEnv* env,jclass,jlong p,jobject s,jint w,jint ht){auto*h=reinterpret_cast<Host*>(p);if(!h)return;h->width=static_cast<uint32_t>(w);h->height=static_cast<uint32_t>(ht);auto*n=ANativeWindow_fromSurface(env,s);h->renderer->replaceWindow(n,w,ht);ANativeWindow_release(n);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeDetachSurface(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(h)h->renderer->replaceWindow(nullptr,0,0);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeInput(JNIEnv* env,jclass,jlong p,jintArray ids,jfloatArray xy,jint count,jint rotary){auto*h=reinterpret_cast<Host*>(p);if(!h)return;std::vector<jint> id(count);std::vector<jfloat> pos(count*2);if(count){env->GetIntArrayRegion(ids,0,count,id.data());env->GetFloatArrayRegion(xy,0,count*2,pos.data());}std::vector<PodTouch> next(count);for(int i=0;i<count;i++)next[i]={(uint32_t)id[i],pos[i*2]*h->logicalWidth/std::max(1u,h->width),pos[i*2+1]*h->logicalHeight/std::max(1u,h->height)};h->touches.submit(std::move(next));h->rotary+=rotary;}
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpServices(JNIEnv*,jclass,jlong p) {
-  auto* h = reinterpret_cast<Host*>(p); if (!h) return;
-  if (pod_runtime_pump_services(h->runtime) < 0) __android_log_print(ANDROID_LOG_ERROR,"PodJS","Service pump failed: %s",pod_runtime_last_error());
+static jint pumpHostServices(jlong p,bool resultsOnly) {
+  auto* h=reinterpret_cast<Host*>(p);if(!h)return 0;
+  const auto status=resultsOnly ? pod_runtime_pump_service_results(h->runtime) : pod_runtime_pump_services(h->runtime);
+  if(status<0&&status!=POD_RUNTIME_SERVICE_DEFERRED&&status!=POD_RUNTIME_GUEST_OOM)
+    __android_log_print(ANDROID_LOG_ERROR,"PodJS","Service pump failed: %s",pod_runtime_last_error());
+  return status;
 }
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpServiceResults(JNIEnv*,jclass,jlong p) {
-  auto* h = reinterpret_cast<Host*>(p); if (!h) return;
-  if (pod_runtime_pump_service_results(h->runtime) < 0) __android_log_print(ANDROID_LOG_ERROR,"PodJS","Service result pump failed: %s",pod_runtime_last_error());
+extern "C" JNIEXPORT jint JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpServices(JNIEnv*,jclass,jlong p) {
+  return pumpHostServices(p,false);
 }
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpJobs(JNIEnv*,jclass,jlong p) {
-  auto* h=reinterpret_cast<Host*>(p);if(!h)return;
-  if(pod_runtime_pump_jobs(h->runtime)<0)__android_log_print(ANDROID_LOG_ERROR,"PodJS","Job pump failed: %s",pod_runtime_last_error());
+extern "C" JNIEXPORT jint JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpServiceResults(JNIEnv*,jclass,jlong p) {
+  return pumpHostServices(p,true);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePumpJobs(JNIEnv*,jclass,jlong p) {
+  auto* h=reinterpret_cast<Host*>(p);if(!h)return JNI_FALSE;
+  const auto status=pod_runtime_pump_jobs(h->runtime);
+  if(status==POD_RUNTIME_GUEST_OOM)return JNI_TRUE;
+  if(status<0)__android_log_print(ANDROID_LOG_ERROR,"PodJS","Job pump failed: %s",pod_runtime_last_error());
+  return JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeNeedsFrame(JNIEnv*,jclass,jlong p) {
   auto* h=reinterpret_cast<Host*>(p);
-  return h&&(pod_runtime_needs_frame(h->runtime)||h->touches.needsFrame()||h->renderCheckpointFrames>0)?JNI_TRUE:JNI_FALSE;
+  if (!h) return JNI_FALSE;
+  if (h->renderCheckpointFrames > 0 && monoMs() > h->renderCheckpointUntilMs)
+    h->renderCheckpointFrames = 0;
+  return pod_runtime_needs_frame(h->runtime)||h->touches.needsFrame()||h->renderCheckpointFrames>0 ? JNI_TRUE : JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeHasPendingJobs(JNIEnv*,jclass,jlong p) {
   auto* h=reinterpret_cast<Host*>(p);return h&&pod_runtime_has_pending_jobs(h->runtime)?JNI_TRUE:JNI_FALSE;
@@ -584,8 +598,8 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_dev_podjs_runtime_PodRuntimeView_na
   env->SetLongArrayRegion(result,0,static_cast<jsize>(length),values.get());
   return env->ExceptionCheck()?nullptr:result;
 }
-static void renderFrame(Host* h, int64_t frameTimeNanos) {
-  if (!h) return;
+static bool renderFrame(Host* h, int64_t frameTimeNanos) {
+  if (!h) return false;
   const uint64_t sequence = ++h->diagnosticFrameSequence;
   auto hostTiming = h->hostDiagnostics.beginHostFrame(sequence,0);
   const double start = monoMs();
@@ -596,9 +610,10 @@ static void renderFrame(Host* h, int64_t frameTimeNanos) {
   auto guestTiming = h->hostDiagnostics.scope(podjs_gpu::RendererTimingStage::Guest);
   const int result = pod_runtime_frame(h->runtime,&in);
 
-  if (result != 0 && !h->frameFailed) __android_log_print(ANDROID_LOG_ERROR,"PodJS","Frame failed: %s",pod_runtime_last_error());
+  if (result != 0 && result != POD_RUNTIME_GUEST_OOM && !h->frameFailed)
+    __android_log_print(ANDROID_LOG_ERROR,"PodJS","Frame failed: %s",pod_runtime_last_error());
   guestTiming.finish(result==0,result);
-  h->frameFailed = result != 0;
+  h->frameFailed = result != 0 && result != POD_RUNTIME_GUEST_OOM;
   bool queued=false;
   double snapshotMs = 0, submitMs = 0, gpuDecodeMs = 0,
       uploadFenceMs = 0, gpuUploadMs = 0, frameFenceMs = 0, acquireMs = 0,
@@ -746,10 +761,11 @@ static void renderFrame(Host* h, int64_t frameTimeNanos) {
 
   hostTiming.setFlags(queued ? int64_t{1}<<19 : 0);
   hostTiming.finish(result==0,result);
+  return result==POD_RUNTIME_GUEST_OOM;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeHasContent(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);return h&&h->contentSubmitted?JNI_TRUE:JNI_FALSE;}
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos) {
-  renderFrame(reinterpret_cast<Host*>(p),frameTimeNanos);
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos) {
+  return renderFrame(reinterpret_cast<Host*>(p),frameTimeNanos)?JNI_TRUE:JNI_FALSE;
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeRenderCheckpoint(JNIEnv*,jclass,jlong p,jlong id) {
   auto*h=reinterpret_cast<Host*>(p);if(!h||id<1)return;
@@ -762,7 +778,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativ
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePollNet(JNIEnv* env,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(!h)return nullptr;const char* line=pod_runtime_poll_net_command(h->runtime);return line?env->NewStringUTF(line):nullptr;}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeCompleteHttp(JNIEnv* env,jclass,jlong p,jint handle,jint status,jstring url,jstring headers,jbyteArray body){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*u=env->GetStringUTFChars(url,nullptr);const char*hs=env->GetStringUTFChars(headers,nullptr);jsize n=env->GetArrayLength(body);std::vector<uint8_t>b(n);env->GetByteArrayRegion(body,0,n,reinterpret_cast<jbyte*>(b.data()));pod_runtime_complete_http(h->runtime,handle,status,u,hs,b.data(),b.size());env->ReleaseStringUTFChars(url,u);env->ReleaseStringUTFChars(headers,hs);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFailHttp(JNIEnv* env,jclass,jlong p,jint handle,jstring code,jstring message){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*c=env->GetStringUTFChars(code,nullptr);const char*m=env->GetStringUTFChars(message,nullptr);pod_runtime_fail_http(h->runtime,handle,c,m);env->ReleaseStringUTFChars(code,c);env->ReleaseStringUTFChars(message,m);}
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s==2){h->touches.clear();h->rotary=0;h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s!=0)h->renderCheckpointFrames=0;if(s==2){h->touches.clear();h->rotary=0;h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeTheme(JNIEnv* env,jclass,jlong p,jstring theme){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*t=env->GetStringUTFChars(theme,nullptr);pod_runtime_set_theme(h->runtime,t);env->ReleaseStringUTFChars(theme,t);}
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBack(JNIEnv*,jclass,jlong p){
   auto*h=reinterpret_cast<Host*>(p);
@@ -868,3 +884,92 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativ
       << ",\"mediaArgbCapacityBytes\":" << h->mediaArgb.capacity() * sizeof(jint) << "}}";
   return env->NewStringUTF(out.str().c_str());
 }
+
+// Called only on the QuickJS owner (main) thread. JNI arrays own worker storage.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeTakeBytes(JNIEnv* env,jclass,jlong p,jint id){
+  auto* h=reinterpret_cast<Host*>(p);if(!h)return nullptr;
+  size_t size=0;auto bytes=pod_runtime_bytes_peek(h->runtime,uint32_t(id),&size);
+  if(!bytes)return nullptr;
+  auto result=env->NewByteArray(jsize(size));
+  if(result&&size)env->SetByteArrayRegion(result,0,jsize(size),reinterpret_cast<const jbyte*>(bytes));
+  pod_runtime_bytes_drop(h->runtime,uint32_t(id));return result;
+}
+extern "C" JNIEXPORT jint JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePutBytes(JNIEnv* env,jclass,jlong p,jbyteArray input){
+  auto* h=reinterpret_cast<Host*>(p);if(!h||!input)return 0;
+  jsize size=env->GetArrayLength(input);if(size>65536)return 0;
+  if(size==0){uint8_t empty=0;return jint(pod_runtime_bytes_put(h->runtime,&empty,0));}
+  auto bytes=env->GetByteArrayElements(input,nullptr);if(!bytes)return 0;
+  auto id=pod_runtime_bytes_put(h->runtime,reinterpret_cast<const uint8_t*>(bytes),size);
+  env->ReleaseByteArrayElements(input,bytes,JNI_ABORT);return jint(id);
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeDropBytes(JNIEnv*,jclass,jlong p,jint id){
+  auto* h=reinterpret_cast<Host*>(p);if(h)pod_runtime_bytes_drop(h->runtime,uint32_t(id));
+}
+
+extern "C" char* pod_file_project_json(int, const uint8_t*, size_t, const uint8_t*, size_t);
+extern "C" char* pod_file_project_json_rows(int, int, const uint8_t*, size_t, const uint8_t*, size_t, const uint8_t*, size_t);
+extern "C" void pod_file_project_json_free(char*);
+extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodDeviceServices_nativeProjectJson(
+    JNIEnv* env, jclass, jint fd, jbyteArray selection, jbyteArray tokens,
+    jint output, jbyteArray rowField) {
+  const jsize specSize = env->GetArrayLength(selection);
+  const jsize tokenSize = env->GetArrayLength(tokens);
+  if (specSize < 1 || specSize > 16384 || tokenSize < 1 || tokenSize > 1024) return nullptr;
+  const jsize fieldSize = env->GetArrayLength(rowField);
+  if (fieldSize > 1024 || (output >= 0 && fieldSize < 1)) return nullptr;
+  std::vector<uint8_t> spec(specSize), literals(tokenSize), field(fieldSize);
+  env->GetByteArrayRegion(selection, 0, specSize, reinterpret_cast<jbyte*>(spec.data()));
+  env->GetByteArrayRegion(tokens, 0, tokenSize, reinterpret_cast<jbyte*>(literals.data()));
+  if (fieldSize) env->GetByteArrayRegion(rowField, 0, fieldSize, reinterpret_cast<jbyte*>(field.data()));
+  if (env->ExceptionCheck()) return nullptr;
+  int owned = dup(fd);
+  if (owned < 0) return nullptr;
+  char* result;
+  if (output >= 0) {
+    const int ownedOutput = dup(output);
+    if (ownedOutput < 0) { close(owned); return nullptr; }
+    result = pod_file_project_json_rows(owned, ownedOutput, spec.data(), spec.size(), literals.data(), literals.size(), field.data(), field.size());
+  } else {
+    result = pod_file_project_json(owned, spec.data(), spec.size(), literals.data(), literals.size());
+  }
+  if (!result) return nullptr;
+  auto size = static_cast<jsize>(std::strlen(result));
+  auto bytes = env->NewByteArray(size);
+  if (bytes) env->SetByteArrayRegion(bytes, 0, size, reinterpret_cast<const jbyte*>(result));
+  pod_file_project_json_free(result);
+  return bytes;
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodSyncFileReceiver_nativeCommandBytes(JNIEnv* env,jclass,jlong handle,jbyteArray metadata,jbyteArray data){
+ if(!handle||!metadata||!data)return nullptr;
+ jsize m=env->GetArrayLength(metadata),n=env->GetArrayLength(data);if(m<1||m>1024||n>65536){fail(env,"Invalid binary file command");return nullptr;}
+ std::vector<uint8_t> command(m);env->GetByteArrayRegion(metadata,0,m,reinterpret_cast<jbyte*>(command.data()));
+ if(env->ExceptionCheck())return nullptr;
+ uint8_t empty=0;auto bytes=n?env->GetByteArrayElements(data,nullptr):nullptr;if(n&&!bytes)return nullptr;
+ const char* reply=pod_sync_files_command_bytes(reinterpret_cast<PodSyncFiles*>(handle),command.data(),m,n?reinterpret_cast<const uint8_t*>(bytes):&empty,n);
+ if(bytes)env->ReleaseByteArrayElements(data,bytes,JNI_ABORT);
+ if(!reply){fail(env,"Missing binary file reply");return nullptr;}
+ auto size=jsize(std::strlen(reply));auto result=env->NewByteArray(size);if(result)env->SetByteArrayRegion(result,0,size,reinterpret_cast<const jbyte*>(reply));return result;
+}
+extern "C" void pod_runtime_memory_budget(size_t,uint64_t(*)(uint32_t,size_t,uint32_t,uint64_t));
+extern "C" uint64_t processBudgetAllocation(uint32_t owner,size_t bytes,uint32_t action,uint64_t generation){return podjs_memory::allocation(owner,bytes,action,generation);}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeConfigure(JNIEnv*,jclass,jlong bytes){podjs_memory::process.configure(bytes);pod_runtime_memory_budget(bytes,processBudgetAllocation);}
+extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeSampleStart(JNIEnv*,jclass){return podjs_memory::process.sampleStart();}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeSample(JNIEnv*,jclass,jlong bytes,jlong generation){podjs_memory::process.sample(bytes,generation);}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativePressure(JNIEnv*,jclass){return podjs_memory::process.takePressure();}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeReserve(JNIEnv*,jclass,jint owner,jlong bytes){return bytes>=0&&podjs_memory::process.reserve(owner,bytes);}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeReserveCurrentCodec(JNIEnv*,jclass,jlong bytes){return bytes>=0&&podjs_memory::process.reserveCurrentCodec(bytes);}
+extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeCommit(JNIEnv*,jclass,jint owner,jlong bytes){return podjs_memory::process.commit(owner,bytes);}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeCancel(JNIEnv*,jclass,jint owner,jlong bytes){podjs_memory::process.cancel(owner,bytes);}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeRelease(JNIEnv*,jclass,jint owner,jlong bytes,jlong generation){podjs_memory::process.release(owner,bytes,generation);}
+
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativePurge(JNIEnv*,jclass){mallopt(M_PURGE,0);}
+extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeUpper(JNIEnv*,jclass){return podjs_memory::process.upper();}
+
+extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeResidents(JNIEnv* env,jclass){
+  std::string out;for(uint32_t owner=0;owner<podjs_memory::OwnerCount;++owner){out+="owner"+std::to_string(owner)+"="+std::to_string(podjs_memory::process.resident(owner))+" ";}
+  return env->NewStringUTF(out.c_str());
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeJsAvailable(JNIEnv*,jclass){return podjs_memory::process.available(podjs_memory::QuickJs);}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodProcessMemoryBudget_nativeReserveOptionalMedia(JNIEnv*,jclass,jlong bytes,jlong extraHeadroom){return bytes>=0&&extraHeadroom>=0&&podjs_memory::process.reserve(podjs_memory::Media,bytes,false,true,extraHeadroom);}

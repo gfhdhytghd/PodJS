@@ -298,6 +298,11 @@ int32_t pod_runtime_post_event(PodRuntime *runtime, const char *json_object);
  * and after a failed pre-mount revalidation. Mounted package authority is
  * immutable until runtime destruction. Never reads guest-supplied lists. */
 bool pod_runtime_has_capability(PodRuntime *runtime, const char *name);
+/* Retry the service pump after the process budget has had time to recover. */
+#define POD_RUNTIME_SERVICE_DEFERRED (-4)
+/* A guest allocation failed at the allocator. Reclaim optional resources and
+ * resume the existing realm on a later turn. Service replies can be retried. */
+#define POD_RUNTIME_GUEST_OOM (-5)
 /* Host-only IO/lifecycle completion turn, including while visual frames are
  * suspended. Calls the optional framework service pump and drains Promise jobs;
  * exposes all queued host events, but does not tick layout/animation or commit
@@ -428,6 +433,11 @@ uint64_t pod_render_snapshot_font_epoch(const PodRenderSnapshot*, uint32_t);
 int32_t pod_render_snapshot_glyph(PodRenderSnapshot*, uint32_t, uint32_t, PodGlyphView*);
 int32_t pod_render_snapshot_rgba(const PodRenderSnapshot*, uint32_t, uint8_t*, size_t);
 
+void pod_runtime_bytes_enable(PodRuntime*);
+const uint8_t* pod_runtime_bytes_peek(PodRuntime*, uint32_t, size_t*);
+uint32_t pod_runtime_bytes_put(PodRuntime*, const uint8_t*, size_t);
+void pod_runtime_bytes_drop(PodRuntime*, uint32_t);
+const char* pod_sync_files_command_bytes(PodSyncFiles*,const uint8_t*,size_t,const uint8_t*,size_t);
 #ifdef __cplusplus
 }
 #endif
