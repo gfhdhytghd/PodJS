@@ -40,7 +40,8 @@ bool insideRoundedClip(RoundedClip clip, vec2 q) {
     if(radius.x<=0.0 || radius.y<=0.0) return true;
     vec2 center=clamp(q,clip.rect.xy+radius,clip.rect.zw-radius);
     vec2 delta=(q-center)/radius;
-    return dot(delta,delta)<=1.0;
+    vec2 squared=delta*delta;
+    return clip.radii.z==1.0 ? dot(squared,squared)<=1.0 : dot(delta,delta)<=1.0;
 }
 void main() {
     for(int i=0;i<p.texInfo.z;i++) {

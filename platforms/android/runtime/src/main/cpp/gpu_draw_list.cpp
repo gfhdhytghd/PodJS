@@ -22,7 +22,7 @@ int GpuResourceSource::glyph(uint32_t s, uint32_t g, PodGlyphImageView* out) con
 namespace {
 constexpr uint32_t RECT = 1, GRAD_RECT = 2, GLYPH_RUN = 3, TEX_QUAD = 4,
                    SCISSOR = 5, SCISSOR_POP = 6, TRI = 7, TEX_TRI = 8,
-                   ROUNDED_CLIP = 11, GLYPH_RUN_XFORM = 12, GLYPH_RUN_F32 = 13, TEX_QUAD_F32 = 14;
+                   ROUNDED_CLIP = 11, GLYPH_RUN_XFORM = 12, GLYPH_RUN_F32 = 13, TEX_QUAD_F32 = 14, CURVED_CLIP = 15;
 constexpr size_t kMaxFlattenedRoundedClips = 65536;
 GpuClip intersect(GpuClip a, GpuClip b) {
   return {std::max(a.x0, b.x0), std::max(a.y0, b.y0), std::min(a.x1, b.x1),
@@ -120,7 +120,8 @@ bool gpuRoundedClipContainsPixel(const GpuRoundedClip &c, float x, float y) {
   const float centerY = std::clamp(y, c.y0 + ry, c.y1 - ry);
   const float dx = (x - centerX) / rx;
   const float dy = (y - centerY) / ry;
-  return dx * dx + dy * dy <= 1.0f;
+  const float xx = dx * dx, yy = dy * dy;
+  return c.curve == 1 ? xx * xx + yy * yy <= 1.0f : xx + yy <= 1.0f;
 }
 
 void GpuDecodeCache::pinFrame(uint32_t slot,
@@ -577,22 +578,28 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
       stack.push_back({screen, rounded.size()});
       screen = intersect(screen, bounds(w[i], w[i + 1], scale));
       i += 2;
-    } else if (op == ROUNDED_CLIP) {
-      if (i + 4 > list.word_count)
+    } else if (op == ROUNDED_CLIP || op == CURVED_CLIP) {
+      const size_t size = op == CURVED_CLIP ? 5 : 4;
+      if (i + size > list.word_count)
         return bad(out, error, "truncated ROUNDED_CLIP");
       const float radiusX = __builtin_bit_cast(float, w[i + 2]);
       const float radiusY = __builtin_bit_cast(float, w[i + 3]);
       if (!std::isfinite(radiusX) || !std::isfinite(radiusY) ||
           radiusX < 0.0f || radiusY < 0.0f)
         return bad(out, error, "invalid ROUNDED_CLIP radius");
+      const uint32_t curve = size == 5 ? w[i+4] : 0;
+      if (curve > 1) return bad(out, error, "invalid CURVED_CLIP curve");
       const GpuClip original = bounds(w[i], w[i + 1], scale);
+      if (op == CURVED_CLIP && (radiusX * scale > (original.x1-original.x0)*0.5f ||
+          radiusY * scale > (original.y1-original.y0)*0.5f))
+        return bad(out, error, "invalid CURVED_CLIP extent");
       stack.push_back({screen, rounded.size()});
       rounded.push_back(
           {static_cast<float>(original.x0), static_cast<float>(original.y0),
            static_cast<float>(original.x1), static_cast<float>(original.y1),
-           radiusX * scale, radiusY * scale});
+           radiusX * scale, radiusY * scale, curve});
       screen = intersect(screen, original);
-      i += 4;
+      i += size;
     } else if (op == SCISSOR_POP) {
       if (stack.empty())
         return bad(out, error, "unbalanced SCISSOR_POP");

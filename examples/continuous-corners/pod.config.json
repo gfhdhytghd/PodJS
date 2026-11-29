@@ -1,0 +1,27 @@
+{
+  "entry": "src/main.tsx",
+  "appId": "dev.podjs.preview.continuouscorners",
+  "versionName": "0.1.0-continuous",
+  "versionCode": 3,
+  "name": "Continuous Corners Preview",
+  "capabilities": [
+    "input.touch"
+  ],
+  "android": {
+    "bleProvisioning": false
+  },
+  "resources": {
+    "fontSlots": [
+      {
+        "slot": 33,
+        "px": 10,
+        "path": "../../assets/fonts/NotoSansCJKSC-Regular-subset.ttf"
+      },
+      {
+        "slot": 35,
+        "px": 18,
+        "path": "../../assets/fonts/NotoSansCJKSC-Bold-subset.ttf"
+      }
+    ]
+  }
+}

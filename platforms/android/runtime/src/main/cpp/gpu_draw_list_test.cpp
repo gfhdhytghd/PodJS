@@ -237,6 +237,30 @@ int main() {
   assert(!decode({11, xy(0, 0), xy(10, 10), f32(-1), f32(2)}));
   assert(!decode({11, xy(0, 0), xy(10, 10), f32(2)}));
 
+  // The additive curve field survives nested decoding and the unchanged SSBO ABI.
+  assert(decode({15, xy(-2, -1), xy(132, 44), f32(22), f32(22), 1,
+                 11, xy(0, 0), xy(100, 40), f32(4), f32(4),
+                 1, xy(0, 0), xy(100, 40), 0xffffffff, 6, 6}, 2));
+  assert(frame.roundedClips.size() == 2);
+  assert(frame.roundedClips[0].curve == 1 && frame.roundedClips[1].curve == 0);
+  auto continuousData = podjs_gpu::makeRoundedClipData(frame.roundedClips[0]);
+  assert(sizeof(continuousData) == 32 && continuousData.radii[2] == 1.0f);
+  const GpuRoundedClip continuous{0,0,132,44,22,22,1};
+  const GpuRoundedClip circular{0,0,132,44,22,22,0};
+  assert(gpuRoundedClipContainsPixel(continuous,5.5f,5.5f));
+  assert(!gpuRoundedClipContainsPixel(circular,5.5f,5.5f));
+  for (int y=0;y<44;y++) for (int x=0;x<132;x++) {
+    const double dx=std::max(0.0, std::abs(x+0.5-66.0)-44.0)/22.0;
+    const double dy=std::abs(y+0.5-22.0)/22.0;
+    const double field=std::pow(dx,4)+std::pow(dy,4);
+    if (std::abs(field-1.0)>1e-5)
+      assert(gpuRoundedClipContainsPixel(continuous,x+0.5f,y+0.5f)==(field<=1.0));
+  }
+  assert(!decode({15,xy(0,0),xy(10,10),f32(2),f32(2)}));
+  assert(!decode({15,xy(0,0),xy(10,10),f32(2),f32(2),2}));
+  assert(!decode({15,xy(0,0),xy(10,10),f32(6),f32(2),1}));
+  assert(!decode({15,xy(0,0),xy(10,10),f32(-1),f32(2),1}));
+
   // Releasing a texture must also release the decoded RGBA copy on the next
   // frame, even when no image is drawn in that frame.
   GpuDecodeCache releaseCache;
