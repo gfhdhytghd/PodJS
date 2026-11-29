@@ -2,7 +2,7 @@
   "entry": "src/main.tsx",
   "appId": "dev.podjs.preview.capsulemagnifier",
   "versionName": "0.1.0-magnifier",
-  "versionCode": 3,
+  "versionCode": 4,
   "name": "Capsule Magnifier",
   "capabilities": [
     "input.touch"
