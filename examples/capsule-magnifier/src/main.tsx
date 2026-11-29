@@ -75,7 +75,7 @@ function Comparison() {
     <View style={{ posType: 1, insetL: 12, insetT: 70, width: 216, height: 108, radius: 16, cornerCurve: "continuous", bgColor: "#211e28" }} />
     <Text style={{ posType: 1, insetL: 20, insetT: 79, fontSlot: 33, textColor: "#c8bdce" }}>CIRCULAR · 标准圆弧</Text>
     <Capsule curve="circular" x={18} y={104} onPress={() => clicked("circular")} />
-    <Magnifier curve="circular" buttonY={104} lensY={93} lensX={146} sampleX={112.03125} />
+    <Magnifier curve="circular" buttonY={104} lensY={93} lensX={146} sampleX={111.53125} />
 
     <View style={{ posType: 1, insetL: 12, insetT: 195, width: 216, height: 108, radius: 16, cornerCurve: "continuous", bgColor: "#211e28" }} />
     <Text style={{ posType: 1, insetL: 20, insetT: 204, fontSlot: 33, textColor: "#c8bdce" }}>CONTINUOUS · 连续曲率</Text>
