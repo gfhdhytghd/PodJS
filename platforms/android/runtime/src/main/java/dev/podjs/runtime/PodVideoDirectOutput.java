@@ -8,6 +8,7 @@ import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.Handler;
 import android.os.SystemClock;
+import android.util.Log;
 import android.view.PixelCopy;
 import android.view.Surface;
 import android.view.SurfaceHolder;
@@ -25,6 +26,7 @@ import java.util.function.Consumer;
  * for every decoded frame. The existing texture remains the interactive output. Only
  * one output is connected to the decoder at a time. The last picture covers each switch. */
 final class PodVideoDirectOutput {
+    private static final String TAG = "PodVideoDirect";
     private static final long SETTLE_MS = 450;
     private static final long FIRST_FRAME_TIMEOUT_MS = 1500;
     private final Handler main;
@@ -35,7 +37,8 @@ final class PodVideoDirectOutput {
     private TextureView texture;
     private ExoPlayer player;
     private Surface target;
-    private boolean revealed, returning, switching;
+    private boolean revealed, returning, switching, memoryDenied;
+    private String returnReason;
     private long candidateSince = -1, suppressUntil, previousTimestamp;
     private AutoCloseable charge;
     private final Runnable timeout = this::timedOut;
@@ -43,6 +46,7 @@ final class PodVideoDirectOutput {
         @Override public void onRenderedFirstFrame(EventTime time, Object output, long renderedMs) {
             if (target == null || output != target || returning || layer == null) return;
             main.removeCallbacks(timeout);
+            if (!revealed) Log.i(TAG, "entered");
             revealed = true;
             placeAboveTexture();
         }
@@ -72,7 +76,7 @@ final class PodVideoDirectOutput {
                 && view.getParent() instanceof FrameLayout
                 && contentRect(matrix, view.getWidth(), view.getHeight(), coefficients, nextContent);
         if (!eligible || layer != null && (owner != player || view != texture || !nextContent.equals(content))) {
-            interactive();
+            interactive(eligible ? "output_changed" : "ineligible");
             return;
         }
         if (layer != null || !owner.isPlaying()) return;
@@ -89,7 +93,13 @@ final class PodVideoDirectOutput {
         long retainedBytes = (long) video.width * video.height * 4;
         charge = PodMediaMemoryAccounting.reserveResource(this, generation, PodVideoCodecGate.OTHER,
                 PodMediaMemoryBudget.Kind.SURFACE, Math.max(displayBytes, retainedBytes));
-        if (charge == null) { suppressUntil = now + 5000; return; }
+        if (charge == null) {
+            if (!memoryDenied) Log.i(TAG, "denied reason=surface_budget");
+            memoryDenied = true;
+            suppressUntil = now + 5000;
+            return;
+        }
+        memoryDenied = false;
         player = owner;
         texture = view;
         content.set(nextContent);
@@ -116,15 +126,15 @@ final class PodVideoDirectOutput {
                     owner.setVideoSurface(target);
                     PodMediaMemoryAccounting.commitResource(charge);
                 } catch (RuntimeException unavailable) {
-                    main.post(() -> { if (layer == current) timedOut(); });
+                    main.post(() -> { if (layer == current) failedSwitch("surface_bind_failed"); });
                 } finally { switching = false; }
             }
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {}
             @Override public void surfaceDestroyed(SurfaceHolder holder) {
                 if (layer != current) return;
                 // Reconnect the retained texture before the holder's Surface expires.
-                restoreTexture();
-                main.post(() -> { if (layer == current) discard(false); });
+                restoreTexture("surface_destroyed");
+                main.post(() -> { if (layer == current) discard(false, "surface_destroyed"); });
             }
         });
         owner.addAnalyticsListener(frames);
@@ -132,7 +142,7 @@ final class PodVideoDirectOutput {
             // Keep the already latched texture above the unproven output.
             host.addView(current, host.indexOfChild(view), new FrameLayout.LayoutParams((FrameLayout.LayoutParams) view.getLayoutParams()));
             main.postDelayed(timeout, FIRST_FRAME_TIMEOUT_MS);
-        } catch (RuntimeException unavailable) { discard(true); }
+        } catch (RuntimeException unavailable) { discard(true, "layer_attach_failed"); }
     }
 
     boolean active() { return layer != null && revealed && !returning; }
@@ -166,18 +176,22 @@ final class PodVideoDirectOutput {
 
     /** Hand back before a gesture starts. Keep the last direct picture until the
      * texture has acquired a buffer from its new connection. */
-    void interactive() {
+    void interactive() { interactive("interactive"); }
+
+    private void interactive(String reason) {
         candidateSince = -1;
+        memoryDenied = false;
         if (layer == null || returning) return;
-        if (target == null) { discard(false); return; }
-        restoreTexture();
+        if (target == null) { discard(false, reason); return; }
+        restoreTexture(reason);
         main.removeCallbacks(timeout);
         main.postDelayed(timeout, FIRST_FRAME_TIMEOUT_MS);
     }
 
-    private void restoreTexture() {
+    private void restoreTexture(String reason) {
         if (target == null || returning) return;
         returning = true;
+        returnReason = reason;
         android.graphics.SurfaceTexture physical = texture.getSurfaceTexture();
         previousTimestamp = physical == null ? Long.MIN_VALUE : physical.getTimestamp();
         switching = true;
@@ -188,29 +202,38 @@ final class PodVideoDirectOutput {
     void textureUpdated(android.graphics.SurfaceTexture physical) {
         if (!returning || physical == null || physical.getTimestamp() == previousTimestamp) return;
         FrameLayout current = layer;
-        main.post(() -> { if (layer == current && returning) discard(false); });
+        main.post(() -> { if (layer == current && returning) discard(false, returnReason); });
     }
 
     /** A hidden or released owner must not leave a window layer behind. */
-    void discard(boolean restore) {
+    void discard(boolean restore) { discard(restore, "owner_discard"); }
+
+    private void discard(boolean restore, String reason) {
         candidateSince = -1;
+        memoryDenied = false;
         main.removeCallbacks(timeout);
         if (layer == null) return;
-        if (restore) restoreTexture();
+        if (restore) restoreTexture(reason);
         FrameLayout previous = layer;
         layer = null;
         player.removeAnalyticsListener(frames);
         player = null; texture = null; target = null;
         revealed = returning = false;
+        returnReason = null;
         if (previous.getParent() instanceof ViewGroup) ((ViewGroup) previous.getParent()).removeView(previous);
         PodMediaMemoryAccounting.close(charge);
         charge = null;
+        Log.i(TAG, "exited reason=" + reason);
     }
 
     private void timedOut() {
+        failedSwitch(returning ? "texture_frame_timeout" : "direct_frame_timeout");
+    }
+
+    private void failedSwitch(String reason) {
         if (layer == null) return;
         suppressUntil = SystemClock.uptimeMillis() + 5000;
-        discard(true);
+        discard(true, reason);
     }
 
     /** Captures the producer, excluding UI controls, using the same displayed

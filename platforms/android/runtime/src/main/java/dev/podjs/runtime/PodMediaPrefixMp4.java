@@ -85,11 +85,9 @@ final class PodMediaPrefixMp4 {
                 // prefix, but never label it as part of the keyframe sample itself.
                 long samples=firstFrame?(e.keyframeEnd<0?-1:Math.min(e.length,e.keyframeEnd+2L*PodMediaPrefixCache.CHUNK)):e.sampleEnd;
                 android.util.Log.i("PodMediaCache","mp4_samples entry="+e.ordinal+" sample_end="+Math.max(0,e.sampleEnd)+" sample_ms=1500 planned="+(e.sampleEnd>=0));
-                if(samples>e.file.length()){
-                    if(samples>PodMediaPrefixCache.MAX_ENTRY-e.tail().length())throw new IOException("samples_over_budget");
-                    long start=e.file.length();
-                    if(start<samples)cache.appendMetadata(job,start,cache.loadRange(job,start,(int)(samples-start)));
-                }
+                long goal=cache.samplePrefixGoal(e,samples);
+                long start=e.file.length();
+                if(start<goal)cache.appendSamples(job,start,cache.loadRange(job,start,(int)(goal-start)));
                 return;
             }
             position+=size;

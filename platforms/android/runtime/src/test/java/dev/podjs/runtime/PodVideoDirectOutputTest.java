@@ -25,6 +25,7 @@ import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.LooperMode;
+import org.robolectric.shadows.ShadowLog;
 import org.robolectric.shadows.ShadowSurfaceView;
 
 @RunWith(RobolectricTestRunner.class) @Config(sdk=30) @LooperMode(LooperMode.Mode.PAUSED)
@@ -102,7 +103,12 @@ public class PodVideoDirectOutputTest {
         assertSame(f.texture,f.host.getChildAt(0));
         assertSame(layer,f.host.getChildAt(1));
         assertSame(f.controls,f.host.getChildAt(2));
+        f.frames.onRenderedFirstFrame(null,f.playingSurface,0);
+        for(int i=0;i<5;i++){Fixture.advance(400);f.update(true);}
         f.output.discard(true);
+        f.output.discard(true);
+        assertEquals(java.util.List.of("entered","exited reason=owner_discard"),
+                ShadowLog.getLogsForTag("PodVideoDirect").stream().map(row->row.msg).collect(java.util.stream.Collectors.toList()));
         assertEquals(1,f.textureBinds);
         assertEquals(2,f.host.getChildCount());
     }
@@ -131,6 +137,8 @@ public class PodVideoDirectOutputTest {
         assertSame(f.texture,f.host.getChildAt(0));
         f.update(true); Fixture.advance(1000); f.update(true);
         assertFalse(f.output.hasLayer());
+        assertEquals(java.util.List.of("exited reason=direct_frame_timeout"),
+                ShadowLog.getLogsForTag("PodVideoDirect").stream().map(row->row.msg).collect(java.util.stream.Collectors.toList()));
     }
 
     @Test public void geometryAndPlaybackEligibilityPreserveInteractiveOutput() {

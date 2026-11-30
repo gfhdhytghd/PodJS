@@ -1,6 +1,9 @@
 package dev.podjs.runtime;
 import android.content.Context;
 import android.net.Uri;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.nio.charset.StandardCharsets;
 import androidx.test.core.app.ApplicationProvider;
 import androidx.media3.common.C;
 import androidx.media3.datasource.*;
@@ -9,6 +12,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowLog;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -90,6 +94,68 @@ public class PodMediaPrefixCacheTest {
    assertTrue(c.stats().getLong("networkReadBytes")<256*1024);
    assertEquals(c.stats().getLong("networkReadBytes"),c.target(uri).getClass().getDeclaredField("networkBytes").getLong(c.target(uri)));
    assertEquals(r.opened.size(),c.target(uri).getClass().getDeclaredField("rangeRequests").getLong(c.target(uri)));
+  }
+ }
+ @Test public void samplePlanBeyondCaptureCapDoesNotRepeatHttpRanges()throws Exception {
+  int captureBytes=96*1024;
+  List<String> requests=Collections.synchronizedList(new ArrayList<>());
+  byte[] body=new byte[M];
+  ExecutorService serverWorker=Executors.newSingleThreadExecutor();
+  try(ServerSocket server=new ServerSocket(0,8,java.net.InetAddress.getByName("127.0.0.1"));
+      PodMediaPrefixCache cache=new PodMediaPrefixCache(root())){
+   serverWorker.submit(()->{
+    while(!server.isClosed()){
+     try(Socket socket=server.accept()){
+      BufferedReader headers=new BufferedReader(new InputStreamReader(socket.getInputStream(),StandardCharsets.US_ASCII));
+      String range=null;
+      for(String line=headers.readLine();line!=null&&!line.isEmpty();line=headers.readLine()){
+       if(line.startsWith("Range: bytes="))range=line.substring("Range: ".length());
+      }
+      requests.add(range);
+      OutputStream response=socket.getOutputStream();
+      // Bound the fixture even when the worker keeps requesting the same bytes.
+      if(requests.size()>4){
+       response.write("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+       continue;
+      }
+      String[] offsets=range.substring("bytes=".length()).split("-");
+      int start=Integer.parseInt(offsets[0]),end=Integer.parseInt(offsets[1]);
+      String reply="HTTP/1.1 206 Partial Content\r\nContent-Range: bytes "+start+"-"+end+"/"+body.length
+          +"\r\nContent-Length: "+(end-start+1)+"\r\nConnection: close\r\n\r\n";
+      response.write(reply.getBytes(StandardCharsets.US_ASCII));
+      response.write(body,start,end-start+1);
+     }catch(IOException closed){if(!server.isClosed())throw new UncheckedIOException(closed);}
+    }
+   });
+   String uri=cache.register("sample-cap","http://127.0.0.1:"+server.getLocalPort()+"/video",Map.of());
+   cache.target(uri).sampleEnd=256*1024;
+   JSONObject wanted=window(uri,captureBytes);
+   wanted.getJSONArray("items").getJSONObject(0).put("captureBytes",captureBytes);
+   cache.execute("video.cache.window",wanted);
+   idle(cache);
+   assertEquals(List.of("bytes=0-65535"),requests);
+   assertEquals(1,cache.stats().getLong("failures"));
+   assertEquals(64*1024,cache.target(uri).file.length());
+   assertEquals(1,ShadowLog.getLogsForTag("PodMediaCache").stream()
+       .filter(row->row.msg.startsWith("prefetch_stopped ")&&row.msg.endsWith(" reason=cap_reached")).count());
+  }finally{serverWorker.shutdownNow();}
+ }
+ @Test public void rejectedAppendStopsWithoutCountingNetworkBytesAsPrefixProgress()throws Exception {
+  Remote remote=new Remote(M);
+  remote.block=true;
+  try(PodMediaPrefixCache cache=new PodMediaPrefixCache(root(),remote,6*M)){
+   String uri=register(cache,"concurrent-prefix");
+   cache.execute("video.cache.window",window(uri,128*1024));
+   assertTrue(remote.readEntered.await(2,TimeUnit.SECONDS));
+   // Another cache owner fills the prefix while this response is in flight.
+   java.nio.file.Files.write(cache.target(uri).file.toPath(),Arrays.copyOf(remote.body,64*1024));
+   remote.block=false;
+   idle(cache);
+   assertEquals(1,remote.opened.size());
+   assertEquals(1,cache.stats().getLong("failures"));
+   assertEquals(64*1024,cache.target(uri).file.length());
+   assertEquals(1,ShadowLog.getLogsForTag("PodMediaCache").stream()
+       .filter(row->row.msg.startsWith("prefetch_stopped ")&&row.msg.endsWith(" reason=no_disk_progress")).count());
   }
  }
  @Test public void prefixThenRangeAndTailAreByteIdenticalWithAllHeaders()throws Exception {
