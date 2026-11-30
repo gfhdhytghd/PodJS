@@ -90,4 +90,24 @@ public class PodVideoPrefixSchedulingTest {
         assertEquals("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",PodVideoFrameCache.hash(""));
         assertEquals("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",PodVideoFrameCache.hash("abc"));
     }
+    @Test public void ownPrefixCodecReleaseDoesNotSelfWakeWaitingWorker() throws Exception {
+        File root=Files.createTempDirectory("prefix-self-wake").toFile();
+        PodMediaPrefixCache cache=new PodMediaPrefixCache(root);
+        PodVideoKeyframes frames=new PodVideoKeyframes();
+        PodVideoPrefixFrames worker=new PodVideoPrefixFrames(cache,new Handler(Looper.getMainLooper()),frames,ignored->{});
+        try{
+            java.lang.reflect.Field waitingField=PodVideoPrefixFrames.class.getDeclaredField("waitingForDecoder");
+            waitingField.setAccessible(true);
+            java.util.concurrent.atomic.AtomicBoolean waiting=(java.util.concurrent.atomic.AtomicBoolean)waitingField.get(worker);
+            waiting.set(true);
+            try(PodVideoCodecGate.Permit prefix=PodVideoCodecGate.PROCESS.acquire("prefix",PodVideoCodecGate.OTHER)){
+                assertNotNull(prefix);
+            }
+            assertTrue("own prefix release must not consume waitingForDecoder",waiting.get());
+            try(PodVideoCodecGate.Permit player=PodVideoCodecGate.PROCESS.acquire("session_fg",PodVideoCodecGate.CURRENT)){
+                assertNotNull(player);
+            }
+            assertFalse("player release must wake waitingForDecoder",waiting.get());
+        }finally{worker.close();cache.close();frames.close();}
+    }
 }

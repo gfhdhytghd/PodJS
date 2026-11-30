@@ -62,4 +62,12 @@ public class PodProcessMemoryReaderTest {
         }
         try{new PodProcessMemoryReader.Snapshot(new PodProcessMemoryReader.Reading(Long.MAX_VALUE,0),new PodProcessMemoryReader.Reading(1,1),0);fail("overflow accepted");}catch(ArithmeticException expected){}
     }
+    @Test public void memorySamplerBacksOffOnlyDuringSteadyMediaPlaybackWithHeadroom(){
+        long limit=256_000_000L;
+        assertEquals(3000L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(false,0,false,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,2,false,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,true,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,215_000_000L,limit));
+    }
 }

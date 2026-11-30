@@ -168,7 +168,25 @@ public class PodVideoDirectOutputTest {
             assertFalse(PodVideoDirectOutput.contentRect(rotated,400,400,values,rect));
         }
         Matrix crop=PodVideoServices.videoTransform(400,400,1920,1080,0,"expanded",0,0);
-        assertFalse(PodVideoDirectOutput.contentRect(crop,400,400,values,rect));
+        assertTrue(PodVideoDirectOutput.contentRect(crop,400,400,values,rect));
+        assertEquals(new Rect(-156,0,556,400),rect);
+        assertEquals(new Rect(156,0,556,400),PodVideoDirectOutput.surfaceClipBounds(rect,400,400));
+        Matrix portraitCrop=PodVideoServices.videoTransform(400,400,1080,1920,0,"expanded",0,0);
+        assertTrue(PodVideoDirectOutput.contentRect(portraitCrop,400,400,values,rect));
+        assertEquals(new Rect(0,-156,400,556),rect);
+        assertEquals(new Rect(0,156,400,556),PodVideoDirectOutput.surfaceClipBounds(rect,400,400));
+        Matrix extreme=new Matrix(); extreme.setScale(5f,5f);
+        assertFalse(PodVideoDirectOutput.contentRect(extreme,400,400,values,rect));
+        Fixture croppedFixture=new Fixture();
+        croppedFixture.output.update(croppedFixture.player,croppedFixture.texture,crop,true,9);
+        Fixture.advance(500);
+        croppedFixture.output.update(croppedFixture.player,croppedFixture.texture,crop,true,9);
+        FrameLayout croppedLayer=(FrameLayout)croppedFixture.host.getChildAt(0);
+        SurfaceView croppedSurface=(SurfaceView)croppedLayer.getChildAt(0);
+        assertEquals(new Rect(156,0,556,400),croppedSurface.getClipBounds());
+        assertEquals(-156,((FrameLayout.LayoutParams)croppedSurface.getLayoutParams()).leftMargin);
+        assertEquals(712,((FrameLayout.LayoutParams)croppedSurface.getLayoutParams()).width);
+        croppedFixture.output.discard(true);
         Fixture f=new Fixture();
         f.update(false); Fixture.advance(500); f.update(false);
         assertFalse(f.output.hasLayer());

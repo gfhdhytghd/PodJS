@@ -23,14 +23,15 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
     private volatile long pss;
     private volatile int lastLevel;
     private long lastPressure,lastPurge,lastGuestOom;
+    private final java.util.concurrent.ScheduledExecutorService sampler;
     private PodProcessMemoryBudget(Context context,long bytes) {
         limit=bytes;
         oww242Graphics=bytes>0&&"OWW242".equals(android.os.Build.DEVICE);
         memory=PodProcessMemoryReader.get(context);nativeConfigure(bytes);
-        if(bytes==0)return;
+        if(bytes==0){sampler=null;return;}
         context.registerComponentCallbacks(this);
-        Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"PodMemoryBudget");t.setDaemon(true);return t;})
-            .scheduleWithFixedDelay(this::sample,0,750,TimeUnit.MILLISECONDS);
+        sampler=Executors.newSingleThreadScheduledExecutor(r->{Thread t=new Thread(r,"PodMemoryBudget");t.setDaemon(true);t.setPriority(Thread.MIN_PRIORITY);return t;});
+        sampler.execute(this::sampleLoop);
     }
     public static synchronized void install(Context context) {
         if(instance!=null)return;
@@ -78,7 +79,17 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
             for(java.util.function.IntConsumer listener:listeners){try{listener.accept(level);}catch(RuntimeException unavailable){android.util.Log.w("PodMemoryBudget","trimCallbackUnavailable");}}
         });
     }
-    private void sample() {
+    private void sampleLoop() {
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        long delayMs = sample();
+        if (sampler != null && !sampler.isShutdown()) {
+            sampler.schedule(this::sampleLoop, delayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+    static long nextSampleDelayMs(boolean mediaActive,int level,boolean needsTrim,long pss,long limit){
+        return mediaActive&&level==0&&!needsTrim&&pss>0&&limit>48_000_000&&pss<limit-48_000_000?3000:750;
+    }
+    private long sample() {
       try {
         long start=nativeSampleStart();
         PodProcessMemoryReader.Snapshot value=memory.snapshot();
@@ -92,7 +103,8 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
         if(level!=0||lastLevel!=0)pressure(level);
         long now=android.os.SystemClock.elapsedRealtime();
         if(level>0&&now-lastPurge>=3000){nativePurge();lastPurge=now;}
-      }catch(RuntimeException unavailable){pressure(3);}
+        return nextSampleDelayMs(HostWorkPriority.DEVICE.mediaActive(),level,needsTrim,pss,limit);
+      }catch(RuntimeException unavailable){pressure(3);return 750;}
     }
     public static boolean admitBackground(){return limit()==0||nativeUpper()+8_000_000<=limit()&&nativeJsAvailable()>=8_000_000;}
     static boolean deferBackground(){return limit()>0&&(nativeUpper()+4_000_000>limit()||nativeJsAvailable()<4_000_000);}

@@ -257,4 +257,22 @@ public class PodMediaLocalStoreTest {
   }
  }
 
+ @Test public void completeLocalStoreYieldsWhileForegroundMediaIsActive()throws Exception {
+  ProbeSource remote=new ProbeSource(0,0,true);
+  Object foreground=new Object();
+  java.util.concurrent.ExecutorService worker=java.util.concurrent.Executors.newSingleThreadExecutor();
+  HostWorkPriority.DEVICE.foregroundMedia(foreground,true);
+  try(PodMediaPrefixCache c=new PodMediaPrefixCache(root(),remote,16L<<20)){
+   String uri=c.register("fg-yield","https://fixture.invalid/video",Map.of());
+   java.util.concurrent.Future<JSONObject> pending=worker.submit(()->c.execute("video.cache.local.prepare",new JSONObject().put("key","fg-yield").put("uri",uri).put("metadata",new JSONObject())));
+   Thread.sleep(350);
+   assertFalse("local store must wait while foreground media is active",pending.isDone());
+   assertEquals(0,remote.requests.size());
+   HostWorkPriority.DEVICE.foregroundMedia(foreground,false);
+   java.util.concurrent.ExecutionException error=assertThrows(java.util.concurrent.ExecutionException.class,()->pending.get(3,java.util.concurrent.TimeUnit.SECONDS));
+   assertEquals("complete_size_unknown",error.getCause().getMessage());
+   assertEquals(1,remote.requests.size());
+  }finally{HostWorkPriority.DEVICE.foregroundMedia(foreground,false);worker.shutdownNow();}
+ }
+
 }

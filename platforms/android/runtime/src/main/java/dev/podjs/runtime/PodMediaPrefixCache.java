@@ -501,7 +501,8 @@ final class PodMediaPrefixCache implements AutoCloseable {
         wakeTask=wakeups.schedule(()->{synchronized(this){if(wakeAt!=at)return;wakeAt=Long.MAX_VALUE;wakeTask=null;schedule();}},delay,TimeUnit.MILLISECONDS);
     }
     private boolean eligible(Job job,int stage){return job!=null&&job.active&&!job.done&&!job.fetching&&job.stage==stage
-        &&android.os.SystemClock.uptimeMillis()>=job.deferredUntil&&(job.preStore?preStoreAllowed():!job.background||!HostWorkPriority.DEVICE.mediaActive());}
+        &&android.os.SystemClock.uptimeMillis()>=job.deferredUntil
+        &&(job.localToken!=null?preStoreAllowed()&&!HostWorkPriority.DEVICE.mediaActive():job.preStore?preStoreAllowed():!job.background||!HostWorkPriority.DEVICE.mediaActive());}
     void prefetch(Job job){
         synchronized(this){
             schedule();
@@ -699,7 +700,7 @@ final class PodMediaPrefixCache implements AutoCloseable {
     static void backgroundTurn(Job job)throws Exception {
         // Never hold the admission ticket across network IO or decoding.
         if(!job.current())throw new IOException("preparation_cancelled");
-        if(job.preStore){if(!job.owner().preStoreAllowed())throw new BackgroundDeferred();return;}
+        if(job.preStore){if(!job.owner().preStoreAllowed()||job.localToken!=null&&HostWorkPriority.DEVICE.mediaActive())throw new BackgroundDeferred();return;}
         try(HostWorkPriority.Ticket ticket=HostWorkPriority.DEVICE.reserve(true)){
             if(job.fetching){if(!ticket.tryEnter())throw new BackgroundDeferred();}
             else ticket.enter(job::current);

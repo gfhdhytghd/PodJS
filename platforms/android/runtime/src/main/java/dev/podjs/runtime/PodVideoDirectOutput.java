@@ -54,8 +54,8 @@ final class PodVideoDirectOutput {
 
     PodVideoDirectOutput(Handler main) { this.main = main; }
 
-    // A SurfaceView scales to its layout rectangle. Rotation, cropping and pan outside
-    // the page require the original texture matrix. Reject them before switching.
+    // A SurfaceView scales to its layout rectangle and clips via setClipBounds on API 24+.
+    // Rotation/skew and extreme magnification still require the original texture matrix.
     static boolean contentRect(Matrix matrix, int w, int h, float[] m, Rect out) {
         if (matrix == null || w <= 0 || h <= 0) return false;
         matrix.getValues(m);
@@ -65,7 +65,21 @@ final class PodVideoDirectOutput {
         int x = Math.round(m[Matrix.MTRANS_X]), y = Math.round(m[Matrix.MTRANS_Y]);
         out.set(x, y, Math.round(m[Matrix.MSCALE_X] * w + m[Matrix.MTRANS_X]),
                     Math.round(m[Matrix.MSCALE_Y] * h + m[Matrix.MTRANS_Y]));
-        return x >= 0 && y >= 0 && out.right <= w && out.bottom <= h && !out.isEmpty();
+        if (out.isEmpty()) return false;
+        if (android.os.Build.VERSION.SDK_INT < 24) {
+            return x >= 0 && y >= 0 && out.right <= w && out.bottom <= h;
+        }
+        return out.left < w && out.top < h && out.right > 0 && out.bottom > 0
+                && out.width() <= w * 4 && out.height() <= h * 4;
+    }
+
+    static Rect surfaceClipBounds(Rect content, int w, int h) {
+        if (content.left >= 0 && content.top >= 0 && content.right <= w && content.bottom <= h) return null;
+        int left = Math.max(0, -content.left);
+        int top = Math.max(0, -content.top);
+        int right = Math.min(content.width(), w - content.left);
+        int bottom = Math.min(content.height(), h - content.top);
+        return right > left && bottom > top ? new Rect(left, top, right, bottom) : null;
     }
 
     /** Called by the existing progress clock; it never installs a frame callback. */
@@ -89,7 +103,9 @@ final class PodVideoDirectOutput {
         VideoSize video = owner.getVideoSize();
         // The codec can retain its last full-resolution texture while the display
         // allocates its queue, even when the destination rectangle is small.
-        long displayBytes = (long) nextContent.width() * nextContent.height() * 12;
+        int visibleW = Math.min(nextContent.right, view.getWidth()) - Math.max(nextContent.left, 0);
+        int visibleH = Math.min(nextContent.bottom, view.getHeight()) - Math.max(nextContent.top, 0);
+        long displayBytes = (long) Math.max(0, visibleW) * Math.max(0, visibleH) * 12;
         long retainedBytes = (long) video.width * video.height * 4;
         charge = PodMediaMemoryAccounting.reserveResource(this, generation, PodVideoCodecGate.OTHER,
                 PodMediaMemoryBudget.Kind.SURFACE, Math.max(displayBytes, retainedBytes));
@@ -112,6 +128,8 @@ final class PodVideoDirectOutput {
         SurfaceView surface = new SurfaceView(view.getContext());
         surface.setClickable(false);
         surface.setFocusable(false);
+        Rect clip = surfaceClipBounds(content, view.getWidth(), view.getHeight());
+        if (clip != null) surface.setClipBounds(clip);
         FrameLayout.LayoutParams picture = new FrameLayout.LayoutParams(content.width(), content.height());
         picture.leftMargin = content.left;
         picture.topMargin = content.top;
@@ -245,17 +263,25 @@ final class PodVideoDirectOutput {
         if (w <= 0 || h <= 0) { complete.accept(null); return true; }
         final float scale = Math.min(1f, maxEdge / (float) Math.max(w, h));
         final int width = Math.max(1, (int) (w * scale)), height = Math.max(1, (int) (h * scale));
-        final Rect dst = new Rect(Math.round(content.left * scale), Math.round(content.top * scale),
-                Math.round(content.right * scale), Math.round(content.bottom * scale));
-        if (dst.isEmpty()) { complete.accept(null); return true; }
+        final int visLeft = Math.max(0, content.left), visTop = Math.max(0, content.top);
+        final int visRight = Math.min(w, content.right), visBottom = Math.min(h, content.bottom);
+        final Rect dst = new Rect(Math.round(visLeft * scale), Math.round(visTop * scale),
+                Math.round(visRight * scale), Math.round(visBottom * scale));
+        if (dst.isEmpty() || content.isEmpty()) { complete.accept(null); return true; }
         final VideoSize video = player.getVideoSize();
         if (video.width < 1 || video.height < 1) { complete.accept(null); return true; }
+        final Rect src = new Rect(
+                Math.max(0, Math.min(video.width, Math.round((visLeft - content.left) / (float) content.width() * video.width))),
+                Math.max(0, Math.min(video.height, Math.round((visTop - content.top) / (float) content.height() * video.height))),
+                Math.max(0, Math.min(video.width, Math.round((visRight - content.left) / (float) content.width() * video.width))),
+                Math.max(0, Math.min(video.height, Math.round((visBottom - content.top) / (float) content.height() * video.height))));
+        if (src.isEmpty()) { complete.accept(null); return true; }
         Bitmap pixels = null;
         try {
             pixels = Bitmap.createBitmap(dst.width(), dst.height(), Bitmap.Config.ARGB_8888);
             final Bitmap picture = pixels;
             final Surface expected = target;
-            PixelCopy.request(expected, new Rect(0, 0, video.width, video.height), picture, status -> {
+            PixelCopy.request(expected, src, picture, status -> {
                 Bitmap result = null;
                 try {
                     if (status == PixelCopy.SUCCESS && target == expected) {

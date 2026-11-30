@@ -57,6 +57,7 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
         codecLifecycle=PodVideoCodecGate.PROCESS.observe(new PodVideoCodecGate.LifecycleListener(){
             public void reserved(PodVideoCodecGate.Allocation allocation){}
             public void released(PodVideoCodecGate.Allocation allocation){
+                if("prefix".equals(allocation.purpose))return;
                 if(waitingForDecoder.getAndSet(false))main.post(PodVideoPrefixFrames.this::signal);
             }
         });
@@ -258,6 +259,11 @@ final class PodVideoPrefixFrames implements PodMediaPrefixCache.FrameListener, A
                     }}
                     int output=codec.dequeueOutputBuffer(info,10_000);
                     if(output>=0){
+                        if(info.size<=0){
+                            codec.releaseOutputBuffer(output,false);
+                            if((info.flags&MediaCodec.BUFFER_FLAG_END_OF_STREAM)!=0)return null;
+                            continue;
+                        }
                         MediaFormat decodedFormat=codec.getOutputFormat(output);
                         if(PodVideoShortEdge.exceeds(entry.maxVideoShortEdge,decodedFormat.getInteger(MediaFormat.KEY_WIDTH,0),decodedFormat.getInteger(MediaFormat.KEY_HEIGHT,0))){
                             codec.releaseOutputBuffer(output,false);cache.rejectResolution(entry);return null;
