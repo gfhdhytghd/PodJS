@@ -33,7 +33,7 @@ final class PodTakeoverConverters implements PodTakeoverCoordinator.Converter {
                     org.json.JSONArray entries=diag.optJSONArray("entries");
                     if(entries!=null)for(int i=0;i<entries.length();i++){
                         org.json.JSONObject entry=entries.optJSONObject(i);
-                        if(entry!=null&&"settings".equals(entry.optString("store"))&&"blocked".equals(entry.optString("category"))&&"unmapped_keys_retained".equals(entry.optString("reason")))return true;
+                        if(entry!=null&&"blocked".equals(entry.optString("category"))&&java.util.Arrays.asList("unmapped_keys_retained","cloud_alias_adoption_pending","cloud_state_adapter_pending","llm_secret_consumer_missing","native_route_unsupported_home_fallback").contains(entry.optString("reason")))return true;
                     }
                 }
             }

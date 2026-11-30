@@ -70,7 +70,14 @@ public final class StorePolicyTest {
         Map<String,String> before=StoreTest.digests(source);
         try {
             Properties p=coordinator(source,target,crypto,isolated).run();
-            if(kind.equals("unknown")){check(p.getProperty("phase").equals("ACTIVE"),"unknown preference file silently skipped");check(before.equals(StoreTest.digests(source)),"unknown preference native bytes retained");return;}
+            if(kind.equals("unknown")||kind.equals("extra_webview")||kind.equals("unknown_settings")){
+                check(p.getProperty("phase").equals("ACTIVE"),kind+" unknown file/key skipped");
+                check(before.equals(StoreTest.digests(source)),kind+" native bytes retained");
+                File g=new File(target,"generations/"+p.getProperty("generation"));
+                check(!PodStoreConverter.json(new File(g,"podjs/podjs-kv.json")).toString().contains("PRIVATE"),kind+" unknown key not imported");
+                check(!PodStoreConverter.json(new File(g,"stores-diagnostics.json")).toString().contains("PRIVATE"),kind+" diagnostic sanitization");
+                return;
+            }
             check(!p.getProperty("phase").equals("ACTIVE"),kind+" rejected");check(!new File(target,"active").exists(),kind+" no publication");check(before.equals(StoreTest.digests(source)),kind+" source unchanged");
             if(kind.equals("locked")){
                 crypto.failure="missing";check(coordinator(source,target,crypto,true).run().getProperty("phase").equals("ACTIVE"),"locked retry proceeds");

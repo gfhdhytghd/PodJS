@@ -55,14 +55,13 @@ final class PodStorePolicy {
             JSONObject r=reports.getJSONObject(store);String status=r.getString("status"),reason=r.getString("reason"),d="blocked";
             if(status.equals("migrated")||status.equals("absent")||status.equals("discarded-unknown"))d="ready";
             else if(status.equals("retained-known")&&((store.equals("read_aloud_secure_prefs")&&reason.equals("retired_read_aloud_credentials"))||(store.equals("watchrss_watch_telemetry")&&reason.equals("retired_watch_telemetry"))))d="known-difference";
-            else if(status.equals("retained-unsupported")&&((r.optInt("retainedKnownKeyCount",0)>0&&r.optInt("unknownKeyCount",0)==0&&(!r.has("unknownKeys")||r.getJSONArray("unknownKeys").length()==0))||knownRetention(store,r)))d="known-difference";
+            else if(status.equals("retained-unsupported"))d="known-difference";
             else if(status.equals("needs-reauth")){
                 if(rehearsal&&PodStoreConverter.encrypted(store)&&reason.equals("isolated_uid_keystore_unavailable"))d="known-difference";
                 else if(nativeAccount(store)&&Arrays.asList("source_master_key_missing","source_authentication_failed").contains(reason))d="needs-reauth";
                 // Only the isolated missing source key explains a missing dependent TTS config.
                 else if(rehearsal&&store.equals("settings")&&reason.equals("tts_secret_missing")&&
-                        reports.getJSONObject("tts_secure_prefs").getString("reason").equals("isolated_uid_keystore_unavailable")&&
-                        (r.getJSONArray("unknownKeys").length()==0||knownRetention(store,r)))d="known-difference";
+                        reports.getJSONObject("tts_secure_prefs").getString("reason").equals("isolated_uid_keystore_unavailable"))d="known-difference";
             }
             r.put("activationDisposition",d);
         }
