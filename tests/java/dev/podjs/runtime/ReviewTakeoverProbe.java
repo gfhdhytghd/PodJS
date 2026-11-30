@@ -47,6 +47,47 @@ public final class ReviewTakeoverProbe {
       Properties continued=FileTakeoverTest.run(legacySource,legacyControl);if(!continued.getProperty("phase").equals("ACTIVE")||continued.getProperty("generation").equals("g-review-retired"))throw new AssertionError("legacy retired credential blocker did not automatically continue");
       System.out.println("retired known store: legacy BLOCKED to ACTIVE without retry");
     }finally{StoreTest.remove(legacySource);}
+    File telemetrySource=FileTakeoverTest.fixture(),telemetryControl=new File(telemetrySource,"files/package-takeover");
+    try {
+      String telemetryPath="shared_prefs/watchrss_watch_telemetry.xml";
+      StoreTest.write(new File(telemetrySource,telemetryPath),"<map><int name=\"backlog_count\" value=\"3\" /></map>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      Map<String,String> before=StoreTest.digests(telemetrySource);
+      Properties state=FileTakeoverTest.run(telemetrySource,telemetryControl);
+      File g=FileTakeoverTest.generation(telemetryControl,state);
+      JSONObject reports=PodStoreConverter.json(new File(g,"stores-report.json"));
+      JSONObject retiredTelemetry=reports.getJSONObject("watchrss_watch_telemetry");
+      if(!state.getProperty("phase").equals("ACTIVE")||!PodStoreConverter.knownFile(telemetryPath)||!retiredTelemetry.getString("status").equals("retained-known"))throw new AssertionError("retired watch telemetry classification failed");
+      if(!before.get(telemetryPath).equals(StoreTest.digests(telemetrySource).get(telemetryPath)))throw new AssertionError("telemetry source changed");
+      if(!retiredTelemetry.getString("activationDisposition").equals("known-difference")||!retiredTelemetry.getString("reason").equals("retired_watch_telemetry"))throw new AssertionError("retired watch telemetry policy lost");
+      if(PodStoreConverter.knownFile("shared_prefs/account_"+"a".repeat(64)+"_watchrss_watch_telemetry.xml")||PodStoreConverter.knownFile("shared_prefs/vendor/watchrss_watch_telemetry.xml"))throw new AssertionError("telemetry retirement must match full path");
+      if(PodStoreConverter.json(new File(g,"files-report.json")).getInt("unknownFiles")!=0)throw new AssertionError("retired watch telemetry counted unknown");
+      System.out.println("retired watch telemetry: knownFile=true status=retained-known phase=ACTIVE");
+    } finally {StoreTest.remove(telemetrySource);}
+    File blocked530504Source=FileTakeoverTest.fixture(),blocked530504Control=new File(blocked530504Source,"files/package-takeover");
+    try {
+      String telemetryPath="shared_prefs/watchrss_watch_telemetry.xml";
+      StoreTest.write(new File(blocked530504Source,telemetryPath),"<map><int name=\"backlog_count\" value=\"1\" /></map>".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      File old=new File(blocked530504Control,"generations/g-530504-blocked");
+      PodStoreConverter.json(new File(old,"stores-snapshot.json"),new JSONObject().put("version","watchrss-stores-6").put("entries",new JSONObject().put(telemetryPath,"a".repeat(64))));
+      PodStoreConverter.json(new File(old,"stores-diagnostics.json"),new JSONObject().put("blockerCount",1).put("entries",new JSONArray().put(new JSONObject().put("store","settings").put("category","blocked").put("reason","unmapped_keys_retained"))));
+      PodStoreConverter.json(new File(old,"files-report.json"),new JSONObject().put("version","watchrss-files-7").put("blockers",new JSONArray().put("unknown_user_files")));
+      Properties journal=new Properties();journal.setProperty("protocol","1");journal.setProperty("phase","BLOCKED");journal.setProperty("reason","store_unsupported_or_failed");journal.setProperty("generation","g-530504-blocked");journal.setProperty("converter","watchrss-room-v18-1+watchrss-stores-6+watchrss-files-7");PodTakeoverCoordinator.atomic(new File(blocked530504Control,"journal"),journal);
+      Properties continued=FileTakeoverTest.run(blocked530504Source,blocked530504Control);
+      if(!continued.getProperty("phase").equals("ACTIVE")||continued.getProperty("generation").equals("g-530504-blocked"))throw new AssertionError("530504 BLOCKED device did not auto-recover");
+      System.out.println("530504 blocked recovery: BLOCKED(watchrss-stores-6+watchrss-files-7) -> ACTIVE");
+    } finally {StoreTest.remove(blocked530504Source);}
+    Map<String,Object> retiredSettings=new LinkedHashMap<>();
+    retiredSettings.put("builtin_channels_initialized",true);
+    retiredSettings.put("douyin_video_codec_preference",1);
+    retiredSettings.put("llm_feature_enabled",true);
+    retiredSettings.put("read_aloud_enabled",false);
+    retiredSettings.put("read_aloud_provider","minimax");
+    retiredSettings.put("read_aloud_voice","female");
+    Set<String> retiredUnused=new TreeSet<>(retiredSettings.keySet());JSONObject sKv=new JSONObject(),sSec=new JSONObject(),sRep=new JSONObject();
+    PodStoreMappings.convert("settings",retiredSettings,retiredUnused,sKv,sSec,sRep);
+    PodStorePolicy.retainKnown("settings",retiredSettings,retiredUnused,sRep);
+    if(!retiredUnused.isEmpty()||sRep.getInt("retainedKnownKeyCount")!=6)throw new AssertionError("retired settings keys not retained: "+retiredUnused);
+    System.out.println("retired settings keys: retainedKnown=6 unused=0");
     File source=FileTakeoverTest.fixture(),control=new File(source,"files/package-takeover");
     try {
       File old=new File(control,"generations/g-old-review");StoreTest.write(new File(old,"retained.part"),new byte[]{7,8});

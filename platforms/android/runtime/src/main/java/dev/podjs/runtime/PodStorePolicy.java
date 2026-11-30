@@ -12,7 +12,11 @@ final class PodStorePolicy {
         for(String key:new TreeSet<>(unused)) {
             Object value=values.get(key);boolean known=false;
             if(store.equals("watchrss_library_ownership")&&key.equals("legacy_owner")){PodStoreMappings.require(PodStoreMappings.text(value).matches("[a-f0-9]{64}"));known=true;}
-            if(store.equals("settings")&&key.equals("reader_tap_to_scroll")){PodStoreMappings.bool(value);known=true;}
+            if(store.equals("settings")){
+                if(key.equals("reader_tap_to_scroll")||key.equals("builtin_channels_initialized")||key.equals("llm_feature_enabled")||key.equals("read_aloud_enabled")){PodStoreMappings.bool(value);known=true;}
+                if(key.equals("douyin_video_codec_preference")){PodStoreMappings.integer(value,Integer.MIN_VALUE,Integer.MAX_VALUE);known=true;}
+                if(Arrays.asList("read_aloud_app_id","read_aloud_base_url","read_aloud_model","read_aloud_provider","read_aloud_region","read_aloud_resource_id","read_aloud_voice").contains(key)){PodStoreMappings.text(value);known=true;}
+            }
             if(store.equals("llm_secure_prefs")&&key.equals("llm_api_key")){PodStoreMappings.require(PodStoreMappings.text(value).length()<=4096);known=true;}
             if(store.equals("bili_cache")&&(key.matches("bili_feed_cache_v2:.+")||key.matches("bili_feed_shown_v1:.+"))){PodStoreMappings.text(value);known=true;}
             if(store.equals("douyin_request_cooldown")&&key.matches("(feed|detail)\\.(until|strikes)")){PodStoreMappings.integer(value,0,Long.MAX_VALUE);known=true;}
@@ -50,7 +54,7 @@ final class PodStorePolicy {
         for(String store:PodFileConverter.names(reports)){
             JSONObject r=reports.getJSONObject(store);String status=r.getString("status"),reason=r.getString("reason"),d="blocked";
             if(status.equals("migrated")||status.equals("absent")||status.equals("discarded-unknown"))d="ready";
-            else if(status.equals("retained-known")&&store.equals("read_aloud_secure_prefs")&&reason.equals("retired_read_aloud_credentials"))d="known-difference";
+            else if(status.equals("retained-known")&&((store.equals("read_aloud_secure_prefs")&&reason.equals("retired_read_aloud_credentials"))||(store.equals("watchrss_watch_telemetry")&&reason.equals("retired_watch_telemetry"))))d="known-difference";
             else if(status.equals("retained-unsupported")&&((r.optInt("retainedKnownKeyCount",0)>0&&r.optInt("unknownKeyCount",0)==0&&(!r.has("unknownKeys")||r.getJSONArray("unknownKeys").length()==0))||knownRetention(store,r)))d="known-difference";
             else if(status.equals("needs-reauth")){
                 if(rehearsal&&PodStoreConverter.encrypted(store)&&reason.equals("isolated_uid_keystore_unavailable"))d="known-difference";

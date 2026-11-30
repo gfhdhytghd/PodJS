@@ -10,12 +10,12 @@ final class PodTakeoverConverters implements PodTakeoverCoordinator.Converter {
     PodTakeoverConverters(PodTakeoverCoordinator.Converter room,PodTakeoverCoordinator.Converter stores,PodTakeoverCoordinator.Converter files){this.room=room;this.stores=stores;this.files=files;}
     public String version(){return room.version()+"+"+stores.version()+(files==null?"":"+"+files.version());}
     public boolean reclassifies(File g,String previous)throws Exception {
-        if(files==null||!files.version().equals("watchrss-files-7"))return false;
+        if(files==null||!files.version().equals("watchrss-files-8"))return false;
         String prefix=room.version()+"+";
         if(!previous.startsWith(prefix))return false;
         String[] old=previous.substring(prefix.length()).split("\\+",-1);
-        if(old.length!=2||!java.util.Arrays.asList("watchrss-stores-3","watchrss-stores-4","watchrss-stores-5").contains(old[0].replace("-isolated",""))||
-           !java.util.Arrays.asList("watchrss-files-3","watchrss-files-4","watchrss-files-5","watchrss-files-6","watchrss-files-7").contains(old[1]))return false;
+        if(old.length!=2||!java.util.Arrays.asList("watchrss-stores-3","watchrss-stores-4","watchrss-stores-5","watchrss-stores-6").contains(old[0].replace("-isolated",""))||
+           !java.util.Arrays.asList("watchrss-files-3","watchrss-files-4","watchrss-files-5","watchrss-files-6","watchrss-files-7","watchrss-files-8").contains(old[1]))return false;
         if(old[0].endsWith("-isolated")&&!stores.version().endsWith("-isolated"))return false;
         // Preserve the released store-upgrade recovery path, without bypassing publication evidence.
         if(old[0].equals("watchrss-stores-3")&&old[1].equals("watchrss-files-4")) {
@@ -23,10 +23,20 @@ final class PodTakeoverConverters implements PodTakeoverCoordinator.Converter {
             if(diagnostics.isFile()&&PodStoreConverter.json(diagnostics).getInt("blockerCount")>0)return true;
         }
         File snapshot=PodFileConverter.safe(g,"stores-snapshot.json"),diagnostics=PodFileConverter.safe(g,"stores-diagnostics.json");
-        if(!old[0].equals(stores.version())&&snapshot.isFile()&&diagnostics.isFile()&&PodStoreConverter.json(diagnostics).optInt("blockerCount")>0) {
-            org.json.JSONObject captured=PodStoreConverter.json(snapshot);
-            if(old[0].equals(captured.optString("version")))for(String path:PodFileConverter.names(captured.getJSONObject("entries")))
-                if(!PodStoreConverter.knownFile(path)||PodStoreConverter.retainedKnownFile(path))return true;
+        if(!old[0].equals(stores.version())&&snapshot.isFile()&&diagnostics.isFile()) {
+            org.json.JSONObject diag=PodStoreConverter.json(diagnostics);
+            if(diag.optInt("blockerCount")>0) {
+                org.json.JSONObject captured=PodStoreConverter.json(snapshot);
+                if(old[0].equals(captured.optString("version"))) {
+                    for(String path:PodFileConverter.names(captured.getJSONObject("entries")))
+                        if(!PodStoreConverter.knownFile(path)||PodStoreConverter.retainedKnownFile(path))return true;
+                    org.json.JSONArray entries=diag.optJSONArray("entries");
+                    if(entries!=null)for(int i=0;i<entries.length();i++){
+                        org.json.JSONObject entry=entries.optJSONObject(i);
+                        if(entry!=null&&"settings".equals(entry.optString("store"))&&"blocked".equals(entry.optString("category"))&&"unmapped_keys_retained".equals(entry.optString("reason")))return true;
+                    }
+                }
+            }
         }
         org.json.JSONObject report=PodStoreConverter.json(PodFileConverter.safe(g,"files-report.json"));
         if(!old[1].equals(report.getString("version")))return false;

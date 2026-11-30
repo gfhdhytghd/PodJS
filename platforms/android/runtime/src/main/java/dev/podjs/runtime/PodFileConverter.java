@@ -52,7 +52,7 @@ public final class PodFileConverter implements PodTakeoverCoordinator.Converter 
             this.packages.add(name);
         }
     }
-    public String version(){return "watchrss-files-7";}
+    public String version(){return "watchrss-files-8";}
     // A file converter alone does not constitute a publishable storage bundle.
     public boolean complete(){return false;}
     static SortedSet<String> names(JSONObject object) {

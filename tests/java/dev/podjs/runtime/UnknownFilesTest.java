@@ -112,7 +112,7 @@ public final class UnknownFilesTest {
             JSONObject files=PodStoreConverter.json(new File(g,"files-report.json"));check(files.getInt("unknownFiles")==4&&files.getJSONArray("blockers").length()==0,"only private unknown diagnostics");
             check(!files.toString().contains("PRIVATE"),"no private filename in public file report");
             JSONObject summary=PodTakeoverSupport.summary(source);
-            check(summary.getBoolean("diagnosticsAvailable")&&summary.getInt("unknownFileCount")==4&&summary.getString("fileConverter").equals("watchrss-files-7"),"current converter diagnostics remain usable");
+            check(summary.getBoolean("diagnosticsAvailable")&&summary.getInt("unknownFileCount")==4&&summary.getString("fileConverter").equals("watchrss-files-8"),"current converter diagnostics remain usable");
             check(summary.getJSONObject("classes").getInt("unknown-store-file")==2&&!summary.toString().contains("PRIVATE"),"store categories and paths are safe in support diagnostics");
             JSONObject kv=PodStoreConverter.json(new File(g,"podjs/podjs-kv.json"));check(!kv.toString().contains("opaque malformed payload"),"unknown stores never imported");
             for(String path:new String[]{"imports/PRIVATE_TITLE.txt","unreviewed.tmp"})check(!new File(g,"podjs/files/"+path).exists(),"unknown file absent from new business files");
