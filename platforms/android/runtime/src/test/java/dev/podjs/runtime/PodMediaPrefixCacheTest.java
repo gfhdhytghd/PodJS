@@ -13,6 +13,8 @@ import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLog;
+import static dev.podjs.runtime.PodMediaPrefixSamplesTest.box;
+import static dev.podjs.runtime.PodMediaPrefixSamplesTest.ints;
 import java.io.*;
 import java.util.*;
 import java.util.concurrent.*;
@@ -24,10 +26,17 @@ public class PodMediaPrefixCacheTest {
  static class Remote implements DataSource.Factory {
   final byte[] body;final List<DataSpec> opened=Collections.synchronizedList(new ArrayList<>());volatile boolean block;volatile CountDownLatch readEntered=new CountDownLatch(1);
   String blockPath;
+  boolean zeroReads;
+  CountDownLatch releaseFirstRead;
   Remote(int length){body=new byte[length];for(int i=0;i<length;i++)body[i]=(byte)(i*31+7);}
-  public DataSource createDataSource(){return new DataSource(){int p,end;DataSpec spec;volatile boolean closed;
+  public DataSource createDataSource(){
+   CountDownLatch release=opened.isEmpty()?releaseFirstRead:null;
+   return new DataSource(){int p,end;DataSpec spec;volatile boolean closed;
    public void addTransferListener(TransferListener l){}public long open(DataSpec s){spec=s;opened.add(s);p=(int)s.position;end=s.length<0?body.length:Math.min(body.length,p+(int)s.length);return end-p;}
-   public int read(byte[] b,int offset,int length)throws IOException {readEntered.countDown();while(block&&(blockPath==null||blockPath.equals(spec.uri.getPath()))&&!closed)try{Thread.sleep(10);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("cancelled");}if(closed)throw new IOException("closed");if(p>=end)return -1;int n=Math.min(length,end-p);System.arraycopy(body,p,b,offset,n);p+=n;return n;}
+   public int read(byte[] b,int offset,int length)throws IOException {readEntered.countDown();
+    if(release!=null)try{if(!release.await(3,TimeUnit.SECONDS))throw new IOException("fixture timed out");}
+    catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException(e);}
+    while(block&&(blockPath==null||blockPath.equals(spec.uri.getPath()))&&!closed)try{Thread.sleep(10);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new IOException("cancelled");}if(closed)throw new IOException("closed");if(zeroReads)return 0;if(p>=end)return -1;int n=Math.min(length,end-p);System.arraycopy(body,p,b,offset,n);p+=n;return n;}
    public Uri getUri(){return spec==null?null:spec.uri;}public Map<String,List<String>> getResponseHeaders(){return Map.of("Content-Range",List.of("bytes "+(spec==null?0:spec.position)+"-"+(body.length-1)+"/"+body.length));}public void close(){closed=true;}
   };}
  }
@@ -97,9 +106,23 @@ public class PodMediaPrefixCacheTest {
   }
  }
  @Test public void samplePlanBeyondCaptureCapDoesNotRepeatHttpRanges()throws Exception {
-  int captureBytes=96*1024;
-  List<String> requests=Collections.synchronizedList(new ArrayList<>());
+  int chunk=PodMediaPrefixCache.CHUNK;
+  int captureBytes=4*chunk, firstSample=32*1024;
+  byte[] ftyp=box("ftyp",ints(0x69736f6d,0,0x69736f6d));
+  byte[] stbl=box("stbl",box("stts",ints(0,1,3,500)),box("stsc",ints(0,1,1,3,1)),
+      box("stsz",ints(0,0,3,firstSample,2*chunk,2*chunk)),box("stco",ints(0,1,chunk)),
+      box("stss",ints(0,1,1)));
+  byte[] moov=box("moov",box("trak",box("mdia",box("mdhd",ints(0,0,0,1000,1500,0)),
+      box("hdlr",ints(0,0,0x76696465)),box("minf",stbl))));
   byte[] body=new byte[M];
+  java.nio.ByteBuffer mp4=java.nio.ByteBuffer.wrap(body);
+  new Random(17).nextBytes(body);
+  mp4.put(ftyp).put(moov);
+  mp4.putInt(body.length-mp4.position()).putInt(0x6d646174);
+  long keyframeEnd=chunk+firstSample;
+  long stageZeroEnd=keyframeEnd+2L*chunk;
+  long sampleEnd=keyframeEnd+4L*chunk;
+  List<String> requests=Collections.synchronizedList(new ArrayList<>());
   ExecutorService serverWorker=Executors.newSingleThreadExecutor();
   try(ServerSocket server=new ServerSocket(0,8,java.net.InetAddress.getByName("127.0.0.1"));
       PodMediaPrefixCache cache=new PodMediaPrefixCache(root())){
@@ -128,32 +151,71 @@ public class PodMediaPrefixCacheTest {
     }
    });
    String uri=cache.register("sample-cap","http://127.0.0.1:"+server.getLocalPort()+"/video",Map.of());
-   cache.target(uri).sampleEnd=256*1024;
-   JSONObject wanted=window(uri,captureBytes);
-   wanted.getJSONArray("items").getJSONObject(0).put("captureBytes",captureBytes);
+   List<JSONObject> results=new ArrayList<>();
+   cache.setResultSink(results::add);
+   JSONObject wanted=window(uri,captureBytes-chunk/4);
+   wanted.getJSONArray("items").getJSONObject(0).put("captureBytes",captureBytes)
+       .put("itemToken","sample-cap").put("generation",1);
    cache.execute("video.cache.window",wanted);
    idle(cache);
-   assertEquals(List.of("bytes=0-65535"),requests);
-   assertEquals(1,cache.stats().getLong("failures"));
-   assertEquals(64*1024,cache.target(uri).file.length());
-   assertEquals(1,ShadowLog.getLogsForTag("PodMediaCache").stream()
-       .filter(row->row.msg.startsWith("prefetch_stopped ")&&row.msg.endsWith(" reason=cap_reached")).count());
+   assertEquals(keyframeEnd,cache.target(uri).keyframeEnd);
+   assertEquals(sampleEnd,cache.target(uri).sampleEnd);
+   List<String> expected=List.of("bytes=0-"+(chunk-1),"bytes="+chunk+"-"+(stageZeroEnd-1),
+       "bytes="+stageZeroEnd+"-"+(captureBytes-1));
+   assertEquals(expected,requests);
+   assertArrayEquals(Arrays.copyOf(body,captureBytes),java.nio.file.Files.readAllBytes(cache.target(uri).file.toPath()));
+   assertPrefetchSuccess(cache,results);
+
+   wanted.getJSONArray("items").getJSONObject(0).put("prefetchBytes",captureBytes+chunk);
+   cache.execute("video.cache.window",wanted.put("revision",2));
+   idle(cache);
+   assertEquals(expected,requests);
+   assertPrefetchSuccess(cache,results);
   }finally{serverWorker.shutdownNow();}
  }
- @Test public void rejectedAppendStopsWithoutCountingNetworkBytesAsPrefixProgress()throws Exception {
+ private static void assertPrefetchSuccess(PodMediaPrefixCache cache,List<JSONObject> results)throws Exception {
+  assertEquals(1,results.size());
+  JSONObject result=results.get(0).getJSONObject("value");
+  assertEquals("success",result.getString("result"));
+  assertEquals("success",result.getString("category"));
+  assertEquals(0,cache.stats().getLong("failures"));
+ }
+ @Test public void foregroundCanFinishOrAdvanceThePrefixWhilePrefetchReads()throws Exception {
+  int chunk=PodMediaPrefixCache.CHUNK, goal=2*chunk;
+  for(int foregroundBytes:new int[]{chunk/2,chunk+1,goal}){
+   Remote remote=new Remote(M);
+   remote.releaseFirstRead=new CountDownLatch(1);
+   try(PodMediaPrefixCache cache=new PodMediaPrefixCache(root(),remote,6*M)){
+    String uri=register(cache,"concurrent-prefix");
+    List<JSONObject> results=new ArrayList<>();
+    cache.setResultSink(results::add);
+    JSONObject wanted=window(uri,goal);
+    wanted.getJSONArray("items").getJSONObject(0).put("itemToken","concurrent-prefix");
+    cache.execute("video.cache.window",wanted);
+    assertTrue(remote.readEntered.await(2,TimeUnit.SECONDS));
+    DataSource foreground=cache.factory(remote).createDataSource();
+    try{
+     foreground.open(new DataSpec(Uri.parse(uri)));
+     assertArrayEquals(Arrays.copyOf(remote.body,foregroundBytes),read(foreground,foregroundBytes));
+    }finally{foreground.close();remote.releaseFirstRead.countDown();}
+    idle(cache);
+    assertPrefetchSuccess(cache,results);
+    assertArrayEquals(Arrays.copyOf(remote.body,goal),java.nio.file.Files.readAllBytes(cache.target(uri).file.toPath()));
+    assertEquals(foregroundBytes==goal?2:3,remote.opened.size());
+    if(foregroundBytes<goal)assertEquals(Math.max(chunk,foregroundBytes),remote.opened.get(2).position);
+   }
+  }
+ }
+ @Test public void zeroProgressStopsPrefetchWithoutRetryingTheSameRange()throws Exception {
   Remote remote=new Remote(M);
-  remote.block=true;
+  remote.zeroReads=true;
   try(PodMediaPrefixCache cache=new PodMediaPrefixCache(root(),remote,6*M)){
-   String uri=register(cache,"concurrent-prefix");
+   String uri=register(cache,"no-progress");
    cache.execute("video.cache.window",window(uri,128*1024));
-   assertTrue(remote.readEntered.await(2,TimeUnit.SECONDS));
-   // Another cache owner fills the prefix while this response is in flight.
-   java.nio.file.Files.write(cache.target(uri).file.toPath(),Arrays.copyOf(remote.body,64*1024));
-   remote.block=false;
    idle(cache);
    assertEquals(1,remote.opened.size());
    assertEquals(1,cache.stats().getLong("failures"));
-   assertEquals(64*1024,cache.target(uri).file.length());
+   assertEquals(0,cache.target(uri).file.length());
    assertEquals(1,ShadowLog.getLogsForTag("PodMediaCache").stream()
        .filter(row->row.msg.startsWith("prefetch_stopped ")&&row.msg.endsWith(" reason=no_disk_progress")).count());
   }
@@ -199,7 +261,7 @@ public class PodMediaPrefixCacheTest {
  }
  @Test public void persistedShortCompletePrefixKnowsEofWithoutExtraNetwork()throws Exception {
   Remote r=new Remote(4096);File root=root();String uri;try(PodMediaPrefixCache c=new PodMediaPrefixCache(root,r,6*M)){uri=register(c,"small");c.execute("video.cache.window",window(uri,M));idle(c);}
-  r.opened.clear();try(PodMediaPrefixCache c=new PodMediaPrefixCache(root,r,6*M)){assertEquals(uri,register(c,"small"));DataSource d=c.factory(r).createDataSource();assertEquals(4096,d.open(new DataSpec(Uri.parse(uri))));assertArrayEquals(r.body,read(d,8192));d.close();assertEquals(0,r.opened.size());}
+  r.opened.clear();try(PodMediaPrefixCache c=new PodMediaPrefixCache(root,r,6*M)){assertEquals(uri,register(c,"small"));c.execute("video.cache.window",window(uri,M));idle(c);assertEquals(0,r.opened.size());DataSource d=c.factory(r).createDataSource();assertEquals(4096,d.open(new DataSpec(Uri.parse(uri))));assertArrayEquals(r.body,read(d,8192));d.close();assertEquals(0,r.opened.size());}
  }
  @Test public void lateWindowCannotRestartPrefetchAfterStopOrClear()throws Exception {
   Remote r=new Remote(4*M);r.block=true;try(PodMediaPrefixCache c=new PodMediaPrefixCache(root(),r,6*M)){

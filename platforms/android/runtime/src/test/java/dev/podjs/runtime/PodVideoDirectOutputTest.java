@@ -27,6 +27,7 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.LooperMode;
 import org.robolectric.shadows.ShadowLog;
 import org.robolectric.shadows.ShadowSurfaceView;
+import org.robolectric.util.ReflectionHelpers;
 
 @RunWith(RobolectricTestRunner.class) @Config(sdk=30) @LooperMode(LooperMode.Mode.PAUSED)
 public class PodVideoDirectOutputTest {
@@ -139,6 +140,22 @@ public class PodVideoDirectOutputTest {
         assertFalse(f.output.hasLayer());
         assertEquals(java.util.List.of("exited reason=direct_frame_timeout"),
                 ShadowLog.getLogsForTag("PodVideoDirect").stream().map(row->row.msg).collect(java.util.stream.Collectors.toList()));
+    }
+
+    @Test public void surfaceBudgetDenialLogsOnceAndKeepsTheTexture() {
+        Object previous=ReflectionHelpers.getStaticField(PodMediaMemoryAccounting.class,"process");
+        ReflectionHelpers.setStaticField(PodMediaMemoryAccounting.class,"process",
+                new PodMediaMemoryAccounting(new PodVideoCodecGate(),bytes->null));
+        try {
+            Fixture f=new Fixture();
+            for(int i=0;i<2;i++){
+                f.update(true); Fixture.advance(500); f.update(true); Fixture.advance(5000);
+            }
+            assertFalse(f.output.hasLayer());
+            assertSame(f.texture,f.host.getChildAt(0));
+            assertEquals(java.util.List.of("denied reason=surface_budget"),
+                    ShadowLog.getLogsForTag("PodVideoDirect").stream().map(row->row.msg).collect(java.util.stream.Collectors.toList()));
+        }finally{ReflectionHelpers.setStaticField(PodMediaMemoryAccounting.class,"process",previous);}
     }
 
     @Test public void geometryAndPlaybackEligibilityPreserveInteractiveOutput() {

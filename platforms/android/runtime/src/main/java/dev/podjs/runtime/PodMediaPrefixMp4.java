@@ -83,9 +83,9 @@ final class PodMediaPrefixMp4 {
                 e.keyframeEnd=PodMediaPrefixSamples.firstKeyframe(moov,e.length);
                 // Extractor reads ahead in bounded blocks. Retain that guard in the contiguous
                 // prefix, but never label it as part of the keyframe sample itself.
-                long samples=firstFrame?(e.keyframeEnd<0?-1:Math.min(e.length,e.keyframeEnd+2L*PodMediaPrefixCache.CHUNK)):e.sampleEnd;
+                long keyframeGoal=e.keyframeEnd<0?-1:e.keyframeEnd+2L*PodMediaPrefixCache.CHUNK;
                 android.util.Log.i("PodMediaCache","mp4_samples entry="+e.ordinal+" sample_end="+Math.max(0,e.sampleEnd)+" sample_ms=1500 planned="+(e.sampleEnd>=0));
-                long goal=cache.samplePrefixGoal(e,samples);
+                long goal=cache.samplePrefixGoal(e,firstFrame?keyframeGoal:e.sampleEnd);
                 long start=e.file.length();
                 if(start<goal)cache.appendSamples(job,start,cache.loadRange(job,start,(int)(goal-start)));
                 return;

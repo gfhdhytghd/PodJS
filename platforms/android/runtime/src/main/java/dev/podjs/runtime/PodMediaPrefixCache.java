@@ -374,8 +374,10 @@ final class PodMediaPrefixCache implements AutoCloseable {
                 if(registered==null)throw new IOException("media_cache_registration_missing");
                 e=entries.get(registered);
                 if(e==null)continue; // A queued window can still name a dropped registration.
-                wanted.add(e.token);protectedTokens.add(e.token);int budget=item.optInt("prefetchBytes",0);if(budget<0||budget>MAX_ENTRY)throw new IllegalArgumentException("invalid_prefix_budget");e.captureBytes=Math.max(budget,Math.min(MAX_ENTRY,item.optInt("captureBytes",MAX_ENTRY)));
-                String itemToken=item.optString("itemToken","");long sourceGeneration=item.optLong("generation",0);if(!itemToken.isEmpty()&&(!itemToken.matches("[A-Za-z0-9_-]{1,96}")||sourceGeneration<0||sourceGeneration>9007199254740991L))throw new IllegalArgumentException("invalid_prefetch_identity");e.windowToken=itemToken;e.windowGeneration=sourceGeneration;Job existing=jobs.get(e.token);if(budget>e.file.length()&&(existing==null||!existing.active||existing.localToken==null&&existing.budget<budget)){if(existing!=null)existing.cancel();Job j=new Job(e,budget,itemToken,sourceGeneration);j.preStore=item.optBoolean("preStore",false);jobs.put(e.token,j);}else if(existing!=null){existing.itemToken=itemToken;existing.sourceGeneration=sourceGeneration;
+                wanted.add(e.token);protectedTokens.add(e.token);int budget=item.optInt("prefetchBytes",0);if(budget<0||budget>MAX_ENTRY)throw new IllegalArgumentException("invalid_prefix_budget");e.captureBytes=Math.max(0,Math.min(MAX_ENTRY,item.optInt("captureBytes",MAX_ENTRY)));
+                String itemToken=item.optString("itemToken","");long sourceGeneration=item.optLong("generation",0);if(!itemToken.isEmpty()&&(!itemToken.matches("[A-Za-z0-9_-]{1,96}")||sourceGeneration<0||sourceGeneration>9007199254740991L))throw new IllegalArgumentException("invalid_prefetch_identity");e.windowToken=itemToken;e.windowGeneration=sourceGeneration;
+                long effectiveGoal=samplePrefixGoal(e,Math.max(budget,e.sampleEnd));
+                Job existing=jobs.get(e.token);if(budget>0&&effectiveGoal>e.file.length()&&(existing==null||!existing.active||existing.localToken==null&&existing.budget<budget)){if(existing!=null)existing.cancel();Job j=new Job(e,budget,itemToken,sourceGeneration);j.preStore=item.optBoolean("preStore",false);jobs.put(e.token,j);}else if(existing!=null){existing.itemToken=itemToken;existing.sourceGeneration=sourceGeneration;
                     // A stock preparation promoted into the live window must no longer
                     // wait for foreground playback to end. Preserve its bytes and owner.
                     if(budget>0&&existing.localToken==null){existing.background=false;existing.deferredUntil=0;}
@@ -568,76 +570,90 @@ final class PodMediaPrefixCache implements AutoCloseable {
         PrefixStopped(String reason){super(reason);}
     }
     private static long prefixWriteLimit(Entry entry,int captureBytes){
-        return Math.min(captureBytes,MAX_ENTRY-entry.tail().length());
+        return Math.max(0,Math.min(captureBytes,MAX_ENTRY-entry.tail().length()));
     }
-    synchronized long samplePrefixGoal(Entry entry,long goal)throws IOException {
+    synchronized long samplePrefixGoal(Entry entry,long goal){
         long limit=prefixWriteLimit(entry,entry.captureBytes);
-        if(Math.max(entry.sampleEnd,entry.keyframeEnd)>limit)throw new PrefixStopped("cap_reached");
-        return Math.min(goal,limit);
+        return Math.min(goal,entry.length>=0?Math.min(limit,entry.length):limit);
     }
     private void fetchStep(Job job){
         if(job.localToken!=null){try{localStore.step(job);}catch(BackgroundDeferred paused){job.deferredUntil=android.os.SystemClock.uptimeMillis()+100;}catch(Exception error){job.failure=error;job.done=true;if(error instanceof PodVideoShortEdge.Rejected){synchronized(this){rejectResolution(job.entry);if(job.localAudio!=null)remove(job.localAudio);}}android.util.Log.i("PodMediaCache","complete_store phase=failed reason="+PodMediaLocalStore.failureReason(error)+" status="+httpStatus(error));}finally{synchronized(this){job.fetching=false;notifyAll();}}return;}
         boolean succeeded=false;int status=0;boolean failed=false;
         job.fetching=true;
         try{
-            long position; synchronized(this){position=job.entry.file.length();}
-            long goal=job.stage==0?Math.min(job.budget,64*1024):Math.max(job.budget,job.entry.sampleEnd);
+            Entry entry=job.entry;
+            long position; synchronized(this){position=entry.file.length();}
+            long plannedGoal=job.stage==0?Math.min(job.budget,CHUNK):Math.max(job.budget,entry.sampleEnd);
             int fallbackTail=PodMediaPrefixPreparation.fallbackTailBytes(job);
-            if(fallbackTail>0)goal=Math.min(goal,job.budget-fallbackTail);
-            boolean pendingFallback=job.preparing&&(position<8||job.entry.length<0);
-            synchronized(this){
-                goal=job.stage==0?Math.min(goal,prefixWriteLimit(job.entry,job.entry.captureBytes)):samplePrefixGoal(job.entry,goal);
-            }
+            if(fallbackTail>0)plannedGoal=Math.min(plannedGoal,job.budget-fallbackTail);
+            boolean pendingFallback=job.preparing&&(position<8||entry.length<0);
+            long goal=samplePrefixGoal(entry,plannedGoal);
             int requests=0;
-            while(job.current()&&position<goal&&(job.entry.length<0||position<job.entry.length)){
+            while(job.current()&&position<goal){
                 if(++requests>64)throw new IOException("too_many_media_ranges");
                 if(job.background||job.preStore)backgroundTurn(job);
-                DataSource source=observedSource(job.entry);job.source=source;
-                long start=position;
+                DataSource source=observedSource(entry);job.source=source;
+                long start=position,requestEnd=goal;
                 try{
                     if(!job.current())break;
-                    long remaining=source.open(new DataSpec.Builder().setUri(job.entry.selectedRemote).setPosition(position).setLength(goal-position).setHttpRequestHeaders(job.entry.headers).build());
+                    long remaining=source.open(new DataSpec.Builder().setUri(entry.selectedRemote).setPosition(position).setLength(requestEnd-position).setHttpRequestHeaders(entry.headers).build());
                     status=((ObservedSource)source).responseCode();
-                    long responseEnd=metadata(job.entry,source,position,remaining,false);
+                    long responseEnd=metadata(entry,source,position,remaining,false);
+                    goal=samplePrefixGoal(entry,plannedGoal);
                     byte[] buffer=new byte[CHUNK];
-                    while(position<goal&&job.current()){
+                    while(position<Math.min(goal,requestEnd)&&job.current()){
                         if(job.background||job.preStore)backgroundTurn(job);
-                        int n=source.read(buffer,0,(int)Math.min(buffer.length,goal-position));
-                        if(n==C.RESULT_END_OF_INPUT){
-                            if(position==start)throw new PrefixStopped("no_disk_progress");
-                            if(responseEnd>=0&&position<responseEnd)throw new EOFException("short_media_range");
-                            synchronized(this){if(job.entry.length<0){job.entry.length=position;persistLength(job.entry);}}
-                            break;
+                        int n=source.read(buffer,0,(int)Math.min(buffer.length,Math.min(goal,requestEnd)-position));
+                        long next=position+Math.max(0,n);
+                        if(n>0){
+                            if(responseEnd>=0&&n>responseEnd-position)throw new IOException("oversized_media_range");
+                            if(!throttle(job,n))break;
                         }
-                        if(n==0)throw new PrefixStopped("no_disk_progress");
-                        if(responseEnd>=0&&n>responseEnd-position)throw new IOException("oversized_media_range");
-                        if(!throttle(job,n))break;
                         synchronized(this){
-                            downloadedBytes+=n;
+                            if(n>0)downloadedBytes+=n;
                             if(!job.current())break;
-                            int written=append(job.entry,position,buffer,0,n,job.epoch);
-                            if(written<n||job.entry.file.length()<position+written){
-                                long limit=prefixWriteLimit(job.entry,job.entry.captureBytes);
-                                throw new PrefixStopped(position+n>limit?"cap_reached":"no_disk_progress");
+                            goal=samplePrefixGoal(entry,plannedGoal);
+                            long current=entry.file.length();
+                            if(n<=0){
+                                if(current>position||current>=goal){
+                                    position=current;
+                                    break;
+                                }
+                                if(n==0||position==start)throw new PrefixStopped("no_disk_progress");
+                                if(responseEnd>=0&&position<responseEnd)throw new EOFException("short_media_range");
+                                if(entry.length<0){entry.length=position;persistLength(entry);}
+                                goal=samplePrefixGoal(entry,plannedGoal);
+                                break;
                             }
-                            position+=written;
+                            // A foreground reader can claim any part of this response while it
+                            // is in flight. Write only its unclaimed bytes at their original offsets.
+                            long end=Math.min(next,goal);
+                            if(current>=position&&current<end)
+                                append(entry,current,buffer,(int)(current-position),(int)(end-current),job.epoch);
+                            current=entry.file.length();
+                            if(current<=position&&current<goal)throw new PrefixStopped("no_disk_progress");
+                            position=current;
                         }
-                        if(pendingFallback&&position>=8&&job.entry.length>=0){
+                        if(pendingFallback&&position>=8&&entry.length>=0){
                             fallbackTail=PodMediaPrefixPreparation.fallbackTailBytes(job);
-                            if(fallbackTail>0)goal=Math.min(goal,job.budget-fallbackTail);
+                            if(fallbackTail>0)plannedGoal=Math.min(plannedGoal,job.budget-fallbackTail);
+                            goal=samplePrefixGoal(entry,plannedGoal);
                             pendingFallback=false;
                         }
+                        // The HTTP stream is still at next. Reopen at the actual disk
+                        // boundary if the foreground reader advanced beyond this chunk.
+                        if(position!=next)break;
                     }
                 }finally{try{source.close();}finally{if(job.source==source)job.source=null;}}
-                if(job.current()&&position==start)throw new PrefixStopped("no_disk_progress");
+                if(job.current()&&position==start&&position<goal)throw new PrefixStopped("no_disk_progress");
             }
             if(job.current()&&job.stage==0){
                 PodMediaPrefixMp4.cacheMetadata(this,job,true);job.stage=1;
-                synchronized(this){frameBytes(job.entry);}
-                android.util.Log.i("PodMediaCache","keyframe_prefix entry="+job.entry.ordinal+" planned="+(job.entry.keyframeEnd>=0)+" keyframe_end="+Math.max(0,job.entry.keyframeEnd)+" network_bytes="+job.entry.networkBytes+" prefix_bytes="+job.entry.file.length()+" tail_bytes="+job.entry.tail().length());
+                synchronized(this){frameBytes(entry);}
+                android.util.Log.i("PodMediaCache","keyframe_prefix entry="+entry.ordinal+" planned="+(entry.keyframeEnd>=0)+" keyframe_end="+Math.max(0,entry.keyframeEnd)+" network_bytes="+entry.networkBytes+" prefix_bytes="+entry.file.length()+" tail_bytes="+entry.tail().length());
                 return;
             }
-            succeeded=job.current()&&job.entry.file.length()>0&&job.entry.file.length()>=(job.entry.length>0?Math.min(goal,job.entry.length):goal);
+            succeeded=job.current()&&entry.file.length()>=goal;
             if(job.current()&&!succeeded)throw new PrefixStopped("no_disk_progress");
             if(succeeded&&job.preparing)PodMediaPrefixPreparation.cacheFallback(this,job);
         }catch(BackgroundDeferred deferred){job.deferredUntil=android.os.SystemClock.uptimeMillis()+100;}
@@ -707,8 +723,9 @@ final class PodMediaPrefixCache implements AutoCloseable {
         downloadedBytes+=bytes.length;
         if(goal<=current)return;
         int offset=(int)(current-position),count=(int)(goal-current);
-        if(goal>prefixWriteLimit(job.entry,captureBytes))throw new PrefixStopped("cap_reached");
-        if(append(job.entry,current,bytes,offset,count,job.epoch,captureBytes)<count||job.entry.file.length()<goal)
+        if(goal>prefixWriteLimit(job.entry,captureBytes))throw new IOException("metadata_over_budget");
+        append(job.entry,current,bytes,offset,count,job.epoch,captureBytes);
+        if(job.entry.file.length()<goal)
             throw new PrefixStopped("no_disk_progress");
     }
     synchronized void fitPreparation(Job job,int budget)throws IOException {
@@ -783,18 +800,17 @@ final class PodMediaPrefixCache implements AutoCloseable {
         return end;
     }
     private void persistLength(Entry e){if(e.length>=0&&!closed&&entries.get(e.token)==e&&e.file.isFile())try(DataOutputStream output=new DataOutputStream(new FileOutputStream(new File(root,e.token+".length")))){output.writeLong(e.length);}catch(IOException ignored){}}
-    private synchronized int append(Entry e,long position,byte[] buffer,int offset,int n,long epoch)throws IOException {
-        return append(e,position,buffer,offset,n,epoch,e.captureBytes);
+    private synchronized void append(Entry e,long position,byte[] buffer,int offset,int n,long epoch)throws IOException {
+        append(e,position,buffer,offset,n,epoch,e.captureBytes);
     }
-    private int append(Entry e,long position,byte[] buffer,int offset,int n,long epoch,int captureBytes)throws IOException {
+    private void append(Entry e,long position,byte[] buffer,int offset,int n,long epoch,int captureBytes)throws IOException {
         long limit=prefixWriteLimit(e,captureBytes);
-        if(closed||epoch!=generation||entries.get(e.token)!=e||position!=e.file.length()||position>=limit)return 0;
+        if(closed||epoch!=generation||entries.get(e.token)!=e||position!=e.file.length()||position>=limit)return;
         int count=(int)Math.min(n,limit-position);if(!root.isDirectory())root.mkdirs();
         if(e.maxVideoShortEdge>0&&(position==0||!new File(root,e.token+".limit").isFile()))storePolicy(e);
-        if(!disk.append(e.token,e.file,position,buffer,offset,count))return 0;
+        if(!disk.append(e.token,e.file,position,buffer,offset,count))return;
         if(!new File(root,e.token+".length").isFile())persistLength(e);
         trim();frameBytes(e);
-        return count;
     }
     synchronized int read(Entry e,long position,byte[] bytes,int offset,int size)throws IOException {
         if(position<0||entries.get(e.token)!=e)return 0;
