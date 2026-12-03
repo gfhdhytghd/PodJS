@@ -1,6 +1,6 @@
 //! Bounded atlas wrapping with the portable layout's exact cluster/space rules.
 use pocket_ui_surface::UiSurface;
-use rquickjs::{Ctx, Function, Object, String as JsString};
+use rquickjs::{Array, Ctx, Exception, Function, Object, String as JsString, Value};
 
 fn whitespace(c: char) -> bool {
     matches!(c,'\u{9}'..='\u{d}'|'\u{20}'|'\u{a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}')
@@ -80,13 +80,57 @@ pub fn wrap(
     }
     Some(lines)
 }
+fn utf16_length(text: &JsString) -> Option<usize> {
+    let mut units = 0;
+    // Read the JS string's length before allocating a UTF-8 conversion buffer.
+    let status = unsafe {
+        rquickjs::qjs::JS_GetLength(text.ctx().as_raw().as_ptr(), text.as_raw(), &mut units)
+    };
+    if status < 0 { return None; }
+    usize::try_from(units).ok()
+}
 pub fn mount<'js>(ctx: Ctx<'js>, pod: &Object<'js>, surface: UiSurface) -> rquickjs::Result<()> {
+    let batch_surface = surface.clone();
+    pod.set(
+        "measureAtlasTextBatch",
+        Function::new(ctx.clone(), move |texts: Array, slot: i32| -> rquickjs::Result<_> {
+            // Array::len assumes a tagged i32. A sparse JS array can have a
+            // larger length even though this API only accepts eight entries.
+            let length: Value = texts.as_object().get("length")?;
+            let Some(length) = length.as_number().filter(|n| (0.0..=8.0).contains(n) && n.fract() == 0.0) else {
+                return Err(Exception::throw_range(length.ctx(), "atlas batch requires at most eight entries"));
+            };
+            if !(0..=255).contains(&slot) {
+                return Ok(None);
+            }
+            let count = length as usize;
+            let mut bytes = 0;
+            let mut runs = Vec::with_capacity(count);
+            for index in 0..count {
+                let value: Value = texts.get(index)?;
+                let Some(text) = value.as_string() else { return Ok(None); };
+                if !utf16_length(text).is_some_and(|units| units <= 4096 - bytes) {
+                    return Ok(None);
+                }
+                let text = text.to_string()?;
+                bytes += text.len();
+                if bytes > 4096 {
+                    return Ok(None);
+                }
+                runs.push(text);
+            }
+            batch_surface.ensure_font(slot as u8);
+            Ok(Some(batch_surface.with_ui(|ui| {
+                runs.iter().map(|s| ui.measure_text(s, slot as u8) as f64).collect::<Vec<_>>()
+            })))
+        })?,
+    )?;
     pod.set(
         "wrapAtlasTextChunk",
         Function::new(
             ctx,
             move |text: JsString, slot: i32, width: f64, scale: f64, tracking: f64| {
-                if !(0..=255).contains(&slot) {
+                if !(0..=255).contains(&slot) || utf16_length(&text)? > 4096 {
                     return None;
                 }
                 let text = text.to_string().ok()?;
@@ -105,6 +149,64 @@ pub fn mount<'js>(ctx: Ctx<'js>, pod: &Object<'js>, surface: UiSurface) -> rquic
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn atlas_batch_uses_the_same_measurement_provider_and_checks_limits() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        let surface = UiSurface::new((32., 32.));
+        let mut atlas = Vec::new();
+        atlas.extend_from_slice(&crate::spec::font_atlas::MAGIC.to_le_bytes());
+        atlas.extend_from_slice(&3u16.to_le_bytes());
+        atlas.extend_from_slice(&2u16.to_le_bytes());
+        atlas.extend_from_slice(&[16, 24, 18, 24, 0, 0, 2, 0]);
+        for (cp, gid, width) in [(65u32, 1u16, 7u8), (0xfffd, 0, 16)] {
+            atlas.extend_from_slice(&cp.to_le_bytes());
+            atlas.extend_from_slice(&gid.to_le_bytes());
+            atlas.extend_from_slice(&[width, 0]);
+        }
+        atlas.resize(atlas.len() + 16 * 24 * 4 * 2, 11);
+        assert!(surface.with_ui(|ui| ui.load_font_atlas(&atlas)));
+        context.with(|ctx| {
+            let pod = Object::new(ctx.clone()).unwrap();
+            mount(ctx.clone(), &pod, surface.clone()).unwrap();
+            ctx.globals().set("pod", pod).unwrap();
+            let widths: Vec<f64> = ctx.eval("pod.measureAtlasTextBatch(['A', 'AA', ''], 0)").unwrap();
+            assert_eq!(widths, [7., 14., 0.]);
+            let rejected: bool = ctx.eval(
+                "pod.measureAtlasTextBatch(['A'.repeat(4097)], 0) == null && pod.measureAtlasTextBatch(['A'], 256) == null"
+            ).unwrap();
+            assert!(rejected);
+            let chunk_limits: bool = ctx.eval(r#"
+                Array.isArray(pod.wrapAtlasTextChunk("A".repeat(4096),0,1024,1,0)) &&
+                pod.wrapAtlasTextChunk("A".repeat(4097),0,1024,1,0)==null &&
+                Array.isArray(pod.wrapAtlasTextChunk("😀".repeat(2048),0,1024,1,0)) &&
+                pod.wrapAtlasTextChunk("😀".repeat(2049),0,1024,1,0)==null
+            "#).unwrap();
+            assert!(chunk_limits);
+        });
+    }
+
+    #[test]
+    fn atlas_batch_rejects_huge_sparse_arrays_before_element_access() {
+        let runtime = rquickjs::Runtime::new().unwrap();
+        let context = rquickjs::Context::full(&runtime).unwrap();
+        context.with(|ctx| {
+            let pod = Object::new(ctx.clone()).unwrap();
+            mount(ctx.clone(), &pod, UiSurface::new((32., 32.))).unwrap();
+            ctx.globals().set("pod", pod).unwrap();
+            let rejected: bool = ctx.eval(r#"
+                [2 ** 31, 2 ** 32 - 1, 9].every(length => {
+                    const batch = new Array(length);
+                    Object.defineProperty(batch, '0', {get() { throw new Error('read element'); }});
+                    try { pod.measureAtlasTextBatch(batch, 0); }
+                    catch (error) { return error instanceof RangeError; }
+                    return false;
+                })
+            "#).unwrap();
+            assert!(rejected);
+        });
+    }
+
     #[test]
     fn boundaries_spaces_clusters_and_rejection() {
         let measure = |s: &str| s.encode_utf16().count() as f64;

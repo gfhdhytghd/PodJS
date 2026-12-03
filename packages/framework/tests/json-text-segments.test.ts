@@ -56,3 +56,16 @@ describe('json text segments',()=>{
   const a=new ContentSha256();updateSha256Parts(a,[big]);updateSha256Parts(a,['x']);const b=new ContentSha256();updateSha256Parts(b,[big,'x']);expect(a.finish()).toBe(b.finish());
  });
 });
+
+it('clones a partially consumed SHA-256 block without sharing its work buffer',()=>{
+ const bytes=Uint8Array.from({length:100000},(_,index)=>index%256);
+ const hash=new ContentSha256();
+ hash.update(bytes.subarray(0,79));
+ const restored=new ContentSha256(hash.snapshot());
+ hash.update(bytes.subarray(79));
+ restored.update(bytes.subarray(79,8193));
+ restored.update(bytes.subarray(8193));
+ const expected=createHash('sha256').update(bytes).digest('hex');
+ expect(hash.finish()).toBe(expected);
+ expect(restored.finish()).toBe(expected);
+});

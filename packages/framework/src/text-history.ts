@@ -3,43 +3,58 @@ interface Edit {kind:EditKind;beforeStart:number;beforeEnd:number;afterStart:num
 
 /** Bounded text snapshot history with adjacent-edit grouping. */
 export class TextHistory {
-  private undoStack:string[]=[];
-  private redoStack:string[]=[];
+  private readonly undoStack:string[]=[];
+  private readonly redoStack:string[]=[];
+  private bytes=0;
   private lastEdit:Edit|undefined;
   value:string;
 
-  constructor(initial:string,private readonly now=Date.now,private readonly capacity=200,private readonly groupDelayMs=500){
-    if(capacity<1||groupDelayMs<0)throw new RangeError("Invalid history limits");
+  constructor(initial:string,private readonly now=Date.now,private readonly capacity=200,
+    private readonly groupDelayMs=500,private readonly byteLimit=Infinity){
+    if(capacity<1||groupDelayMs<0||!(byteLimit>=0))throw new RangeError("Invalid history limits");
     this.value=initial;
   }
   get canUndo(){return this.undoStack.length>0;}
   get canRedo(){return this.redoStack.length>0;}
+  private push(stack:string[],other:string[],value:string){
+    stack.push(value);
+    this.bytes+=2*value.length;
+    if(stack.length>this.capacity)this.bytes-=2*stack.shift()!.length;
+    // Preserve the nearest step even when a single snapshot exceeds the budget.
+    while(this.bytes>this.byteLimit&&(other.length||stack.length>1)){
+      const old=(other.length?other:stack).shift()!;
+      this.bytes-=2*old.length;
+    }
+  }
+  private pop(stack:string[]){
+    const value=stack.pop();
+    if(value!==undefined)this.bytes-=2*value.length;
+    return value;
+  }
   record(next:string){
     if(next===this.value)return this.value;
     const edit=between(this.value,next,this.now());
+    for(const value of this.redoStack)this.bytes-=2*value.length;
+    this.redoStack.length=0;
     if(!this.lastEdit||!canGroup(this.lastEdit,edit,this.groupDelayMs)){
-      this.undoStack.push(this.value);
-      if(this.undoStack.length>this.capacity)this.undoStack.shift();
+      this.push(this.undoStack,this.redoStack,this.value);
     }
-    this.redoStack=[];
     this.value=next;
     this.lastEdit=edit;
     return next;
   }
   undo(){
-    const previous=this.undoStack.pop();
+    const previous=this.pop(this.undoStack);
     if(previous===undefined)return this.value;
-    this.redoStack.push(this.value);
-    if(this.redoStack.length>this.capacity)this.redoStack.shift();
+    this.push(this.redoStack,this.undoStack,this.value);
     this.value=previous;
     this.lastEdit=undefined;
     return previous;
   }
   redo(){
-    const next=this.redoStack.pop();
+    const next=this.pop(this.redoStack);
     if(next===undefined)return this.value;
-    this.undoStack.push(this.value);
-    if(this.undoStack.length>this.capacity)this.undoStack.shift();
+    this.push(this.undoStack,this.redoStack,this.value);
     this.value=next;
     this.lastEdit=undefined;
     return next;

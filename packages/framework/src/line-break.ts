@@ -139,3 +139,82 @@ export function layoutUiText(text: string, options: LayoutOptions): string[] {
   }
   return max ? lines.slice(0, max) : lines;
 }
+
+/** Scan raw UTF-16 units, yielding periodic budget checkpoints. Only the
+ * end of each unit is emitted since units are contiguous. Word, closing
+ * punctuation and opening punctuation stages each retain one source range. */
+export function* breakUnitEnds(source:string,start=0,expired?:()=>boolean):Generator<number|undefined>{
+ let wordStart=-1,wordEnd=0,closingStart=-1,closingEnd=0,openingStart=-1,openingEnd=0;
+ let first=0,second=0,scanned=0;
+ const isSpace=(from:number,to:number)=>to-from<=2&&/^\s+$/u.test(source.slice(from,to));
+ const emit=(end:number)=>{if(first)second=end;else first=end;};
+ const open=(from:number,to:number)=>{
+  if(openingStart>=0&&NO_END.has(source[openingEnd-1]!)&&!isSpace(from,to))openingEnd=to;
+  else{if(openingStart>=0)emit(openingEnd);openingStart=from;openingEnd=to;}
+ };
+ const close=(from:number,to:number)=>{
+  if(closingStart>=0&&NO_START.has(source[from]!)&&!isSpace(closingStart,closingEnd))closingEnd=to;
+  else{if(closingStart>=0)open(closingStart,closingEnd);closingStart=from;closingEnd=to;}
+ };
+ for(let at=start;at<source.length;){
+  const from=at,code=source.codePointAt(at)!;
+  const newline=code===10||code===13;
+  at+=code===13&&source.charCodeAt(at+1)===10||code>0xffff?2:1;
+  if(!newline){
+   let join=code===0x200d;
+   while(at<source.length){
+    const next=source.codePointAt(at)!;
+    if(next===13||next===10||!(join||next===0x200d||next===0xfe0f||next>=0x300&&next<=0x36f))break;
+    join=next===0x200d;at+=next>0xffff?2:1;
+    scanned++;
+    if(scanned%128===0||scanned%8===0&&expired?.())yield undefined;
+   }
+  }
+  let end=Math.min(at,from+128);
+  if(end<at&&/[\uD800-\uDBFF]/.test(source[end-1]!))end--;
+  const cluster=end-from===1?source[from]!:source.slice(from,end);
+  const single=at-from===1;
+  const opening=single&&NO_END.has(cluster),closing=single&&NO_START.has(cluster),slash=single&&cluster==="/";
+  let cjk=CJK(cluster),wordLike=end<at&&WORD(cluster),space=!cjk&&/^\s+$/u.test(cluster);
+  while(end<at){
+   yield undefined;
+   let next=Math.min(end+128,at);
+   if(next<at&&/[\uD800-\uDBFF]/.test(source[next-1]!))next--;
+   const part=source.slice(end,next);
+   cjk ||= CJK(part);wordLike ||= WORD(part);space &&= /^\s+$/u.test(part);
+   end=next;
+  }
+  const separate=cjk?!closing&&!opening:space;
+  if(!separate&&!slash&&!closing&&(wordLike||WORD(cluster))){
+   if(wordStart<0)wordStart=from;
+   wordEnd=at;
+  }else{
+   if(wordStart>=0){close(wordStart,wordEnd);wordStart=-1;}
+   if(slash){wordStart=from;wordEnd=at;}else close(from,at);
+  }
+  if(first){yield first;first=0;}
+  if(second){yield second;second=0;}
+  scanned++;
+  if(scanned%128===0||scanned%8===0&&expired?.())yield undefined;
+ }
+ if(wordStart>=0)close(wordStart,wordEnd);
+ if(closingStart>=0)open(closingStart,closingEnd);
+ if(first)yield first;
+ if(second)yield second;
+ if(openingStart>=0)yield openingEnd;
+}
+
+export interface BreakUnitSpan {start:number;end:number}
+export function* breakUnitSpans(source:string,start=0,expired?:()=>boolean):Generator<BreakUnitSpan|undefined>{
+ for(const end of breakUnitEnds(source,start,expired)){
+  if(end===undefined)yield undefined;
+  else{yield {start,end};start=end;}
+ }
+}
+
+export function* breakUnitSteps(source:string,start=0):Generator<string|undefined>{
+ for(const end of breakUnitEnds(source,start)){
+  if(end===undefined)yield undefined;
+  else{yield source.slice(start,end);start=end;}
+ }
+}
