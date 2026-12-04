@@ -38,6 +38,7 @@ class RenderThread {
   struct Poll {
     CompletionBatch completed;
     uint64_t replaced{}, lagFrames{};
+    std::vector<int32_t> preparedTextures;
   };
   RenderThread(ANativeWindow*, uint32_t, uint32_t, uint32_t, uint32_t);
   ~RenderThread();
@@ -49,6 +50,7 @@ class RenderThread {
   size_t fallbackCapacityBytes() const { return fallbackCapacity_.load(); }
   // Consumes ownership even if suspended; returned bool means queued, not displayed.
   bool handoff(Snapshot snapshot, uint64_t sequence);
+  void warmTextures(Snapshot, std::vector<int32_t>);
   Poll poll(uint64_t sequence);
   void traceCheckpoint(uint64_t id);
   void replaceWindow(ANativeWindow*, uint32_t, uint32_t);
@@ -75,6 +77,9 @@ class RenderThread {
   mutable std::mutex mutex_;
   std::condition_variable wake_;
   std::unique_ptr<Frame> pending_;
+  std::vector<int32_t> completedWarm_;
+  Snapshot warmSnapshot_;
+  std::vector<int32_t> warmHandles_;
   std::function<void()> command_;
   bool accepting_{}, attached_{}, paused_{}, stopping_{};
   CompletionBatch completed_;

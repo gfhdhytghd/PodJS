@@ -144,6 +144,16 @@ export function layoutUiText(text: string, options: LayoutOptions): string[] {
  * end of each unit is emitted since units are contiguous. Word, closing
  * punctuation and opening punctuation stages each retain one source range. */
 export function* breakUnitEnds(source:string,start=0,expired?:()=>boolean):Generator<number|undefined>{
+ // In a bounded run of ordinary Han ideographs, each ideograph starts
+ // a unit and these two closing marks attach to its predecessor.
+ if(source.length-start<=1024&&/^[\u4e00-\u9fff。，]+$/.test(source.slice(start))){
+  for(let at=start+1;at<source.length;at++){
+   const code=source.charCodeAt(at);
+   if(code>=0x4e00&&code<=0x9fff)yield at;
+   if((at-start)%128===0||((at-start)%8===0&&expired?.()))yield undefined;
+  }
+  yield source.length;return;
+ }
  let wordStart=-1,wordEnd=0,closingStart=-1,closingEnd=0,openingStart=-1,openingEnd=0;
  let first=0,second=0,scanned=0;
  const isSpace=(from:number,to:number)=>to-from<=2&&/^\s+$/u.test(source.slice(from,to));

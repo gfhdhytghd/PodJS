@@ -862,6 +862,9 @@ export const textLayout = {
 
 /** System text shaping and color-font fallback for one physical-pixel text line. */
 export const textRaster = {
+  layer(widthPx:number,heightPx:number,layerLines:readonly (import("./text").SystemTextLineOptions & {x:number;y:number})[]):HostOperation<{path:string;width:number;height:number;psm?:number}> {
+    return hostOperation("text.raster",{widthPx,heightPx,layerLines});
+  },
   line(options:TextFontOptions & {text:string;widthPx:number;heightPx:number;baselinePx:number;fontSizePx:number;fontWeight?:number;italic?:boolean;underline?:boolean;strikethrough?:boolean;letterSpacingEm?:number;colorArgb?:number;align?:"left"|"center"|"right";textMotion?:"subpixel"|"static"|"animated";paragraph?:TextParagraphLine}):HostOperation<{path:string;width:number;height:number;contentWidth:number;contentHeight:number;carets:number[]}> { return hostOperation("text.raster",{...options}); },
 };
 

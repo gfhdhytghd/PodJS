@@ -9,13 +9,14 @@ mock.module('@pocketjs/framework/renderer',()=>({
 }));
 const images:[number,number][]=[],freed:number[]=[],files:string[]=[];
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({setImage:(id:number,handle:number)=>images.push([id,handle]),freeTexture:(id:number)=>freed.push(id)})}));
+const layers:{resolve:(value:any)=>void}[]=[];
 const requests:{options:any;resolve:(value:any)=>void}[]=[];let texture=700;
 mock.module('../src/services.ts',()=>({
- textRaster:{line:(options:any)=>{let resolve!:(value:any)=>void;const result=new Promise<any>(yes=>resolve=yes);requests.push({options,resolve});return {result,cancel(){}};}},
+ textRaster:{layer:()=>{let resolve!:(value:any)=>void;const result=new Promise(yes=>resolve=yes);layers.push({resolve});return {result,cancel(){}};},line:(options:any)=>{let resolve!:(value:any)=>void;const result=new Promise<any>(yes=>resolve=yes);requests.push({options,resolve});return {result,cancel(){}};}},
  fileChunks:{remove:async(path:string)=>{files.push(path);}},base64ToBytes:()=>{throw Error('file upload must avoid pixel bytes');},
  hasTextureFileUpload:()=>true,uploadTextureFile:()=>texture++
 }));
-const {SystemTextLine,createSystemTextCache,prefetchSystemTextLines,systemTextResourceCounts,systemTextMemoryStats}=await import('../src/text.tsx');
+const {SystemTextLine,createRasterTextLayers,createSystemTextCache,prefetchSystemTextLines,systemTextResourceCounts,systemTextMemoryStats}=await import('../src/text.tsx');
 const settle=async()=>{for(let i=0;i<16;i++)await Promise.resolve();};
 test('fixed text scene preserves clipping, fallback, carets, raster identity and final ownership',async()=>{
  let dispose!:()=>void,root!:Node;const caretEvents:any[]=[];
@@ -130,4 +131,30 @@ test('shared paragraph descriptors keep complete raster JSON and distinct style 
   requests[before+i]!.resolve({path:'text/shared-'+i,width:128,height:32,carets:[0,20]});
  }
  await settle();for(const stop of stops)stop();cache.close();await settle();expect(systemTextResourceCounts()).toEqual({active:0,queued:0,cached:0});
+});
+
+test('a page layer releases a late file and frees its visible texture on eviction',async()=>{
+ const first={text:'甲'},second={text:'乙'};
+ const [pages,setPages]=createSignal([first,second]);
+ let stop!:()=>void;
+ const cache=createRoot(dispose=>{
+  stop=dispose;
+  return createRasterTextLayers(pages,page=>({widthPx:32,heightPx:32,lines:[{text:page.text,x:0,y:0,widthPx:32,heightPx:32,baselinePx:24,fontSizePx:20}]}));
+ });
+ await Bun.sleep(5);
+ expect(layers).toHaveLength(1);expect(cache.preparing(first)).toBe(true);
+ setPages([second]);
+ layers.shift()!.resolve({path:'text/line-evicted.rgba',width:32,height:32});
+ await settle();
+ expect(files).toContain('text/line-evicted.rgba');
+ expect(layers).toHaveLength(1);
+ layers.shift()!.resolve({path:'text/line-current.rgba',width:32,height:32});
+ await settle();
+ expect(cache.get(first)).toBeUndefined();
+ const ready=cache.get(second)!;
+ expect(ready.label).toBe('乙');expect(cache.preparing(second)).toBe(false);
+ setPages([]);
+ expect(freed.filter(handle=>handle===ready.handle)).toHaveLength(1);
+ stop();
+ expect(freed.filter(handle=>handle===ready.handle)).toHaveLength(1);
 });

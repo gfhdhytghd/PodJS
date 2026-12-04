@@ -236,6 +236,9 @@ struct PodBridge {
     texture_memory: BTreeMap<i32,std::sync::Arc<memory_budget::Lease>>,
     events: VecDeque<String>,
     service_results_only: bool,
+    frame_deadline: Option<Instant>,
+    warmed_textures: Vec<i32>,
+    frame_preparation_requested: bool,
     effects: VecDeque<String>,
     benchmark: Option<(PodBenchmarkCallback,usize)>,
     metrics: String,
@@ -420,8 +423,9 @@ fn upload_texture_file_budgeted(surface:&UiSurface,root:&Path,relative:&str,widt
     let Some(path) = texture_file_path(root, relative) else { return -1; };
     let _cleanup = RemoveTextureFile(path.clone());
     let valid_dimension = |value: i32| value > 0 && value <= 512 && value & (value - 1) == 0;
-    if !valid_dimension(width) || !valid_dimension(height) || psm != spec::psm::PSM_8888 as i32 { return -1; }
-    let Some(expected) = (width as usize).checked_mul(height as usize).and_then(|pixels| pixels.checked_mul(4)) else { return -1; };
+    if !valid_dimension(width) || !valid_dimension(height) {return -1;}
+    if psm!=spec::psm::PSM_8888 as i32 && !(psm==spec::psm::PSM_T8 as i32 && relative.starts_with("text/")) {return -1;}
+    let Some((expected,_))=texture_backing_bytes(width as u32,height as u32,psm as u32) else{return -1;};
 
     let Some(parent) = path.parent() else { return -1; };
     let Ok(root_canonical) = root.canonicalize() else { return -1; };
@@ -441,11 +445,42 @@ fn upload_texture_file_budgeted(surface:&UiSurface,root:&Path,relative:&str,widt
     let Ok(mut file) = options.open(&path) else { return -1; };
     let Ok(metadata) = file.metadata() else { return -1; };
     if !metadata.is_file() || metadata.len() != expected as u64 { return -1; }
+    // Read initialized bytes directly into spare capacity. The length check
+    // also handles truncation while a producer is handing off its file.
     let Some(mut scratch)=memory_budget::Lease::reserve(memory_budget::SCRATCH,expected) else{return -2};
-    let mut bytes = vec![0; expected];scratch.commit();
-    if file.read_exact(&mut bytes).is_err() { return -1; }
+    let mut bytes=Vec::new();
+    if bytes.try_reserve_exact(expected).is_err(){return -2;}
+    scratch.commit();
+    if std::io::Read::by_ref(&mut file).take(expected as u64).read_to_end(&mut bytes).is_err()||bytes.len()!=expected{return -1;}
     budget_upload_texture(surface,bridge,&bytes,width,height,psm,0)
 }
+/// Encode Android's unpremultiplied ARGB pixels without changing any channel.
+fn pack_layer_palette(argb:&[i32],packed:&mut [u8])->bool{
+    if packed.len()!=1024+argb.len(){return false;}
+    let (table,indices)=packed.split_at_mut(1024);
+    let mut colors=[None;256];
+    for (&pixel,index) in argb.iter().zip(indices){
+        let color=pixel as u32;
+        let alpha=(color>>24) as u8;
+        match colors[usize::from(alpha)]{
+            Some(known) if known!=color=>return false,
+            Some(_)=>{},
+            None=>{
+                colors[usize::from(alpha)]=Some(color);
+                let at=usize::from(alpha)*4;
+                table[at..at+4].copy_from_slice(&color.rotate_left(8).to_be_bytes());
+            }
+        }
+        *index=alpha;
+    }
+    true
+}
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pod_pack_text_palette(argb:*const i32,count:usize,out:*mut u8,len:usize)->bool{
+    if argb.is_null()||out.is_null()||count==0||count>512*512||len!=count+1024{return false;}
+    pack_layer_palette(unsafe{std::slice::from_raw_parts(argb,count)},unsafe{std::slice::from_raw_parts_mut(out,len)})
+}
+
 // PocketJS stores tightly packed rows in a Vec<u128> and keeps the T8
 // palette in a separate aligned allocation. Vulkan allocations are tracked
 // independently by the renderer, including device-specific padding.
@@ -557,6 +592,18 @@ fn mount_pod(
             })?)?;
         }}
 
+        #[cfg(target_os="android")]
+        {
+            let state=bridge.clone();
+            let requested=bridge.clone();
+            ns.set("requestFramePreparation",Function::new(ctx.clone(),move |value:bool|
+                requested.borrow_mut().frame_preparation_requested=value)?)?;
+            let warmed=bridge.clone();
+            ns.set("textureWarmed",Function::new(ctx.clone(),move |handle:i32|warmed.borrow().warmed_textures.contains(&handle))?)?;
+            ns.set("frameIdleRemainingMs",Function::new(ctx.clone(),move ||->f64 {
+                state.borrow().frame_deadline.map_or(0.0,|deadline|deadline.saturating_duration_since(Instant::now()).as_secs_f64()*1000.0)
+            })?)?;
+        }
         byte_codecs::mount(ctx.clone(), &ns)?;
         html::mount(ctx.clone(), &ns)?;
         html_preview::mount(ctx.clone(), &ns)?;
@@ -693,6 +740,17 @@ fn mount_pod(
                 if store.borrow_mut().set(key,value).is_ok() {0} else {1}
             })?,
         )?;
+
+        let store=kv.clone();
+        ns.set("kvSetDeferred",Function::new(ctx.clone(),move |key:String,encoded:String|->i32 {
+            if encoded.len()>8192 {return 2;}
+            let Ok(value)=serde_json::from_str(&encoded) else{return 1;};
+            if store.borrow_mut().set_deferred(key,value).is_ok(){0}else{1}
+        })?)?;
+        let store=kv.clone();
+        ns.set("kvFlushDeferred",Function::new(ctx.clone(),move ||->i32 {
+            if store.borrow_mut().flush_deferred().is_ok(){0}else{1}
+        })?)?;
 
         let store = kv.clone();
         ns.set(
@@ -867,6 +925,9 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
         texture_memory:BTreeMap::new(),
         events: VecDeque::new(),
         service_results_only: false,
+        frame_deadline: None,
+        warmed_textures: Vec::new(),
+        frame_preparation_requested: false,
         effects: VecDeque::new(),
         benchmark: None,
         metrics: json!({
@@ -1716,12 +1777,60 @@ pub extern "C" fn pod_runtime_frame(runtime: *mut PodRuntime, input: *const PodI
     OK
 }
 
+/// Record immutable texture handles after Vulkan has submitted their transfer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pod_runtime_record_warmed_textures(runtime:*mut PodRuntime,handles:*const i32,count:usize){
+    if handles.is_null() || count>10 {return;}
+    if let Ok(runtime)=runtime_mut(runtime) {
+        let mut state=runtime.bridge.borrow_mut();
+        state.warmed_textures.clear();
+        state.warmed_textures.extend_from_slice(unsafe{std::slice::from_raw_parts(handles,count)});
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_needs_preparation(runtime:*mut PodRuntime)->bool {
+    runtime_mut(runtime).is_ok_and(|r|r.mounted && r.lifecycle==0 && r.bridge.borrow().frame_preparation_requested)
+}
+
+/// Run one cooperative slice after Android has submitted its UI traversal.
+/// An individual JS callback is non-preemptible, so callers must slice it.
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_prepare_frame(runtime:*mut PodRuntime,micros:u32){
+    if micros<=8000 || !pod_runtime_needs_preparation(runtime){return;}
+    pod_runtime_set_idle_budget(runtime,micros);
+    if let Ok(r)=runtime_mut(runtime){
+        for _ in 0..12 {
+            let ready={
+                let state=r.bridge.borrow();
+                state.frame_preparation_requested && state.frame_deadline.is_some_and(|d|
+                    d.saturating_duration_since(Instant::now())>std::time::Duration::from_millis(8))
+            };
+            if !ready {break;}
+            let result=r.guest.with(|ctx|{
+                ctx.globals().get::<_,Function>("__podPrepareFrame")
+                    .and_then(|f|f.call::<_,()>(())).catch(&ctx).map_err(|e|e.to_string())
+            });
+            if result.is_err(){r.bridge.borrow_mut().frame_preparation_requested=false;break;}
+            r.guest.drain_jobs();
+        }
+    }
+    pod_runtime_set_idle_budget(runtime,0);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_set_idle_budget(runtime:*mut PodRuntime,micros:u32) {
+    if let Ok(runtime)=runtime_mut(runtime) {
+        runtime.bridge.borrow_mut().frame_deadline=(micros>0).then(||Instant::now()+std::time::Duration::from_micros(micros.min(50000) as u64));
+    }
+}
+
 /// Runtime thread only. Missing/failed guest demand contracts preserve legacy ticks.
 #[unsafe(no_mangle)]
 pub extern "C" fn pod_runtime_needs_frame(runtime: *mut PodRuntime) -> bool {
     let Ok(runtime) = runtime_mut(runtime) else { return false; };
     if !runtime.mounted || runtime.lifecycle != 0 { return false; }
-    runtime.surface.with_ui(|ui| ui.needs_frame()) || runtime.guest.with(|ctx| {
+    runtime.bridge.borrow().frame_preparation_requested || runtime.surface.with_ui(|ui| ui.needs_frame()) || runtime.guest.with(|ctx| {
         ctx.globals().get::<_, Function>("__pocketNeedsFrame")
             .and_then(|f| f.call::<_, bool>(())).catch(&ctx).unwrap_or(true)
     })
@@ -3291,6 +3400,21 @@ mod tests {
             assert!(target.exists());
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn text_layer_palette_roundtrips_every_original_rgba_channel() {
+        let colors:Vec<i32>=(0..256u32).flat_map(|alpha|{
+            let argb=((alpha<<24)|((alpha*941)&0xffffff)) as i32;
+            [argb,argb]
+        }).collect();
+        let mut data=vec![0;1024+colors.len()];
+        assert!(pack_layer_palette(&colors,&mut data));
+        for (color,index) in colors.iter().zip(&data[1024..]){
+            let start=4*usize::from(*index);
+            assert_eq!(data[start..start+4],(*color as u32).rotate_left(8).to_be_bytes());
+        }
+        assert!(!pack_layer_palette(&[0xff010203u32 as i32,0xff010204u32 as i32],&mut [0;1026]));
     }
 
     #[test]

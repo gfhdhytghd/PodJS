@@ -835,7 +835,7 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
 
 bool VulkanRenderer::prepareImageUploads(
     const std::vector<GpuImage>& frameImages,
-    std::vector<PendingTextureUpload>* pendingUploads) {
+    std::vector<PendingTextureUpload>* pendingUploads, bool warming) {
   if (!pendingUploads) return false;
   const auto uploadBegan = std::chrono::steady_clock::now();
   pendingUploads->clear();
@@ -874,10 +874,6 @@ bool VulkanRenderer::prepareImageUploads(
       return logFailure("Decoded GPU image has invalid dimensions");
     }
     const size_t expected = size_t{source->width} * source->height * 4;
-    if (source->width == 0 || source->height == 0 ||
-        !source->rgba || source->rgba->size() != expected) {
-      return logFailure("Decoded GPU image has invalid RGBA byte length");
-    }
     requestedKeys.insert(key);
     auto existing = textureCache_.find(key);
     if (existing != textureCache_.end() &&
@@ -888,6 +884,10 @@ bool VulkanRenderer::prepareImageUploads(
         existing->second.ready) {
       existing->second.lastUsedFrame = frameSerial_;
       continue;
+    }
+    if (source->width == 0 || source->height == 0 ||
+        !source->rgba || source->rgba->size() != expected) {
+      return logFailure("Decoded GPU image has invalid RGBA byte length");
     }
     if (pendingKeys.find(key) != pendingKeys.end()) continue;
     if (existing != textureCache_.end()) {
@@ -909,7 +909,7 @@ bool VulkanRenderer::prepareImageUploads(
   collectRetiredTextures();
   if (podjs_memory::process.limit()) {
     for (auto it = textureCache_.begin(); it != textureCache_.end();) {
-      if (!requestedKeys.count(it->first) && !textureInFlight(it->second)) {
+      if (!warming && !warmKeys_.count(it->first) && !requestedKeys.count(it->first) && !textureInFlight(it->second)) {
         destroyTexture(&it->second);
         it = textureCache_.erase(it);
       } else {
@@ -918,8 +918,11 @@ bool VulkanRenderer::prepareImageUploads(
     }
     // The slot's fence has completed. Reuse small uploads but return the
     // high-water allocation from a large image or CPU fallback frame.
-    if (frame().stagingCapacity > kRetainedStagingBytes &&
-        stagingBytes <= kRetainedStagingBytes)
+    // A warmed 512-square layer reuses the same transfer allocation. A
+    // visible frame between two uploads must not discard it on the hot path.
+    const auto retained = warmKeys_.empty() ? VkDeviceSize{kRetainedStagingBytes}
+                                           : VkDeviceSize{512 * 512 * 4};
+    if (frame().stagingCapacity > retained && stagingBytes <= retained)
       destroyStaging(frame());
   }
   if (pending.empty()) {
@@ -969,11 +972,34 @@ bool VulkanRenderer::prepareImageUploads(
   for (const Pending& upload : pending) {
     std::memcpy(static_cast<uint8_t *>(frame().stagingMapped) + upload.offset,
                 upload.source->rgba->data(), upload.source->rgba->size());
-    TextureResource texture{};
-    if (!createTextureResource(*upload.source, upload.key, &texture)) {
-      return false;
+    // Only reuse an evicted speculative image after all submission slots
+    // referencing it have completed. Its view, sampler and budget stay valid.
+    auto reusable = textureCache_.end();
+    if (warming) {
+      reusable = std::find_if(textureCache_.begin(), textureCache_.end(), [&](const auto& entry) {
+        const auto& texture = entry.second;
+        return texture.speculative && !warmKeys_.count(entry.first) &&
+               !requestedKeys.count(entry.first) && !textureInFlight(texture) &&
+               texture.width == upload.source->width && texture.height == upload.source->height &&
+               texture.linear == upload.source->linear && texture.coverage == upload.source->coverage;
+      });
     }
-    textureCache_.emplace(upload.key, std::move(texture));
+    if (reusable != textureCache_.end()) {
+      auto node = textureCache_.extract(reusable);
+      node.key() = upload.key;
+      auto& texture = node.mapped();
+      texture.key = upload.key;
+      texture.slot = upload.source->slot;
+      texture.revision = upload.source->revision;
+      texture.lastUsedFrame = frameSerial_;
+      texture.ready = false;
+      textureCache_.insert(std::move(node));
+    } else {
+      TextureResource texture{};
+      if (!createTextureResource(*upload.source, upload.key, &texture)) return false;
+      texture.speculative = warming && warmKeys_.count(upload.key);
+      textureCache_.emplace(upload.key, std::move(texture));
+    }
     pendingUploads->push_back({upload.key, upload.offset});
   }
   lastSubmitPerf_.uploadMs = std::chrono::duration<double, std::milli>(
@@ -1321,6 +1347,51 @@ bool VulkanRenderer::submitRgba(const uint8_t* pixels, size_t byteLength,
   return true;
 }
 
+// Transfer bounded speculative images on the render lane without acquiring a
+// swapchain image or presenting. Same-queue ordering makes a later draw safe.
+bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int32_t>& handles) {
+  warmKeys_.clear();
+  if(!valid_ || handles.empty() || handles.size()>10)return false;
+  std::vector<GpuImage> images;
+  for(const int32_t handle:handles){
+    PodTextureView view{};
+    if(source.texture(handle,&view)!=0 || view.width>512 || view.height>512)continue;
+    GpuImage image{};
+    image.stableKey=(uint64_t{1}<<63)|static_cast<uint32_t>(handle);
+    image.slot=handle;
+    const auto key=imageKey(image);
+    warmKeys_.insert(key);
+    auto known=textureCache_.find(key);
+    if(known!=textureCache_.end()&&known->second.ready&&known->second.revision==view.revision)continue;
+    std::string error;
+    if(decodeCache_.get(source,handle,&image,&error))images.push_back(std::move(image));
+  }
+  if(images.empty())return true;
+  if(!waitForFrameFence())return false;
+  const auto slotIndex=frameIndex_;
+  OnExit cleanup{[&]{abortFrame(slotIndex);}};
+  std::vector<PendingTextureUpload> uploads;
+  if(!prepareImageUploads(images,&uploads,true))return false;
+  if(uploads.empty())return true;
+  auto& slot=frame();
+  POD_VK(vkResetCommandBuffer(slot.command,0));
+  VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+  begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+  POD_VK(vkBeginCommandBuffer(slot.command,&begin));
+  recordImageUploads(slot.command,uploads);
+  POD_VK(vkEndCommandBuffer(slot.command));
+  for(const auto& upload:uploads)slot.textures.insert(textureCache_.at(upload.key).image);
+  VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+  submit.commandBufferCount=1;
+  submit.pCommandBuffers=&slot.command;
+  POD_VK(vkResetFences(device_,1,&slot.fence));
+  POD_VK(vkQueueSubmit(queue_,1,&submit,slot.fence));
+  slot.pending=true;
+  for(const auto& upload:uploads)textureCache_.at(upload.key).ready=true;
+  frameIndex_=(frameIndex_+1)%kFramesInFlight;
+  return true;
+}
+
 bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
                                     const PodDrawList& list) {
   if (!valid_ || list.content_hash == lastHash_) return false;
@@ -1332,6 +1403,11 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   const auto submitBegan = std::chrono::steady_clock::now();
   auto decodeTiming = diagnosticScope(podjs_gpu::RendererTimingStage::Decode,
                                       {.flags = slotIndex});
+  if(!decodeCache_.resident)decodeCache_.resident=[this](uint64_t key,const PodTextureView& v){
+    const auto it=textureCache_.find(key);
+    return it!=textureCache_.end() && it->second.ready && it->second.revision==v.revision &&
+           it->second.width==v.width && it->second.height==v.height && it->second.linear==(v.linear!=0);
+  };
   GpuFrame decodedFrame;
   std::string decodeError;
   if (!decodeGpuDrawList(runtime, list, kRasterScale, &decodedFrame,
@@ -1613,6 +1689,7 @@ VulkanRenderer::MemoryStats VulkanRenderer::memoryStats() const {
 }
 
 void VulkanRenderer::trimMemory(){
+  warmKeys_.clear();
   if(!drain())return;
   for(auto& entry:textureCache_)destroyTexture(&entry.second);
   textureCache_.clear();collectRetiredTextures();

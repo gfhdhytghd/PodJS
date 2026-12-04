@@ -3,6 +3,7 @@
 #include "podjs_runtime.h"
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -81,6 +82,9 @@ bool gpuRoundedClipContainsPixel(const GpuRoundedClip& clip, float pixelX,
 
 class GpuDecodeCache {
 public:
+  // The Vulkan consumer can use a resident revision without materializing a
+  // second CPU RGBA image. Other consumers still receive complete pixels.
+  std::function<bool(uint64_t,const PodTextureView&)> resident;
   static constexpr uint32_t kFramesInFlight = 2;
   void pinFrame(uint32_t slot, const std::vector<GpuImage> &images);
   void releaseFrame(uint32_t slot);

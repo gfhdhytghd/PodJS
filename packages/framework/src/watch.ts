@@ -35,6 +35,8 @@ interface PodHost {
   capabilities(): string;
   fontMetrics?(slot:number):string|undefined;
   kvGet(key: string): string | undefined;
+  kvSetDeferred?(key:string,value:string):number;
+  kvFlushDeferred?():number;
   kvSet(key: string, value: string): number;
   kvDelete(key: string): number;
   kvKeys(): string;
@@ -204,6 +206,13 @@ function validateKvKey(key: string): void {
 
 type KvMutation={op:'set';key:string;value:unknown}|{op:'delete';key:string};
 let kvBatch:Map<string,string|undefined>|undefined;
+let deferredBatchKey:string|undefined;
+function enqueueKv(key:string,encoded:string):void {
+  const source=host();
+  if(!source)throw Error("KV host unavailable");
+  const status=source.kvSetDeferred?.(key,encoded);
+  if((status===undefined||status===2?source.kvSet(key,encoded):status)!==0)throw Error("Deferred KV write failed");
+}
 function commitKv(staged:Map<string,string|undefined>):void {
   if(!staged.size)return;
   const mutations:KvMutation[]=[...staged].map(([key,value])=>value===undefined?{op:'delete',key}:{op:'set',key,value:JSON.parse(value)});
@@ -212,19 +221,39 @@ function commitKv(staged:Map<string,string|undefined>):void {
   staged.clear();
 }
 export const kv = Object.freeze({
+  /** Enqueue a small counter snapshot. Reads see the latest submitted value.
+   * The caller can wait for durability at a lifecycle boundary. */
+  setDeferred(key:string,value:unknown):void {
+    validateKvKey(key);
+    const encoded=JSON.stringify(value);
+    if(encoded===undefined)throw new TypeError("KV requires a JSON value");
+    if(kvBatch){
+      if(!kvBatch.has(key))deferredBatchKey=key;
+      kvBatch.set(key,encoded);return;
+    }
+    enqueueKv(key,encoded);
+  },
+  flushDeferred():void {
+    if((host()?.kvFlushDeferred?.()??0)!==0)throw Error("Deferred KV flush failed");
+  },
   /** Commit staged values now. Unbatched writes are already durable. A later
    * callback failure cannot roll back this explicit checkpoint boundary. */
-  flush():void {if(kvBatch)commitKv(kvBatch);},
+  flush():void {if(kvBatch)commitKv(kvBatch);deferredBatchKey=undefined;},
   /** Explicit synchronous transaction. Nested calls share staged reads/writes.
    * Old hosts execute the callback with legacy per-write persistence. */
   batch<T>(work:()=>T):T {
     const apply=host()?.kvApply;
     if(!apply||kvBatch)return work();
-    const staged=new Map<string,string|undefined>();kvBatch=staged;
+    const staged=new Map<string,string|undefined>();kvBatch=staged;deferredBatchKey=undefined;
     let result:T;
     try {result=work();if(result&&typeof (result as {then?:unknown}).then==='function')throw new TypeError('PodJS KV batch callback must be synchronous');}
     finally {kvBatch=undefined;}
-    commitKv(staged);
+    // A transaction containing ordinary mutations preserves its synchronous
+    // atomic commit. A lone explicitly deferred snapshot can use the worker.
+    const key=deferredBatchKey;
+    deferredBatchKey=undefined;
+    if(staged.size===1&&key!==undefined&&staged.get(key)!==undefined)enqueueKv(key,staged.get(key)!);
+    else commitKv(staged);
     return result;
   },
   get<T = unknown>(key: string): T | undefined {
@@ -242,7 +271,7 @@ export const kv = Object.freeze({
     validateKvKey(key);
     traceServiceWork("kv.set",()=>{const encoded = traceServiceWork("kv.encode",()=>JSON.stringify(value));
     if (encoded === undefined) throw new Error("PodJS KV values must be JSON serializable");
-    if(kvBatch){kvBatch.set(key,encoded);return;}
+    if(kvBatch){if(deferredBatchKey===key)deferredBatchKey=undefined;kvBatch.set(key,encoded);return;}
     if (traceServiceWork("kv.write",()=>host()?.kvSet(key, encoded),encoded.length) !== 0) throw new Error(`PodJS KV write failed for ${key}`);});
   },
   delete(key: string): boolean {

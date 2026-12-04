@@ -1,3 +1,6 @@
+import {onFrame} from "@pocketjs/framework/lifecycle";
+import {traceServiceWork} from "./service-trace.ts";
+import {requestFramePreparation,cancelFramePreparation,framePreparationAvailable,yieldIdleFrame,yieldWorkTurn} from "./text-layout.ts";
 import {processMemoryBudgetBytes,onMemoryTrim,memoryPressureLevel} from './memory.ts';
 import {createTextureUploader} from './texture-upload.ts';
 export {prepareTextLayout,type TextLayoutSnapshot,type TextLayoutSliceOptions,type TextLayoutSliceStats} from "./text-layout.ts";
@@ -25,7 +28,7 @@ interface Entry {
  background:boolean;prefetch?:PrefetchLease;
 }
 export interface SystemTextCache {close():void;stats():{retained:number;retainedBytes:number;entries:number}}
-interface PrefetchLease {bytes:number;release:()=>void}
+interface PrefetchLease {bytes:number;hold:()=>()=>void;release:()=>void}
 interface TextCacheState {nextParagraphId:number;paragraphs:Map<string,number>;id:number;closed:boolean;maxEntries:number;maxBytes:number;members:Set<Entry>;idle:Set<Entry>;prefetches:Set<PrefetchLease>}
 const textCaches=new WeakMap<SystemTextCache,TextCacheState>();let nextCacheId=1;
 /** A component-scoped bitmap history; active owners keep their ordinary leases. */
@@ -159,35 +162,58 @@ function newEntry(options:SystemTextLineOptions,key:string,cache:TextCacheState|
 export function prefetchSystemTextLines(options:readonly SystemTextLineOptions[],owner:SystemTextCache):()=>void {
  const cache=textCaches.get(owner);if(!cache||cache.closed)throw new Error("System text cache is closed");
  if(memoryPressureLevel()>0)return ()=>{};
- const leases:PrefetchLease[]=[];
+ const releases:(()=>void)[]=[];
  for(const input of options){
   const key="cache:"+cache.id+":"+lineKey(input,owner),known=entries.get(key);
-  if(known){if(cache.idle.delete(known))cache.idle.add(known);continue;}
+  if(known){
+   if(cache.idle.delete(known))cache.idle.add(known);
+   if(known.prefetch)releases.push(known.prefetch.hold());
+   continue;
+  }
   if(!Number.isInteger(input.widthPx)||!Number.isInteger(input.heightPx)||input.widthPx<1||input.heightPx<1||input.widthPx>512||input.heightPx>512)continue;
   const extent=(n:number)=>2**Math.ceil(Math.log2(n)),bytes=extent(input.widthPx)*extent(input.heightPx)*4;
   if(bytes>cache.maxBytes||!trimIdle(cache,1,bytes))continue;
   const entry=newEntry({...input},key,cache,true);entry.refs++;
-  let released=false;
-  const lease:PrefetchLease={bytes,release(){
-   if(released)return;released=true;cache.prefetches.delete(lease);entry.prefetch=undefined;
-   if(--entry.refs===0&&!retain(entry))discard(entry);
-  }};
-  entry.prefetch=lease;cache.prefetches.add(lease);leases.push(lease);
+  let released=false,owners=0;
+  const lease:PrefetchLease={
+   bytes,
+   hold(){
+    owners++;
+    let holding=true;
+    return ()=>{
+     if(!holding)return;
+     holding=false;
+     if(--owners===0)lease.release();
+    };
+   },
+   release(){
+    if(released)return;released=true;cache.prefetches.delete(lease);entry.prefetch=undefined;
+    if(--entry.refs===0&&!retain(entry))discard(entry);
+   },
+  };
+  entry.prefetch=lease;cache.prefetches.add(lease);releases.push(lease.hold());
  }
- pump();return()=>{for(const lease of leases)lease.release();pump();};
+ pump();return()=>{for(const release of releases)release();pump();};
 }
 /** Give the visible effect first claim on the queue. Keep old leases through
  * the same update so that a visible line can adopt an in-flight texture. */
-export function createSystemTextPrefetch(read: () => readonly SystemTextLineOptions[] | undefined, owner: SystemTextCache): void {
+export function createSystemTextPrefetch(read: () => (()=>readonly SystemTextLineOptions[]) | readonly SystemTextLineOptions[] | undefined, owner: SystemTextCache): void {
+ let release:(()=>void)|undefined;
+ onCleanup(()=>{release?.();release=undefined;});
  createEffect(() => {
   const lines = read();
-  if (!lines?.length) return;
-  let current = true, release: (() => void) | undefined;
-  void Promise.resolve().then(() => { if (current) release = prefetchSystemTextLines(lines, owner); });
-  onCleanup(() => {
-   current = false;
-   if (release) void Promise.resolve().then(release);
-  });
+  if(!lines){release?.();release=undefined;return;}
+  let current=true;
+  const prepare=()=>{
+   if(!current)return;
+   const previous=release;
+   release=prefetchSystemTextLines(typeof lines==='function'?lines():lines,owner);
+   previous?.();
+  };
+  const turn=typeof lines==='function'?yieldWorkTurn():undefined;
+  if(turn)void turn.result.then(prepare,()=>{});
+  else void Promise.resolve().then(prepare);
+  onCleanup(()=>{current=false;turn?.cancel();});
  });
 }
 
@@ -308,4 +334,125 @@ export function systemTextResourceStatus():SystemTextResourceStatus {
  return Object.freeze({...systemTextResourceCounts(),pending,ready,failed,
   totals:Object.freeze({succeeded:succeededTotal,failed:failedTotal,delivered:deliveredTotal,failuresByStage:Object.freeze({...failuresByStage})}),
   entries:Object.freeze(current)});
+}
+
+export interface RasterTextLayer {handle:number;width:number;height:number;label:string}
+export interface RasterLayerLayout {
+ widthPx:number;heightPx:number;lines:(SystemTextLineOptions & {x:number;y:number})[];
+}
+
+/** Desired immutable layouts share a bounded GPU warm set across owners. */
+const rasterWarmOwners=new Map<object,number[]>();
+export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],layout:(page:T)=>RasterLayerLayout|undefined){
+ const cache=new Map<T,RasterTextLayer|null>();
+ const failed=new Set<T>();
+ const waiting=new Map<T,number>();
+ const [pendingWarm,setPendingWarm]=createSignal(false);
+ const gpu=(globalThis as {pod?:{textureWarmed?:(handle:number)=>boolean}}).pod;
+ if(gpu?.textureWarmed)onFrame(()=>{
+  const now=Date.now();let changed=false;
+  for(const [page,until] of waiting){
+   const layer=cache.get(page);
+   // A suspended or software surface can still draw the ordinary texture.
+   if(!layer||gpu.textureWarmed!(layer.handle)||now>=until){waiting.delete(page);changed=true;}
+  }
+  if(changed){setPendingWarm(waiting.size>0);publish(v=>v+1);}
+ },pendingWarm);
+ const targets=createMemo(()=>hasTextureFileUpload()?pages():[],undefined,{
+  equals:(previous,next)=>!!previous&&previous.length===next.length&&previous.every((item,index)=>item===next[index]),
+ });
+ const [revision,publish]=createSignal(0);
+ let desired:readonly T[]=[],closed=false;
+ const running=new Set<T>();
+ const waits=new Set<ReturnType<typeof yieldIdleFrame>>();
+ const capacity=gpu?.textureWarmed?2:1;
+ let lastHint="";
+ function hint(){
+  const handles=desired.flatMap(page=>{const layer=cache.get(page);return layer?[layer.handle]:[];}).slice(0,5).sort((a,b)=>a-b);
+  const key=handles.join(",");
+  if(key===lastHint)return;
+  lastHint=key;
+  if(handles.length)rasterWarmOwners.set(cache,handles);else rasterWarmOwners.delete(cache);
+  const combined=Array.from(rasterWarmOwners.values()).flat().slice(-10);
+  (globalThis as {pod?:{emit?:(message:string)=>void}}).pod?.emit?.(JSON.stringify({t:"render.warmTextures",handles:combined}));
+ }
+ function schedule(){
+  if(!closed&&running.size<capacity&&desired.some(page=>!cache.has(page)&&!running.has(page)))
+   requestFramePreparation(startOne);
+ }
+ function startOne(){
+  if(closed||running.size>=capacity)return;
+  const page=desired.find(item=>!cache.has(item)&&!running.has(item));
+  if(!page)return;
+  running.add(page);cache.set(page,null);
+  void prepare(page);schedule();
+ }
+ async function prepare(page:T){
+  let path:string|undefined;
+  try{
+   const geometry=traceServiceWork("text.layerGeometry",()=>layout(page));
+   if(!geometry)return;
+   const result=await textRaster.layer(geometry.widthPx,geometry.heightPx,geometry.lines).result;
+   path=result.path;
+   while(!closed&&desired.includes(page)&&!framePreparationAvailable()){
+    const wait=yieldIdleFrame();waits.add(wait);
+    try{await wait.result;}finally{waits.delete(wait);}
+   }
+   if(closed||!desired.includes(page))return;
+   const handle=traceServiceWork("text.layerUpload",()=>textures.uploadFile(result.path,result.width,result.height,{
+    take:()=>{path=undefined;},unavailable:()=>{path=result.path;}
+   },result.psm??3));
+   if(handle!==null&&handle>=0){
+    cache.set(page,{handle,width:result.width,height:result.height,label:geometry.lines.map(line=>line.text).join("\n")});
+    if(gpu?.textureWarmed){waiting.set(page,Date.now()+400);setPendingWarm(true);}
+    hint();publish(v=>v+1);
+   }
+  }catch{/* Unsupported raster or texture formats use the ordinary scene. */}
+  finally{
+   if(!closed&&desired.includes(page)&&!cache.get(page)){
+    cache.set(page,null);failed.add(page);publish(v=>v+1);
+   }
+   await remove(path);running.delete(page);
+   // A late result can arrive while another page is already rasterizing.
+   // Non-Android hosts need no extra frame to submit their next raster.
+   if(!gpu?.textureWarmed&&!closed)startOne();else schedule();
+  }
+ }
+ createEffect(()=>{
+  desired=targets();
+  for(const [page,value] of cache)if(!desired.includes(page)){
+   cache.delete(page);waiting.delete(page);setPendingWarm(waiting.size>0);failed.delete(page);if(value)textures.release(value.handle);
+  }
+  hint();schedule();
+ });
+ onCleanup(()=>{
+  closed=true;cancelFramePreparation(startOne);
+  for(const wait of waits)wait.cancel();
+  desired=[];hint();for(const layer of cache.values())if(layer)textures.release(layer.handle);cache.clear();
+ });
+ return {
+  get(page:T){revision();return waiting.has(page)?undefined:cache.get(page)??undefined;},
+  preparing(page:T){revision();return targets().includes(page)&&!failed.has(page)&&(!cache.get(page)||waiting.has(page));},
+ };
+}
+
+export function RasterTextLayerImage(props:{layer:RasterTextLayer;scale:number;translateX?:number;visible?:boolean;hiddenFromAccessibility?:boolean}){
+ const node=createElement("image");setProp(node,"class","absolute left-[0] top-[0]");
+ if(!props.hiddenFromAccessibility)setProp(node,"accessibilityRole","text");
+ let width=0,height=0,translation=NaN,opacity=-1;
+ createRenderEffect(()=>{
+  const layer=props.layer,w=layer.width/props.scale,h=layer.height/props.scale;
+  const x=props.translateX??0;
+  const alpha=props.visible===false?0:1;
+  if(w!==width||h!==height||x!==translation||opacity!==alpha){
+   width=w;height=h;translation=x;opacity=alpha;
+   setProp(node,"style",{width,height,translateX:x,opacity});
+  }
+ });
+ createRenderEffect(()=>{
+  const layer=props.layer;
+  if(!props.hiddenFromAccessibility)setProp(node,"accessibilityLabel",layer.label);
+  getOps().setImage(node.id,layer.handle);
+ });
+ return node as unknown as JSX.Element;
 }

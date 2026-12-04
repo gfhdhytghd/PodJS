@@ -335,6 +335,11 @@ bool pod_runtime_needs_frame(PodRuntime *runtime);
 /* Drain one budget of existing FIFO jobs only; no frame or repeated pump entry.
  * takeEvents remains service-result-only for this nonvisual continuation. */
 int32_t pod_runtime_pump_jobs(PodRuntime *runtime);
+bool pod_pack_text_palette(const int32_t *argb,size_t count,uint8_t *out,size_t len);
+void pod_runtime_record_warmed_textures(PodRuntime *runtime, const int32_t *handles, size_t count);
+bool pod_runtime_needs_preparation(PodRuntime *runtime);
+void pod_runtime_prepare_frame(PodRuntime *runtime,uint32_t micros);
+void pod_runtime_set_idle_budget(PodRuntime *runtime, uint32_t micros);
 int32_t pod_runtime_frame(PodRuntime *runtime, const PodInputFrame *input);
 int32_t pod_runtime_snapshot(PodRuntime *runtime, PodDrawList *out);
 /* Opt in to primary-output semantics. Collection is off by default. */

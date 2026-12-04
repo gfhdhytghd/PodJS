@@ -19,10 +19,66 @@ fn exclusive_lock(file:&File)->io::Result<()> {
 #[cfg(not(unix))]
 fn exclusive_lock(file:&File)->io::Result<()> {file.lock()}
 
-pub struct KvStore { fingerprints:BTreeMap<String,(String,String)>, memory:Values, cached_bytes:Option<Vec<u8>>, path:Option<PathBuf>, quota:usize, budget:Option<(std::time::Instant,crate::background::Cancellation)> }
+// Explicit deferred writes are for small single-owner counters. One worker
+// preserves FIFO order. Ordinary mutations and explicit flush are barriers.
+struct QueuedValue {
+    key: String,
+    value: Value,
+    done: std::sync::mpsc::Receiver<io::Result<()>>,
+}
+struct DeferredWriter {
+    send: std::sync::mpsc::Sender<(String, Value, std::sync::mpsc::Sender<io::Result<()>>)>,
+    pending: std::collections::VecDeque<QueuedValue>,
+}
+impl DeferredWriter {
+    fn new(root: String) -> io::Result<Self> {
+        let (send, jobs) = std::sync::mpsc::channel::<(String, Value, std::sync::mpsc::Sender<io::Result<()>>)>();
+        std::thread::Builder::new().name("PodKvWriter".into()).spawn(move || {
+            let mut disk=KvStore::open(Some(&root));
+            for (key,value,done) in jobs {let _=done.send(disk.set(key,value));}
+        })?;
+        Ok(Self{send,pending:Default::default()})
+    }
+}
+pub struct KvStore { writer:Option<DeferredWriter>, fingerprints:BTreeMap<String,(String,String)>, memory:Values, cached_bytes:Option<Vec<u8>>, path:Option<PathBuf>, quota:usize, budget:Option<(std::time::Instant,crate::background::Cancellation)> }
+impl Drop for KvStore {
+    fn drop(&mut self) { let _ = self.flush_deferred(); }
+}
 impl KvStore {
     pub fn open(data_dir:Option<&str>) -> Self {
-        Self {fingerprints:BTreeMap::new(),memory:BTreeMap::new(),cached_bytes:None,path:data_dir.map(|root|PathBuf::from(root).join("podjs-kv.json")),quota:4*1024*1024,budget:None}
+        Self {writer:None,fingerprints:BTreeMap::new(),memory:BTreeMap::new(),cached_bytes:None,path:data_dir.map(|root|PathBuf::from(root).join("podjs-kv.json")),quota:4*1024*1024,budget:None}
+    }
+    fn reap_deferred(&mut self, wait:bool)->io::Result<()> {
+        let mut first_error = None;
+        while let Some(job)=self.writer.as_mut().and_then(|w|w.pending.front_mut()) {
+            let result=if wait {
+                job.done.recv().unwrap_or_else(|_|Err(io::Error::other("KV worker stopped")))
+            }else{
+                match job.done.try_recv() {
+                    Ok(result)=>result,
+                    Err(std::sync::mpsc::TryRecvError::Empty)=>break,
+                    Err(_)=>Err(io::Error::other("KV worker stopped")),
+                }
+            };
+            self.writer.as_mut().unwrap().pending.pop_front();
+            if let Err(error) = result {
+                if first_error.is_none() { first_error = Some(error); }
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+    pub fn flush_deferred(&mut self)->io::Result<()> {self.reap_deferred(true)}
+    pub fn set_deferred(&mut self,key:String,value:Value)->io::Result<()> {
+        if key.is_empty() || key.len()>128 {return Err(io::Error::other("Invalid KV key"));}
+        let Some(root)=self.path.as_deref().and_then(|p|p.parent()).and_then(|p|p.to_str()) else{return self.set(key,value);};
+        if self.writer.is_none(){self.writer=Some(DeferredWriter::new(root.to_owned())?);}
+        self.reap_deferred(false)?;
+        if self.writer.as_ref().unwrap().pending.len()>=16 {self.flush_deferred()?;}
+        let writer=self.writer.as_mut().unwrap();
+        let (send,done)=std::sync::mpsc::channel();
+        writer.send.send((key.clone(),value.clone(),send)).map_err(|_|io::Error::other("KV worker stopped"))?;
+        writer.pending.push_back(QueuedValue{key,value,done});
+        Ok(())
     }
     fn check_budget(&self)->io::Result<()> {
         if self.budget.as_ref().is_some_and(|(deadline,cancel)|std::time::Instant::now()>=*deadline || cancel.is_cancelled()) {
@@ -97,9 +153,14 @@ impl KvStore {
         Ok(result) // File drop releases lock on every exit, including errors.
     }
     pub fn get(&mut self,key:&str)->io::Result<Option<Value>> {
+        self.flush_deferred()?;
         self.operation(false,|values|values.get(key).map(|raw|serde_json::from_str(raw.get()).map_err(io::Error::from)).transpose())
     }
     pub fn get_json(&mut self,key:&str)->io::Result<Option<String>> {
+        self.reap_deferred(false)?;
+        if let Some(job)=self.writer.as_ref().and_then(|w|w.pending.iter().rev().find(|job|job.key==key)) {
+            return Ok(Some(serde_json::to_string(&job.value)?));
+        }
         self.operation(false,|values|Ok(values.get(key).map(|raw|raw.get().to_owned())))
     }
     /// Hash the authoritative canonical raw value without round-tripping its
@@ -115,9 +176,10 @@ impl KvStore {
         self.fingerprints.insert(key.to_owned(),(raw,digest.clone()));
         Ok(Some(digest))
     }
-    pub fn keys(&mut self)->io::Result<Vec<String>> {self.operation(false,|values|Ok(values.keys().cloned().collect()))}
+    pub fn keys(&mut self)->io::Result<Vec<String>> {self.flush_deferred()?;self.operation(false,|values|Ok(values.keys().cloned().collect()))}
     pub fn set(&mut self,key:String,value:Value)->io::Result<()> {
         if key.is_empty() || key.len()>128 {return Err(io::Error::other("Invalid KV key"));}
+        self.flush_deferred()?;
         self.operation(true,|values|{values.insert(key,to_raw_value(&value)?);Ok(())})
     }
     /// Explicit synchronous SDK batch: validate all mutations before one commit.
@@ -126,12 +188,13 @@ impl KvStore {
         for mutation in &mutations {let key=match mutation {KvMutation::Set{key,..}|KvMutation::Delete{key}=>key};
             if key.is_empty()||key.len()>128 {return Err(io::Error::other("Invalid KV key"));}
         }
+        self.flush_deferred()?;
         self.operation(true,|values|{for mutation in mutations {match mutation {
             KvMutation::Set{key,value}=>{values.insert(key,to_raw_value(&value)?);},
             KvMutation::Delete{key}=>{values.remove(&key);},
         }}Ok(())})
     }
-    pub fn delete(&mut self,key:&str)->io::Result<bool> {self.operation(true,|values|Ok(values.remove(key).is_some()))}
+    pub fn delete(&mut self,key:&str)->io::Result<bool> {self.flush_deferred()?;self.operation(true,|values|Ok(values.remove(key).is_some()))}
 }
 
 /// The root and method grants are host-owned; guest arguments never select a
@@ -169,6 +232,21 @@ pub fn background_services(root:PathBuf, allowed:std::collections::HashSet<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deferred_writes_follow_submission_order_and_flush_on_drop() {
+        let root=std::env::temp_dir().join(format!("podjs-kv-deferred-{}",std::process::id()));
+        let mut other=KvStore::open(root.to_str());
+        {
+            let mut store=KvStore::open(root.to_str());
+            for value in 0..24 {store.set_deferred("counter".into(), Value::from(value)).unwrap();}
+            assert_eq!(store.get_json("counter").unwrap().as_deref(),Some("23"));
+            assert!(store.delete("counter").unwrap());
+            assert_eq!(other.get_json("counter").unwrap(),None);
+            store.set_deferred("last".into(), Value::from(1)).unwrap();
+        }
+        assert_eq!(other.get_json("last").unwrap().as_deref(),Some("1"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test] #[cfg(unix)] fn identical_checkpoint_keeps_inode_and_observes_other_handles() {
         use std::os::unix::fs::MetadataExt;
         let root=std::env::temp_dir().join(format!("podjs-kv-noop-{}",std::process::id()));

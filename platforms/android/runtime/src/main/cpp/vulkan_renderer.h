@@ -32,6 +32,7 @@ class VulkanRenderer {
   size_t rasterBytes() const { return size_t{rasterWidth_} * rasterHeight_ * 4; }
   bool drain();
   void trimMemory();
+  bool warmTextures(GpuResourceSource, const std::vector<int32_t>&);
   // Presentation can be discarded while paused even when guest words are unchanged.
   void invalidateContent() { lastHash_ = 0; }
   void replaceWindow(ANativeWindow* window, uint32_t width, uint32_t height);
@@ -99,6 +100,7 @@ class VulkanRenderer {
     bool linear{};
     bool coverage{};
     bool ready{};
+    bool speculative{};
     VkImage image{};
     VkDeviceMemory memory{};
     VkImageView view{};
@@ -159,7 +161,7 @@ class VulkanRenderer {
   bool ensureStagingCapacity(VkDeviceSize required);
   bool waitForFrameFence();
   bool prepareImageUploads(const std::vector<GpuImage>& images,
-                           std::vector<PendingTextureUpload>* pendingUploads);
+                           std::vector<PendingTextureUpload>* pendingUploads, bool warming=false);
   void recordImageUploads(VkCommandBuffer command,
                           const std::vector<PendingTextureUpload>& uploads);
   bool createTextureResource(const GpuImage& image, uint64_t key,
@@ -221,6 +223,7 @@ class VulkanRenderer {
   VkPipeline pipeline_{};
 
   GpuDecodeCache decodeCache_;
+  std::unordered_set<uint64_t> warmKeys_;
   std::unordered_map<uint64_t, TextureResource> textureCache_;
   std::unordered_set<std::string> loggedGpuFailures_;
   podjs_gpu::RendererTimingRecorder diagnostics_;

@@ -135,7 +135,31 @@ static int32_t systemFontMetrics(uintptr_t userdata,float px,uint32_t bold,uint3
   else if(values&&env->GetArrayLength(values)==4){jint data[4];env->GetIntArrayRegion(values,0,4,data);for(int i=0;i<4;i++)output[i]=uint32_t(data[i]);result=0;}
   if(values)env->DeleteLocalRef(values);if(attached)host->vm->DetachCurrentThread();return result;
 }
-static bool renderFrame(Host* h, int64_t frameTimeNanos = 0);
+extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodTextRasterServices_packLayer(JNIEnv* env,jclass,jintArray pixels) {
+  if(!pixels)return nullptr;
+  const jsize count=env->GetArrayLength(pixels);
+  if(count<=0||count>512*512)return nullptr;
+  jbyteArray output=env->NewByteArray(1024+count);
+  if(!output)return nullptr;
+  // No blocking operation or heap allocation while either array is pinned.
+  auto* src=static_cast<const int32_t*>(env->GetPrimitiveArrayCritical(pixels,nullptr));
+  if(!src)return nullptr;
+  auto* dst=static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(output,nullptr));
+  bool packed=dst&&pod_pack_text_palette(src,count,dst,1024+count);
+  if(dst)env->ReleasePrimitiveArrayCritical(output,dst,packed?0:JNI_ABORT);
+  env->ReleasePrimitiveArrayCritical(pixels,const_cast<int32_t*>(src),JNI_ABORT);
+  return packed?output:nullptr;
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeWarmTextures(JNIEnv* env,jclass,jlong ptr,jintArray ids) {
+  auto* host=reinterpret_cast<Host*>(ptr);
+  if(!host || !ids)return;
+  auto count=env->GetArrayLength(ids);
+  if(count>10)return;
+  std::vector<int32_t> handles(count);
+  if(count)env->GetIntArrayRegion(ids,0,count,handles.data());
+  host->renderer->warmTextures(RenderThread::Snapshot(pod_runtime_pin_snapshot(host->runtime)),std::move(handles));
+}
+static bool renderFrame(Host* h, int64_t frameTimeNanos = 0, bool trace = false);
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeProbeGlyphCache(JNIEnv* env,jclass,jlong p,jbyteArray input,jint slot) {
   auto* h=reinterpret_cast<Host*>(p);if(!h||!input||slot<0||slot>63)return nullptr;
   jsize n=env->GetArrayLength(input);if(n>1024)return nullptr;std::vector<uint8_t> text(n),result(65537);
@@ -598,17 +622,22 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_dev_podjs_runtime_PodRuntimeView_na
   env->SetLongArrayRegion(result,0,static_cast<jsize>(length),values.get());
   return env->ExceptionCheck()?nullptr:result;
 }
-static bool renderFrame(Host* h, int64_t frameTimeNanos) {
+static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
   if (!h) return false;
   const uint64_t sequence = ++h->diagnosticFrameSequence;
   auto hostTiming = h->hostDiagnostics.beginHostFrame(sequence,0);
   const double start = monoMs();
   auto completions = h->renderer->poll(sequence);
+  if(!completions.preparedTextures.empty())
+    pod_runtime_record_warmed_textures(h->runtime,completions.preparedTextures.data(),completions.preparedTextures.size());
+  const double pollMs = trace ? monoMs()-start : 0;
   const auto& touches = h->touches.nextFrame();
   PodInputFrame in{sizeof(in),0,0,touches.data(),(uint32_t)touches.size(),h->rotary,0}; h->rotary=0;
 
   auto guestTiming = h->hostDiagnostics.scope(podjs_gpu::RendererTimingStage::Guest);
+  const double guestStart = trace ? monoMs() : 0;
   const int result = pod_runtime_frame(h->runtime,&in);
+  const double guestWallMs = trace ? monoMs()-guestStart : 0;
 
   if (result != 0 && result != POD_RUNTIME_GUEST_OOM && !h->frameFailed)
     __android_log_print(ANDROID_LOG_ERROR,"PodJS","Frame failed: %s",pod_runtime_last_error());
@@ -656,6 +685,12 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos) {
       .uploadBytes=p.uploadBytes, .uploadCount=p.uploadCount, .inFlightFrames=p.inFlightFrames,
       .waitedForSlot=p.waitedForSlot, .gpuSubmitted=done.gpu, .cpuSubmitted=done.cpu};
     h->framePerf.addDraw(draw);
+    if (trace) {
+      __android_log_print(ANDROID_LOG_INFO, "PodFramePerf",
+          "render seq=%llu startMonoMs=%.3f endMonoMs=%.3f totalMs=%.3f uploadMs=%.3f recordMs=%.3f submitMs=%.3f presentMs=%.3f fenceMs=%.3f acquireMs=%.3f decodeMs=%.3f uploadBytes=%llu",
+          (unsigned long long)done.sequence, done.startedMonoMs, done.finishedMonoMs, done.totalMs,
+          p.uploadMs, p.recordMs, p.queueSubmitMs, p.presentWaitMs, p.frameFenceMs, p.acquireMs, p.decodeMs, (unsigned long long)p.uploadBytes);
+    }
     gpuDecodeMs=p.decodeMs; uploadFenceMs=p.uploadFenceMs; gpuUploadMs=p.uploadMs;
     frameFenceMs=p.frameFenceMs; acquireMs=p.acquireMs; gpuRecordMs=p.recordMs;
     queueSubmitMs=p.queueSubmitMs; presentWaitMs=p.presentWaitMs; gpuUploadBytes=p.uploadBytes;
@@ -691,6 +726,13 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos) {
         (unsigned long long)(completions.completed.empty()?0:completions.completed.back().sequence),
         (unsigned long long)sequence);
     h->lastResourceGeneration=perf.resource_generation;
+  }
+  if (trace) {
+    __android_log_print(ANDROID_LOG_INFO, "PodFramePerf",
+        "native seq=%llu vsyncNs=%lld startMonoMs=%.3f totalMs=%.3f pollMs=%.3f guestWallMs=%.3f jsMs=%.3f layoutMs=%.3f snapshotMs=%.3f handoffMs=%.3f touches=%zu queued=%d replaced=%llu",
+        (unsigned long long)sequence, (long long)frameTimeNanos, start, now-start, pollMs, guestWallMs,
+        perf.guest_micros/1000.0, perf.surface_tick_micros/1000.0, snapshotMs, submitMs, touches.size(),
+        queued, (unsigned long long)completions.replaced);
   }
   podjs_perf::FrameSample sample{.nativeTotalMs = now - start,
                                  .jsTurnMs = perf.guest_micros / 1000.0,
@@ -764,8 +806,16 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos) {
   return result==POD_RUNTIME_GUEST_OOM;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeHasContent(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);return h&&h->contentSubmitted?JNI_TRUE:JNI_FALSE;}
-extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos) {
-  return renderFrame(reinterpret_cast<Host*>(p),frameTimeNanos)?JNI_TRUE:JNI_FALSE;
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos,jboolean trace) {
+  auto* h=reinterpret_cast<Host*>(p); return h&&renderFrame(h,frameTimeNanos,trace==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeNeedsPreparation(JNIEnv*,jclass,jlong p) {
+  auto* h=reinterpret_cast<Host*>(p);return h&&!h->touches.needsFrame()&&pod_runtime_needs_preparation(h->runtime)?JNI_TRUE:JNI_FALSE;
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePrepareFrame(JNIEnv*,jclass,jlong p,jlong deadlineNs) {
+  auto* h=reinterpret_cast<Host*>(p);if(!h||h->touches.needsFrame())return;
+  const auto remaining=deadlineNs/1000-static_cast<int64_t>(monoMs()*1000);
+  pod_runtime_prepare_frame(h->runtime,std::clamp<int64_t>(remaining,0,50000));
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeRenderCheckpoint(JNIEnv*,jclass,jlong p,jlong id) {
   auto*h=reinterpret_cast<Host*>(p);if(!h||id<1)return;

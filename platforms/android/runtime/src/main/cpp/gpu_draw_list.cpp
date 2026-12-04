@@ -85,6 +85,11 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
     return bad(nullptr, error, "truncated indexed texture");
   auto pixels = pixelsWithBudget(count * 4);
   if(!pixels)return bad(nullptr,error,"memory_budget_deferred");
+  if (v.pixel_format == 3) {
+    std::memcpy(pixels->data(), v.pixels, count * 4);
+    out->rgba = std::move(pixels);
+    return true;
+  }
   for (size_t n = 0; n < count; n++) {
     uint32_t r = 0, g = 0, b = 0, a = 255;
     if (v.pixel_format == 0) {
@@ -98,11 +103,6 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
       g = ((q >> 4) & 15) * 17;
       b = ((q >> 8) & 15) * 17;
       a = ((q >> 12) & 15) * 17;
-    } else if (v.pixel_format == 3) {
-      r = v.pixels[n * 4];
-      g = v.pixels[n * 4 + 1];
-      b = v.pixels[n * 4 + 2];
-      a = v.pixels[n * 4 + 3];
     } else if (v.pixel_format == 5) {
       const uint8_t *p = v.palette + v.pixels[n] * 4;
       r = p[0];
@@ -187,6 +187,12 @@ bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out
   if (runtime.texture( int32_t(slot), &v) != 0)
     return false;
   uint64_t key = (1ull << 63) | uint32_t(v.handle);
+  if(resident && resident(key,v)){
+    GpuImage image{};
+    image.slot=slot;image.width=v.width;image.height=v.height;
+    image.stableKey=key;image.revision=v.revision;image.linear=v.linear!=0;
+    *out=std::move(image);return true;
+  }
   for (auto &e : entries_)
     if (e.stableKey == key && e.revision == v.revision) {
       *out = e;

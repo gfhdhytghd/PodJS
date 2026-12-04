@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {breakUnits,layoutUiText} from '../src/line-break.ts';
+import {breakUnits,breakUnitEnds,layoutUiText} from '../src/line-break.ts';
 
 test('line units preserve CJK punctuation, surrogate pairs and joined clusters',()=>{
  for(const [source,units] of [
@@ -27,4 +27,14 @@ test("an oversized word only measures its visible prefix before the first line",
   expect(layoutUiText(`abc ${word}`, { width: 12, measure, maxLines: 2 })).toEqual(["abc", word.slice(0, 12)]);
   expect(longest).toBeLessThan(64);
   expect(layoutUiText(word, { width: 12, measure }).join("")).toBe(word);
+});
+
+test("bounded Han runs preserve all portable unit ends and restart offsets",()=>{
+ for(const source of ["。，甲，，。乙。", "天地。".repeat(340), "天".repeat(1024), "天".repeat(1025), "野😀，草"]){
+  for(const offset of [0,1,source.length-1]){
+   let end=offset;
+   const expected=breakUnits(source.slice(offset)).map(unit=>end+=unit.length);
+   expect([...breakUnitEnds(source,offset,()=>true)].filter(at=>at!==undefined)).toEqual(expected);
+  }
+ }
 });

@@ -1,6 +1,7 @@
 // Enabled only by an explicitly opted-in diagnostic host. No clock, allocations
 // or effects on the default path. Spans measure synchronous CPU work, not awaits.
 let enabled=false;
+export function serviceWorkTracing():boolean{return enabled;}
 let callbackEnabled=false,callbackLogs=0;
 export function __setServiceCallbackTraceEnabled(value:boolean):void {callbackEnabled=value;if(!value)callbackLogs=0;}
 /** Synchronous service callback only. Promise continuations run later and are

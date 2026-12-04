@@ -1,5 +1,6 @@
 #include "process_memory_budget.h"
 #include <new>
+#include <sys/resource.h>
 #include "render_thread.h"
 #include <android/log.h>
 #include <chrono>
@@ -66,6 +67,7 @@ void RenderThread::control(std::function<void()> fn, bool cancelPending) {
   {
     std::lock_guard lock(mutex_);
     accepting_=false;
+    warmSnapshot_.reset();warmHandles_.clear();
     if(cancelPending) { discarded=std::move(pending_); acceptedHash_=0; }
     command_=[this, ack, fn=std::move(fn)] {
       fn();
@@ -120,10 +122,21 @@ bool RenderThread::handoff(Snapshot snapshot,uint64_t sequence) {
   wake_.notify_one();
   return true;
 }
+void RenderThread::warmTextures(Snapshot snapshot,std::vector<int32_t> handles) {
+  if(!snapshot || handles.size()>10)return;
+  {
+    std::lock_guard lock(mutex_);
+    if(!accepting_)return;
+    warmSnapshot_=std::move(snapshot);
+    warmHandles_=std::move(handles);
+  }
+  wake_.notify_one();
+}
 RenderThread::Poll RenderThread::poll(uint64_t sequence) {
   std::lock_guard lock(mutex_);
   latestSequence_=sequence;
   Poll out{completed_,replaced_,sequence>=lastCompleted_ && lastCompleted_ ? sequence-lastCompleted_ : 0};
+  out.preparedTextures.swap(completedWarm_);
   completed_.count=0; replaced_=0;
   return out;
 }
@@ -135,19 +148,31 @@ void RenderThread::traceCheckpoint(uint64_t id) {
       (unsigned long long)id,(unsigned long long)previous.sequence,(unsigned long long)previous.hash,previous.startedMonoMs,previous.finishedMonoMs,previous.gpu,previous.cpu);
 }
 void RenderThread::run() {
+  // Match the Android display priority on hosts that grant it to an app.
+  // The OS retains control over the scheduling policy and CPU affinity.
+  if (getpriority(PRIO_PROCESS, 0) > -4) setpriority(PRIO_PROCESS, 0, -4);
   for(;;) {
     std::function<void()> command;
     std::unique_ptr<Frame> frame;
+    Snapshot warm;std::vector<int32_t> handles;
     {
       std::unique_lock lock(mutex_);
-      wake_.wait(lock,[this]{return stopping_||command_||pending_;});
+      wake_.wait(lock,[this]{return stopping_||command_||pending_||warmSnapshot_;});
       if(stopping_) return;
       if(command_) command=std::move(command_);
-      else frame=std::move(pending_);
+      else if(pending_)frame=std::move(pending_);
+      else{warm=std::move(warmSnapshot_);handles=std::move(warmHandles_);}
     }
     if(command) {
       command();
       std::lock_guard lock(mutex_);health_.progress(nowNs(),bool(pending_)||bool(command_));
+      continue;
+    }
+    if(warm){
+      if(renderer_->warmTextures(GpuResourceSource(warm.get()),handles)){
+        std::lock_guard lock(mutex_);
+        completedWarm_=std::move(handles);
+      }
       continue;
     }
     health_.stage(podjs_health::StallWatchdog::Stage::render,nowNs());

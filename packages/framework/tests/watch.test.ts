@@ -213,3 +213,22 @@ test('native KV fingerprint avoids JS value decoding and never certifies a stage
   expect(()=>api.kv.fingerprint('')).toThrow();
  }finally{host.kvGet=oldGet;if(oldFingerprint)host.kvFingerprint=oldFingerprint;else delete host.kvFingerprint;if(oldApply)host.kvApply=oldApply;else delete host.kvApply;}
 });
+
+test('deferred KV preserves rollback, read-your-writes and mixed transactions',()=>{
+ const host=(globalThis as any).pod,oldApply=host.kvApply,oldDeferred=host.kvSetDeferred;
+ const writes:string[]=[];
+ host.kvSetDeferred=(key:string,encoded:string)=>{writes.push('defer');values.set(key,encoded);return 0;};
+ host.kvApply=(encoded:string)=>{writes.push('commit');for(const row of JSON.parse(encoded))values.set(row.key,JSON.stringify(row.value));return 0;};
+ try{
+  expect(()=>api.kv.batch(()=>{api.kv.setDeferred('counter',1);throw Error('rollback');})).toThrow('rollback');
+  expect(writes).toEqual([]);
+  api.kv.batch(()=>{api.kv.setDeferred('counter',2);api.kv.setDeferred('counter',3);expect(api.kv.get('counter')).toBe(3);});
+  expect(writes).toEqual(['defer']);expect(api.kv.get('counter')).toBe(3);
+  api.kv.batch(()=>{api.kv.setDeferred('counter',4);api.kv.set('progress',5);});
+  api.kv.batch(()=>{api.kv.set('counter',6);api.kv.setDeferred('counter',7);});
+  expect(writes).toEqual(['defer','commit','commit']);expect(api.kv.get('counter')).toBe(7);
+  host.kvSetDeferred=()=>1;expect(()=>api.kv.setDeferred('counter',8)).toThrow();
+  expect(api.kv.get('counter')).toBe(7);
+  host.kvSetDeferred=()=>2;api.kv.setDeferred('counter',9);expect(api.kv.get('counter')).toBe(9);
+ }finally{host.kvApply=oldApply;host.kvSetDeferred=oldDeferred;}
+});

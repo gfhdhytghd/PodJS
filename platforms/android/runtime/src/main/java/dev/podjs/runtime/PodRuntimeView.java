@@ -72,6 +72,24 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final String targetId;
     private float rotaryRemainder;
     private boolean active = true;
+    private boolean warmedDisplay;
+    private Integer previousDisplayPriority;
+    private void updateDisplayPriority(boolean interactive) {
+        int tid=android.os.Process.myTid();
+        try {
+            if (interactive && previousDisplayPriority==null) {
+                int prior=android.os.Process.getThreadPriority(tid);
+                if (prior>android.os.Process.THREAD_PRIORITY_DISPLAY) {
+                    android.os.Process.setThreadPriority(tid,android.os.Process.THREAD_PRIORITY_DISPLAY);
+                    previousDisplayPriority=prior;
+                }
+            } else if (!interactive && previousDisplayPriority!=null) {
+                if(android.os.Process.getThreadPriority(tid)==android.os.Process.THREAD_PRIORITY_DISPLAY)
+                    android.os.Process.setThreadPriority(tid,previousDisplayPriority);
+                previousDisplayPriority=null;
+            }
+        } catch (SecurityException | IllegalArgumentException ignored) {}
+    }
     private int lifecycleState;
     private boolean screenCheckpointRegistered;
     private final android.content.BroadcastReceiver screenCheckpoint = new android.content.BroadcastReceiver() {
@@ -90,12 +108,33 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private boolean frameScheduled;
     private boolean previousFrameOom;
     private int activeTouchCount;
+    private long touchGeneration, lastFrameTouchGeneration;
     private void requestFrame() {
         if(Looper.myLooper()!=Looper.getMainLooper()){serviceHandler.post(this::requestFrame);return;}
         if(host==0||!active||frameScheduled)return;
         frameScheduled=true;Choreographer.getInstance().postFrameCallback(frameCallback);
     }
+    private long preparationDeadline,preparationGeneration;
+    private boolean preparationPosted;
+    private final Runnable prepareAfterTraversal=this::runPreparation;
+    private void runPreparation(){
+        preparationPosted=false;
+        if(host==0||lifecycleState!=0||touchGeneration!=preparationGeneration||activeTouchCount!=0||
+                preparationDeadline-System.nanoTime()<=8_000_000L)return;
+        boolean trace=traceFrames();
+        if(trace)android.os.Trace.beginSection("PodJS.prepareAfterTraversal");
+        try{nativePrepareFrame(host,preparationDeadline);}finally{if(trace)android.os.Trace.endSection();}
+        if(host!=0){
+            drainHostEffects(true);
+            if(nativeNeedsFrame(host))requestFrame();
+        }
+    }
     private long idleFramePasses;
+    private long previousVsync;
+    private boolean traceFrames() {
+        return (getContext().getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
+                && android.util.Log.isLoggable("PodFramePerf", android.util.Log.DEBUG);
+    }
     private final FrameTimingWindow javaFramePerf = new FrameTimingWindow();
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTime) {
@@ -110,7 +149,19 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                     nativeAccessibilityEnabled(host, enabled); accessibilityEnabled = enabled;
                     if (!enabled) accessibility.clear();
                 }
-                boolean oom = nativeFrame(host, frameTime);
+                boolean trace = traceFrames();
+                boolean inputFree = activeTouchCount == 0 && lastFrameTouchGeneration == touchGeneration;
+                lastFrameTouchGeneration = touchGeneration;
+                android.view.Display display = getDisplay();
+                float refreshHz = display == null ? 60f : Math.max(1f, display.getRefreshRate());
+                long idleDeadline = inputFree ? frameTime + (long)(1_000_000_000d / refreshHz) : 0;
+                boolean oom = nativeFrame(host, frameTime, trace);
+                // A normal Handler message runs after this Choreographer's
+                // traversal, including the TextureView/HWUI submission.
+                if(inputFree && nativeNeedsPreparation(host)){
+                    preparationDeadline=idleDeadline;preparationGeneration=touchGeneration;
+                    if(!preparationPosted){preparationPosted=true;serviceHandler.post(prepareAfterTraversal);}
+                }
                 if (oom) {
                     PodProcessMemoryBudget.recoverGuestMemory();
                     // Give a transient failure one recovery frame even when
@@ -133,6 +184,15 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 long effectsDone = android.os.SystemClock.elapsedRealtimeNanos();
                 services.pumpNotifications();
                 long frameDone = android.os.SystemClock.elapsedRealtimeNanos();
+                if (trace) {
+                    android.util.Log.i("PodFramePerf", "callback vsyncNs=" + frameTime
+                            + " intervalNs=" + (previousVsync == 0 ? 0 : frameTime - previousVsync)
+                            + " beganNs=" + frameBegan + " endedNs=" + frameDone
+                            + " nativeNs=" + (nativeDone - frameBegan) + " receipt=" + inputReceipt);
+                    previousVsync = frameTime;
+                } else {
+                    previousVsync = 0;
+                }
                 FrameTimingWindow.Snapshot window = javaFramePerf.add(
                         frameBegan, nativeDone, accessibilityDone, effectsDone, frameDone);
                 if (window != null) {
@@ -176,6 +236,16 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             try {
                 JSONObject command = new JSONObject(effect);
                 if ("haptic".equals(command.optString("t"))) { if (foreground) performHapticFeedback(6); }
+                else if ("render.warmTextures".equals(command.optString("t"))) {
+                    org.json.JSONArray list=command.getJSONArray("handles");
+                    if(foreground&&list.length()<=10){
+                        int[] handles=new int[list.length()];
+                        for(int i=0;i<handles.length;i++)handles[i]=list.getInt(i);
+                        warmedDisplay=handles.length>0;
+                        updateDisplayPriority(warmedDisplay&&hasWindowFocus());
+                        nativeWarmTextures(host,handles);
+                    }
+                }
                 else if ("navigation".equals(command.optString("t"))) {
                     nativeNavigationState(host, command.optBoolean("canGoBack", false));
                     rootSwipeEnabled = command.optBoolean("rootSwipeEnabled", true);
@@ -340,11 +410,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             if (!ownsHost(owner)) return;
             hangPhase(MainThreadWatchdog.Phase.SERVICE);
             long began=category==null&&method==null?0:System.nanoTime();
+            if(category!=null)android.os.Trace.beginSection("PodJS.serviceCompletion");
             try {
                 completion.run();
                 pumpServiceResults(owner);
             } finally {
                 if(category!=null) {
+                    android.os.Trace.endSection();
                     String record=serviceResultTrace.finish(category,System.nanoTime()-began);
                     if(record!=null)android.util.Log.i("PodJSService",record);
                 }
@@ -654,6 +726,10 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
         final long callbackAtMs=android.os.SystemClock.elapsedRealtime();
         renderCheckpoint.textureUpdated(this,texture);
+        if (traceFrames()) {
+            android.util.Log.i("PodFramePerf", "texture producerNs=" + texture.getTimestamp()
+                    + " observedNs=" + System.nanoTime());
+        }
         if(host!=0&&nativeHasContent(host)){
             PodSplash splash=PodSplash.of(getContext());if(splash!=null&&splash.keeping())splash.texturePresented();
         }
@@ -673,6 +749,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     @Override protected void onDetachedFromWindow() {
+        updateDisplayPriority(false);
         touchReleasePolicy.reset();
         PodSystemFontFallback.cancelWarm();
         if (screenCheckpointRegistered) {
@@ -740,7 +817,8 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         // only DOWN/UP. Keep the actual endpoint; the queue preserves both edges.
         if(terminalMove)nativeInput(host,ids,xy,count,0);
         if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL)count=0;
-        activeTouchCount=count;nativeInput(host, ids, xy, count, 0);requestFrame();
+        if((activeTouchCount==0)!=(count==0))services.layerInput.touch(count!=0);
+        touchGeneration++;activeTouchCount=count;nativeInput(host, ids, xy, count, 0);requestFrame();
         return true;
     }
 
@@ -866,7 +944,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if (whole != 0 && host != 0) {nativeInput(host, new int[0], new float[0], 0, whole);requestFrame();}
     }
 
-    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(services!=null)services.acousticFocus(focused);}
+    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
 
     public void setLifecycle(int state) {
         if(state!=0)touchReleasePolicy.reset();
@@ -879,7 +957,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if(state!=0)companionSettingsRequested=false;
         if(state!=0 && companionSettings!=null) {companionSettings.close();companionSettings=null;}
         services.syncForeground(state==0);
+        if(state!=0)services.layerInput.touch(false);
         active = state != 2;
+        updateDisplayPriority(state==0&&warmedDisplay&&hasWindowFocus());
         if (host != 0) nativeLifecycle(host, state);
         pumpServicesWhileSuspended();
         Choreographer.getInstance().removeFrameCallback(frameCallback);frameScheduled=false;
@@ -957,7 +1037,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native boolean nativeHasPendingJobs(long host);
     private static native boolean nativeHasContent(long host);
     private static native void nativeRenderCheckpoint(long host,long sequence);
-    private static native boolean nativeFrame(long host, long frameTimeNanos);
+    private static native boolean nativeFrame(long host, long frameTimeNanos, boolean trace);
+    private static native boolean nativeNeedsPreparation(long host);
+    private static native void nativePrepareFrame(long host,long deadlineNs);
     private static native boolean nativeNeedsFrame(long host);
     private static native boolean nativeBeginRendererTiming(long host,int capacity);
     private static native long[] nativeEndRendererTiming(long host);
@@ -970,6 +1052,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native void nativeLifecycle(long host, int state);
     private static native void nativeTheme(long host, String theme);
     private static native boolean nativeBack(long host);
+    private static native void nativeWarmTextures(long host,int[] handles);
     private static native long nativeCreateJsStackProbe(long host);
     private static native void nativeRequestJsStack(long probe,int phase,long delayMs);
     private static native void nativeCancelJsStack(long probe);

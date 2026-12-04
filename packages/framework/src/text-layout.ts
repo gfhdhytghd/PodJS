@@ -1,3 +1,5 @@
+import {createRoot} from 'solid-js';
+import {onFrame} from '@pocketjs/framework/lifecycle';
 import {splitTextLineSteps} from './line-split.ts';
 import * as services from './services.ts';
 import type {HostOperation} from './services.ts';
@@ -89,6 +91,56 @@ export function yieldWorkTurn():HostOperation<void> {
  let timer:ReturnType<typeof setTimeout>,reject:(error:Error)=>void=()=>{};
  const result=new Promise<void>((resolve,fail)=>{reject=fail;timer=setTimeout(resolve,1);});
  return {result,cancel(){clearTimeout(timer);reject(Error('work cancelled'));}};
+}
+
+type FrameBudgetHost={frameIdleRemainingMs?:()=>number;requestFramePreparation?:(pending:boolean)=>void};
+type FrameGlobals={pod?:FrameBudgetHost;__podPrepareFrame?:()=>void};
+const idleTurns=new Set<()=>void>();
+let stopIdle:(()=>void)|undefined;
+function idleHost(){return (globalThis as FrameGlobals).pod;}
+export function framePreparationSlackMs():number{
+ const host=idleHost();
+ return host?.frameIdleRemainingMs ? Math.max(0,host.frameIdleRemainingMs()-8) : Infinity;
+}
+export function framePreparationAvailable():boolean{return framePreparationSlackMs()>0;}
+function updateIdle(){
+ const pending=idleTurns.size>0;
+ const host=idleHost();
+ if(host?.requestFramePreparation){
+  const globals=globalThis as FrameGlobals;
+  if(globals.__podPrepareFrame!==drainIdle)globals.__podPrepareFrame=drainIdle;
+  host.requestFramePreparation(pending);
+ }else if(!pending&&stopIdle){
+  const stop=stopIdle;stopIdle=undefined;stop();
+ }else if(pending&&!stopIdle){
+  if(host?.frameIdleRemainingMs)createRoot(stop=>{
+   stopIdle=stop;onFrame(drainIdle,()=>idleTurns.size>0);
+  });
+  else{
+   const timer=setTimeout(()=>{stopIdle=undefined;drainIdle();},1);
+   stopIdle=()=>clearTimeout(timer);
+  }
+ }
+}
+function drainIdle(){
+ if(!framePreparationAvailable())return;
+ const next=idleTurns.values().next().value;
+ if(next){idleTurns.delete(next);try{next();}finally{updateIdle();}}else updateIdle();
+}
+/** One bounded task after input and display traversal. The same function may
+ * request another slice; a hot input can reuse its existing callback. */
+export function requestFramePreparation(work:()=>void){
+ if(!idleTurns.has(work)){idleTurns.add(work);updateIdle();}
+}
+export function cancelFramePreparation(work:()=>void){
+ if(idleTurns.delete(work))updateIdle();
+}
+export function yieldIdleFrame():HostOperation<void>{
+ if(!idleHost()?.frameIdleRemainingMs)return yieldWorkTurn();
+ let resolve!:()=>void,reject!:(error:Error)=>void;
+ const result=new Promise<void>((yes,no)=>{resolve=yes;reject=no;});
+ requestFramePreparation(resolve);
+ return {result,cancel(){if(idleTurns.delete(resolve)){updateIdle();reject(Error("work cancelled"));}}};
 }
 
 export * from "./text-lines.ts";

@@ -5,4 +5,4 @@ export {breakUnits,breakUnitSteps,breakUnitEnds,breakUnitSpans,type BreakUnitSpa
 export {measuredLines,normalizeCjkTitle,balancedTitleMeasurements,balancedTitleLines,type TextMeasurer} from './measured-text.ts';
 export type {LayoutOptions} from './text-wrap.ts';
 
-export {splitTextLineSteps} from './line-split.ts';
+export {splitTextLineSteps,textSourceWindows,type TextSourceWindow} from './line-split.ts';

@@ -25,6 +25,18 @@ final class PodTextRasterServices {
         synchronized void recycle(long size){recycled++;live--;bytes-=size;}
         synchronized JSONObject snapshot() throws Exception {return new JSONObject().put("created",created).put("recycled",recycled).put("live",live).put("peak",peak).put("liveBytes",bytes).put("peakBytes",peakBytes);}
     }
+    static final class InputGate {
+        private volatile boolean held;
+        synchronized void touch(boolean active){
+            held=active;
+            if(!active)notifyAll();
+        }
+        void yieldToInput(CancellationSignal cancellation) throws InterruptedException {
+            if(!held)return;
+            synchronized(this){while(held){cancellation.throwIfCanceled();wait(25);}}
+        }
+    }
+    private static native byte[] packLayer(int[] pixels);
     static JSONObject raster(Context context, JSONObject args, CancellationSignal cancellation) throws Exception {
         return raster(context,args,cancellation,null);
     }
@@ -32,6 +44,14 @@ final class PodTextRasterServices {
         return raster(context,args,cancellation,cache,null);
     }
     static JSONObject raster(Context context,JSONObject args,CancellationSignal cancellation,PodParagraphLayout.Cache cache,Stats stats)throws Exception {
+        return raster(context,args,cancellation,cache,stats,null);
+    }
+    static JSONObject raster(Context context,JSONObject args,CancellationSignal cancellation,PodParagraphLayout.Cache cache,Stats stats,InputGate input)throws Exception {
+        return render(context,args,cancellation,cache,stats,args.has("layerLines"),input);
+    }
+
+    private static void drawLine(Context context,JSONObject args,CancellationSignal cancellation,
+                                 PodParagraphLayout.Cache cache,Canvas canvas,org.json.JSONArray carets)throws Exception {
         Object value=args.opt("text");
         if(!(value instanceof String))throw new IllegalArgumentException("text must be a string");
         String text=(String)value;
@@ -54,26 +74,10 @@ final class PodTextRasterServices {
                 .setAlignment(alignment).setBreakStrategy(Layout.BREAK_STRATEGY_SIMPLE)
                 .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE).setMaxLines(1).build();
         }
-        cancellation.throwIfCanceled();
-        int textureWidth=powerOfTwo(width),textureHeight=powerOfTwo(height);
-        PodProcessMemoryBudget.Lease memory=PodProcessMemoryBudget.reserve(PodProcessMemoryBudget.TEXT,(long)textureWidth*textureHeight*4+textureWidth*8L);
-        if(memory==null)throw new java.io.IOException("memory_budget_deferred");
-        Bitmap bitmap;
-        try{bitmap=Bitmap.createBitmap(textureWidth,textureHeight,Bitmap.Config.ARGB_8888);memory.commit();}catch(RuntimeException|Error error){memory.close();throw error;}File output=null;
-        long trackedBytes=stats==null?0:bitmap.getAllocationByteCount();if(stats!=null)stats.allocate(trackedBytes);
-        try {
-            Canvas canvas=new Canvas(bitmap);canvas.clipRect(0,0,width,height);canvas.translate(0,baseline-layout.getLineBaseline(sourceLine));layout.draw(canvas);
-            File root=new File(PodTakeover.filesRoot(context),"text");if(!root.isDirectory()&&!root.mkdirs())throw new java.io.IOException("text directory unavailable");
-            output=File.createTempFile("line-",".rgba",root);
-            int[] pixels=new int[textureWidth];byte[] row=new byte[textureWidth*4];
-            try(BufferedOutputStream out=new BufferedOutputStream(new FileOutputStream(output))){
-                for(int y=0;y<textureHeight;y++){
-                    cancellation.throwIfCanceled();bitmap.getPixels(pixels,0,textureWidth,0,y,textureWidth,1);
-                    for(int x=0;x<textureWidth;x++){int pixel=pixels[x],at=x*4;row[at]=(byte)(pixel>>>16);row[at+1]=(byte)(pixel>>>8);row[at+2]=(byte)pixel;row[at+3]=(byte)(pixel>>>24);}out.write(row);
-                }
-            }
-            cancellation.throwIfCanceled();
-            org.json.JSONArray carets=new org.json.JSONArray();
+        canvas.clipRect(0,0,width,height);
+        canvas.translate(0,baseline-layout.getLineBaseline(sourceLine));
+        layout.draw(canvas);
+        if(carets==null)return;
             for(int i=0;i<=text.length();i++){
                 int offset=sourceStart+i;
                 // An end offset belongs to the next logical line. Return this
@@ -82,7 +86,72 @@ final class PodTextRasterServices {
                     (layout.getParagraphDirection(sourceLine)==1?layout.getLineRight(sourceLine):layout.getLineLeft(sourceLine)):layout.getPrimaryHorizontal(offset);
                 carets.put(x);
             }
-            return new JSONObject().put("carets",carets).put("path","text/"+output.getName()).put("width",textureWidth).put("height",textureHeight).put("contentWidth",width).put("contentHeight",height);
+    }
+
+    private static JSONObject render(Context context,JSONObject args,CancellationSignal cancellation,
+                                     PodParagraphLayout.Cache cache,Stats stats,boolean layer,InputGate input)throws Exception {
+        int limit=layer?512:1024;
+        int width=(int)number(args,"widthPx",1,limit,true),height=(int)number(args,"heightPx",1,limit,true);
+        cancellation.throwIfCanceled();
+        int textureWidth=powerOfTwo(width),textureHeight=powerOfTwo(height);
+        int stripeHeight=layer?Math.min(16,textureHeight):1;
+        PodProcessMemoryBudget.Lease memory=PodProcessMemoryBudget.reserve(PodProcessMemoryBudget.TEXT,(long)textureWidth*textureHeight*4+textureWidth*8L*stripeHeight+(layer?(long)textureWidth*textureHeight*5+1024:0));
+        if(memory==null)throw new java.io.IOException("memory_budget_deferred");
+        Bitmap bitmap;
+        try{bitmap=Bitmap.createBitmap(textureWidth,textureHeight,Bitmap.Config.ARGB_8888);memory.commit();}catch(RuntimeException|Error error){memory.close();throw error;}File output=null;
+        long trackedBytes=stats==null?0:bitmap.getAllocationByteCount();if(stats!=null)stats.allocate(trackedBytes);
+        try {
+            Canvas canvas=new Canvas(bitmap);
+            org.json.JSONArray carets=new org.json.JSONArray();
+            if(layer){
+                if(input!=null)input.yieldToInput(cancellation);
+                org.json.JSONArray lines=args.getJSONArray("layerLines");
+                if(lines.length()<1||lines.length()>64)throw new IllegalArgumentException("invalid layer line count");
+                canvas.clipRect(0,0,width,height);
+                for(int i=0;i<lines.length();i++){
+                    cancellation.throwIfCanceled();
+                    if(input!=null)input.yieldToInput(cancellation);
+                    JSONObject line=lines.getJSONObject(i);
+                    canvas.save();
+                    canvas.translate((float)number(line,"x",-512,512,false),(float)number(line,"y",-512,512,false));
+                    drawLine(context,line,cancellation,cache,canvas,null);
+                    canvas.restore();
+                }
+            }else drawLine(context,args,cancellation,cache,canvas,carets);
+            File root=new File(PodTakeover.filesRoot(context),"text");if(!root.isDirectory()&&!root.mkdirs())throw new java.io.IOException("text directory unavailable");
+            output=File.createTempFile("line-",".rgba",root);
+            int pixelFormat=3;
+            byte[] indexed=null;
+            if(layer){
+                if(input!=null)input.yieldToInput(cancellation);
+                int[] argb=new int[textureWidth*textureHeight];
+                bitmap.getPixels(argb,0,textureWidth,0,0,textureWidth,textureHeight);
+                if(input!=null)input.yieldToInput(cancellation);
+                indexed=packLayer(argb);
+            }
+            if(indexed!=null){
+                if(input!=null)input.yieldToInput(cancellation);
+                try(FileOutputStream out=new FileOutputStream(output)){out.write(indexed);}
+                pixelFormat=5;
+            }else{
+            int[] pixels=new int[textureWidth*stripeHeight];
+            java.nio.ByteBuffer bytes=java.nio.ByteBuffer.allocate(pixels.length*4);
+            java.nio.IntBuffer packed=bytes.asIntBuffer();
+            try(BufferedOutputStream out=new BufferedOutputStream(new FileOutputStream(output))){
+                for(int y=0;y<textureHeight;y+=stripeHeight){
+                    cancellation.throwIfCanceled();
+                    int rows=Math.min(stripeHeight,textureHeight-y),count=rows*textureWidth;
+                    bitmap.getPixels(pixels,0,textureWidth,0,y,textureWidth,rows);
+                    // The big-endian view writes RGBA from unpremultiplied ARGB.
+                    for(int i=0;i<count;i++)pixels[i]=Integer.rotateLeft(pixels[i],8);
+                    packed.position(0);
+                    packed.put(pixels,0,count);
+                    out.write(bytes.array(),0,count*4);
+                }
+            }
+            }
+            cancellation.throwIfCanceled();
+            return new JSONObject().put("psm",pixelFormat).put("carets",carets).put("path","text/"+output.getName()).put("width",textureWidth).put("height",textureHeight).put("contentWidth",width).put("contentHeight",height);
         }catch(Exception error){if(output!=null)output.delete();throw error;}finally{bitmap.recycle();memory.close();if(stats!=null)stats.recycle(trackedBytes);}
     }
     static void discard(Context context,Object value){

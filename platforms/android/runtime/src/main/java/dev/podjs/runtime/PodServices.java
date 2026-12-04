@@ -105,7 +105,7 @@ final class PodServices implements Closeable {
     private final PodParagraphLayout.Cache paragraphLayouts=new PodParagraphLayout.Cache();
     private final ServiceWorkStats workStats=new ServiceWorkStats();
     private ExecutorService serviceExecutor(String lane){return Executors.newSingleThreadExecutor(r->new Thread(()->{
-        if(headlessWork)android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        if(headlessWork||"TextLayer".equals(lane))android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
         android.util.Log.i("PodJSService","executor="+lane+" lane="+(headlessWork?"background":"foreground")+" tid="+android.os.Process.myTid());r.run();
     },"Pod"+lane+(headlessWork?"BG":"FG")));}
     private final ExecutorService worker = serviceExecutor("Device");
@@ -125,6 +125,8 @@ final class PodServices implements Closeable {
      * reader pagination never blocks (or is blocked by) storage. Per-lane order is preserved. */
     private final ExecutorService sqlWorker = serviceExecutor("SQL");
     private final ExecutorService textWorker = serviceExecutor("Text");
+    final PodTextRasterServices.InputGate layerInput=new PodTextRasterServices.InputGate();
+    private final ExecutorService textLayerWorker = serviceExecutor("TextLayer");
     private final ConcurrentHashMap<Integer, Request> requests = new ConcurrentHashMap<>();
     private final PodDeviceServices device;
     void enableDeviceServiceTrace(boolean enabled){device.enableServiceTrace(enabled);}
@@ -747,7 +749,7 @@ final class PodServices implements Closeable {
         if (!("secure.get".equals(method)&&!headlessWork&&device.hasWarmSecureStore()) && !method.endsWith(".release") && !method.equals("file.copyRanges") && !trackedFile && (method.startsWith("secure.") || method.startsWith("crypto.") || method.startsWith("file.") || "log.append".equals(method) || "uri.parse".equals(method)))
             request.priority = HostWorkPriority.DEVICE.reserve(headlessWork);
         final long queuedAt=System.nanoTime();
-        try { request.future = (method.equals("stream.framedRevoke") ? frameRevocation : method.startsWith("provision.") || method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.") || method.startsWith("discovery.") ? streamWorkers : (method.equals("file.copyRanges") || trackedFile) ? rangeWorker : method.startsWith("content.") ? contentWorker : method.startsWith("http.") ? transfers : method.startsWith("sql.") ? sqlWorker : method.startsWith("text.") ? textWorker : method.startsWith("secure.") ? secureWorker : worker).submit(() -> {
+        try { request.future = (method.equals("stream.framedRevoke") ? frameRevocation : method.startsWith("provision.") || method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.") || method.startsWith("discovery.") ? streamWorkers : (method.equals("file.copyRanges") || trackedFile) ? rangeWorker : method.startsWith("content.") ? contentWorker : method.startsWith("http.") ? transfers : method.startsWith("sql.") ? sqlWorker : method.equals("text.raster") && args.has("layerLines") ? textLayerWorker : method.startsWith("text.") ? textWorker : method.startsWith("secure.") ? secureWorker : worker).submit(() -> {
             long workAt=0,cpuAt=android.os.Debug.threadCpuTimeNanos();boolean workSuccess=false;
             try {
                 if (request.priority != null) request.priority.enter();
@@ -789,7 +791,7 @@ final class PodServices implements Closeable {
                 } else if (method.startsWith("discovery.")) {
                     value = method.startsWith("discovery.network")?networks.execute(method,args,request.cancellation):"discovery.mdns".equals(method)?discovery.execute(method,args,request.cancellation):bleDiscovery.execute(method,args,request.cancellation);
                 } else if ("text.raster".equals(method)) {
-                    value = PodTextRasterServices.raster(context,args,request.cancellation,paragraphLayouts,textBitmapStats);
+                    value = PodTextRasterServices.raster(context,args,request.cancellation,args.has("layerLines")?null:paragraphLayouts,textBitmapStats,args.has("layerLines")?layerInput:null);
                 } else if ("text.layout".equals(method)) {
                     value = PodTextLayoutServices.layout(context,args, request.cancellation,paragraphLayouts);
                 } else if ("text.layoutBatch".equals(method)) {
@@ -1198,6 +1200,8 @@ final class PodServices implements Closeable {
         transfers.shutdownNow();
         textWorker.execute(paragraphLayouts::clear);
         textWorker.shutdown();
+        layerInput.touch(false);
+        textLayerWorker.shutdown();
         sqlWorker.execute(() -> { if(database != null) database.close(); });
         sqlWorker.shutdown();
         worker.execute(() -> {
