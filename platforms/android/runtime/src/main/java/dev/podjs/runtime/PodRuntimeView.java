@@ -69,12 +69,22 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final ExecutorService boot = Executors.newSingleThreadExecutor();
     private final java.util.concurrent.FutureTask<Void> fontPreparation;
     private final PodServices services;
+    private final PodRasterPager rasterPager;
+    private final PodRasterRing rasterRing;
+    private final PodFrameHint frameHint;
+    private boolean rasterContact, warmInput;
+    private void setWarmInput(boolean active) {
+        if (warmInput == active) return;
+        warmInput = active;
+        if (host != 0) nativeSetWarmInput(host, active);
+    }
     private final String targetId;
     private float rotaryRemainder;
     private boolean active = true;
     private boolean warmedDisplay;
     private Integer previousDisplayPriority;
     private void updateDisplayPriority(boolean interactive) {
+        if(frameHint!=null)frameHint.active(interactive);
         int tid=android.os.Process.myTid();
         try {
             if (interactive && previousDisplayPriority==null) {
@@ -108,7 +118,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private boolean frameScheduled;
     private boolean previousFrameOom;
     private int activeTouchCount;
-    private long touchGeneration, lastFrameTouchGeneration;
+    private long touchGeneration;
     private void requestFrame() {
         if(Looper.myLooper()!=Looper.getMainLooper()){serviceHandler.post(this::requestFrame);return;}
         if(host==0||!active||frameScheduled)return;
@@ -117,9 +127,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private long preparationDeadline,preparationGeneration;
     private boolean preparationPosted;
     private final Runnable prepareAfterTraversal=this::runPreparation;
+    private void postPreparation(long deadline){
+        preparationDeadline=deadline;preparationGeneration=touchGeneration;
+        if(!preparationPosted){preparationPosted=true;serviceHandler.post(prepareAfterTraversal);}
+    }
     private void runPreparation(){
         preparationPosted=false;
-        if(host==0||lifecycleState!=0||touchGeneration!=preparationGeneration||activeTouchCount!=0||
+        if(host==0||lifecycleState!=0||rasterContact&&!rasterPager.coldDrag()||touchGeneration!=preparationGeneration||activeTouchCount!=0||
                 preparationDeadline-System.nanoTime()<=8_000_000L)return;
         boolean trace=traceFrames();
         if(trace)android.os.Trace.beginSection("PodJS.prepareAfterTraversal");
@@ -138,6 +152,12 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final FrameTimingWindow javaFramePerf = new FrameTimingWindow();
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTime) {
+            if(rasterPager!=null&&rasterPager.active()){
+                frameScheduled=false;
+                // Physical MOVE goes straight to the retained scene. Deferred
+                // JS preparation resumes on UP, when the next frame is requested.
+                return;
+            }
             frameScheduled=false;
             if(android.util.Log.isLoggable("PodInput",android.util.Log.DEBUG)&&inputReceipt!=inputFrameReceipt){inputFrameReceipt=inputReceipt;if(inputFrameLogs++<512)android.util.Log.i("PodInput","frame receipt="+inputReceipt+" frames="+idleFramePasses+" active="+(active?1:0)+" epoch_ms="+System.currentTimeMillis());}
             if (host != 0 && active) {
@@ -150,8 +170,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                     if (!enabled) accessibility.clear();
                 }
                 boolean trace = traceFrames();
-                boolean inputFree = activeTouchCount == 0 && lastFrameTouchGeneration == touchGeneration;
-                lastFrameTouchGeneration = touchGeneration;
+                boolean inputFree = (!rasterContact||rasterPager.coldDrag()) && activeTouchCount == 0;
                 android.view.Display display = getDisplay();
                 float refreshHz = display == null ? 60f : Math.max(1f, display.getRefreshRate());
                 long idleDeadline = inputFree ? frameTime + (long)(1_000_000_000d / refreshHz) : 0;
@@ -159,8 +178,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 // A normal Handler message runs after this Choreographer's
                 // traversal, including the TextureView/HWUI submission.
                 if(inputFree && nativeNeedsPreparation(host)){
-                    preparationDeadline=idleDeadline;preparationGeneration=touchGeneration;
-                    if(!preparationPosted){preparationPosted=true;serviceHandler.post(prepareAfterTraversal);}
+                    postPreparation(idleDeadline);
                 }
                 if (oom) {
                     PodProcessMemoryBudget.recoverGuestMemory();
@@ -184,6 +202,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 long effectsDone = android.os.SystemClock.elapsedRealtimeNanos();
                 services.pumpNotifications();
                 long frameDone = android.os.SystemClock.elapsedRealtimeNanos();
+                frameHint.report(frameDone-frameBegan);
                 if (trace) {
                     android.util.Log.i("PodFramePerf", "callback vsyncNs=" + frameTime
                             + " intervalNs=" + (previousVsync == 0 ? 0 : frameTime - previousVsync)
@@ -236,6 +255,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             try {
                 JSONObject command = new JSONObject(effect);
                 if ("haptic".equals(command.optString("t"))) { if (foreground) performHapticFeedback(6); }
+                else if ("render.rasterPager".equals(command.optString("t"))) { if(foreground){rasterPager.configure(command);if(command.has("current")||!rasterPager.configured())rasterRing.configure(command);} }
                 else if ("render.warmTextures".equals(command.optString("t"))) {
                     org.json.JSONArray list=command.getJSONArray("handles");
                     if(foreground&&list.length()<=10){
@@ -299,6 +319,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if(jobContinuation!=null)serviceHandler.removeCallbacks(jobContinuation);
         queuedJobTurn=null;jobContinuation=null;effectsPending=false;
         if(hangWatchdog!=null){hangWatchdog.close();hangWatchdog=null;}
+        if(rasterPager!=null)rasterPager.reset();
+        if(rasterRing!=null){rasterRing.disable();services.layerInput.buffers.clear();}
+        if(frameHint!=null)frameHint.close();
         host = handle;activeTouchCount=0;previousFrameOom=false;
         if(handle!=0)services.attachBenchmark(this);
         renderCheckpoint.reset();
@@ -532,6 +555,51 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_YES);
         long servicesBegan = PodStartupTrace.now();
         services = new PodServices(context, this::receiveServiceEvent);
+        frameHint=new PodFrameHint(context);
+        rasterRing=new PodRasterRing(this,services.layerInput.buffers);
+        rasterPager=new PodRasterPager(new PodRasterPager.Host(){
+            public void configure(int current,int previous,int next,int width){if(host!=0)nativeConfigureSlide(host,current,previous,next,width);}
+            public void arm(){
+                if(host!=0&&!rasterRing.enabled()){
+                    android.view.Display display=getDisplay();
+                    long period=(long)(1_000_000_000d/(display==null?60d:Math.max(1d,display.getRefreshRate())));
+                    nativeArmSlide(host,true,period);
+                }
+            }
+            public boolean begin(){
+                if(rasterRing.enabled())return true;
+                boolean ready=host!=0&&nativeBeginSlide(host);
+                if(traceFrames())android.util.Log.i("PodFramePerf","rasterSlide begin="+ready);
+                return ready;
+            }
+            public boolean hasNativePreview(){return rasterRing.enabled();}
+            public void move(int dx){touchGeneration++;services.layerInput.touch(true);if(rasterRing.enabled())rasterRing.move(dx,pointerDownTime);else nativeMoveSlide(host,dx);}
+            public void finish(boolean committing){if(!committing||!rasterRing.enabled())end();}
+            public void end(){if(rasterRing.enabled())rasterRing.cancelMove();else nativeEndSlide(host);requestFrame();}
+            public boolean raw(MotionEvent e){return dispatchGuestTouch(e);}
+            public void contact(boolean active){
+                rasterContact=active;touchGeneration++;services.layerInput.touch(active);
+                if(!active&&host!=0)nativeArmSlide(host,false,0);
+            }
+            public void result(int owner,int direction,boolean held,float y){
+                if(host==0)return;
+                if(!held){
+                    final long input=pointerDownTime;
+                    final HostLifetime lifetime=hostLifetime;
+                    rasterRing.turn(direction,input,composited->{
+                        if(!ownsHost(lifetime))return;
+                        nativePostPageTurn(host,owner,direction,composited,input);
+                        requestFrame();
+                    });
+                    return;
+                }
+                try{JSONObject value=new JSONObject().put("t","render.slideResult").put("owner",owner)
+                    .put("direction",direction).put("held",held).put("y",y);
+                    nativePostEvent(host,value.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                }catch(org.json.JSONException ignored){}
+                requestFrame();
+            }
+        },serviceHandler,android.view.ViewConfiguration.get(context).getScaledTouchSlop());
         services.attachByteBridge(new PodServices.ByteBridge(){
             public byte[] take(int id){return host==0?null:nativeTakeBytes(host,id);}
             public int put(byte[] bytes){return host==0?0:nativePutBytes(host,bytes);}
@@ -765,6 +833,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         requests.clear();
         network.shutdownNow();
         boot.shutdown();
+        rasterRing.close();
         services.close();
         serviceResultTrace.clear();
         super.onDetachedFromWindow();
@@ -780,6 +849,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             pumpServicesWhileSuspended();
     }
 
+    private long pointerDownTime;
     private int tracedInputs, tracedMoves;
     private int inputReceipt, inputMoves, inputLogs, inputFrameLogs, inputFrameReceipt;
     private final PodTouchReleasePolicy touchReleasePolicy=new PodTouchReleasePolicy();
@@ -798,6 +868,16 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 + " epochMs=" + System.currentTimeMillis() + " moves=" + tracedMoves);
         }
         if (host == 0) return false;
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN){pointerDownTime=event.getDownTime();setWarmInput(rasterPager.configured());}
+        else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)setWarmInput(false);
+        if(rasterPager.take(event)){
+            if(event.getActionMasked()==MotionEvent.ACTION_DOWN)requestUnbufferedDispatch(event);
+            return true;
+        }
+        return dispatchGuestTouch(event);
+    }
+    private boolean dispatchGuestTouch(MotionEvent event) {
         services.videoPagerInput(event);
         if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
             nativePostEvent(host, "{\"t\":\"touchCancel\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
@@ -817,7 +897,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         // only DOWN/UP. Keep the actual endpoint; the queue preserves both edges.
         if(terminalMove)nativeInput(host,ids,xy,count,0);
         if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL)count=0;
-        if((activeTouchCount==0)!=(count==0))services.layerInput.touch(count!=0);
+        services.layerInput.touch(count!=0);
         touchGeneration++;activeTouchCount=count;nativeInput(host, ids, xy, count, 0);requestFrame();
         return true;
     }
@@ -944,7 +1024,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if (whole != 0 && host != 0) {nativeInput(host, new int[0], new float[0], 0, whole);requestFrame();}
     }
 
-    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
+    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(!focused&&rasterPager!=null){rasterPager.cancel();setWarmInput(false);}updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
 
     public void setLifecycle(int state) {
         if(state!=0)touchReleasePolicy.reset();
@@ -957,7 +1037,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if(state!=0)companionSettingsRequested=false;
         if(state!=0 && companionSettings!=null) {companionSettings.close();companionSettings=null;}
         services.syncForeground(state==0);
-        if(state!=0)services.layerInput.touch(false);
+        if(state!=0){setWarmInput(false);rasterPager.cancel();services.layerInput.touch(false);}
         active = state != 2;
         updateDisplayPriority(state==0&&warmedDisplay&&hasWindowFocus());
         if (host != 0) nativeLifecycle(host, state);
@@ -1030,6 +1110,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native boolean nativeRendererReady(long host);
     private static native void nativeResize(long host, Surface surface, int width, int height);
     private static native void nativeDetachSurface(long host);
+    private static native void nativeConfigureSlide(long host,int current,int previous,int next,int width);
+    private static native void nativePostPageTurn(long host,int owner,int direction,boolean composited,long input);
+    private static native void nativeSetWarmInput(long host,boolean active);
+    private static native void nativeArmSlide(long host,boolean active,long periodNanos);
+    private static native boolean nativeBeginSlide(long host);
+    private static native void nativeMoveSlide(long host,int dx);
+    private static native void nativeEndSlide(long host);
     private static native void nativeInput(long host, int[] ids, float[] xy, int count, int rotaryMilliDegrees);
     private static native int nativePumpServices(long host);
     private static native int nativePumpServiceResults(long host);

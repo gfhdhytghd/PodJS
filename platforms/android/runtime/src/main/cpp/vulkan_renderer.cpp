@@ -1349,11 +1349,13 @@ bool VulkanRenderer::submitRgba(const uint8_t* pixels, size_t byteLength,
 
 // Transfer bounded speculative images on the render lane without acquiring a
 // swapchain image or presenting. Same-queue ordering makes a later draw safe.
-bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int32_t>& handles) {
+bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int32_t>& handles,
+    const std::atomic<bool>& input,bool& interrupted,std::vector<int32_t>& ready) {
   warmKeys_.clear();
-  if(!valid_ || handles.empty() || handles.size()>10)return false;
+  if(!valid_ || handles.size()>10)return false;
   std::vector<GpuImage> images;
   for(const int32_t handle:handles){
+    if(input.load()){interrupted=true;return false;}
     PodTextureView view{};
     if(source.texture(handle,&view)!=0 || view.width>512 || view.height>512)continue;
     GpuImage image{};
@@ -1362,11 +1364,21 @@ bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int
     const auto key=imageKey(image);
     warmKeys_.insert(key);
     auto known=textureCache_.find(key);
-    if(known!=textureCache_.end()&&known->second.ready&&known->second.revision==view.revision)continue;
+    if(known!=textureCache_.end()&&known->second.ready&&known->second.revision==view.revision){
+      ready.push_back(handle);continue;
+    }
     std::string error;
     if(decodeCache_.get(source,handle,&image,&error))images.push_back(std::move(image));
   }
   if(images.empty())return true;
+  // A speculative transfer must yield its queue slot to an incoming touch.
+  // Once signalled the ordinary fence path releases the slot's resources.
+  while(frame().pending){
+    if(input.load()){interrupted=true;return false;}
+    const auto status=vkWaitForFences(device_,1,&frame().fence,VK_TRUE,1000000);
+    if(status!=VK_TIMEOUT)break;
+  }
+  if(input.load()){interrupted=true;return false;}
   if(!waitForFrameFence())return false;
   const auto slotIndex=frameIndex_;
   OnExit cleanup{[&]{abortFrame(slotIndex);}};
@@ -1388,12 +1400,13 @@ bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int
   POD_VK(vkQueueSubmit(queue_,1,&submit,slot.fence));
   slot.pending=true;
   for(const auto& upload:uploads)textureCache_.at(upload.key).ready=true;
+  for(const auto& image:images)ready.push_back(image.slot);
   frameIndex_=(frameIndex_+1)%kFramesInFlight;
   return true;
 }
 
 bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
-                                    const PodDrawList& list) {
+                                    const PodDrawList& list, bool slide) {
   if (!valid_ || list.content_hash == lastHash_) return false;
   lastSubmitPerf_ = {};
   if (!waitForFrameFence())
@@ -1474,10 +1487,23 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   recordImageUploads(command, pendingUploads);
 
   VkClearValue clear{};
-  clear.color.float32[0] = 0.0f;
-  clear.color.float32[1] = 0.0f;
-  clear.color.float32[2] = 0.0f;
-  clear.color.float32[3] = 0.0f;
+  size_t firstVisible = 0;
+  if (slide) {
+    // A fully opaque, unclipped background overwrites every older pixel.
+    // Use the tile clear as that draw, leaving later clipped chrome intact.
+    for (size_t i = decodedFrame.primitives.size(); i > 0; --i) {
+      const auto& p = decodedFrame.primitives[i - 1];
+      if (p.type != GpuPrimitiveType::Rect || p.roundedClipCount ||
+          p.vertex[0].color >> 24 != 255 || p.clip.x0 > 0 || p.clip.y0 > 0 ||
+          p.clip.x1 < static_cast<int32_t>(rasterWidth_) ||
+          p.clip.y1 < static_cast<int32_t>(rasterHeight_)) continue;
+      const uint32_t color = p.vertex[0].color;
+      for (int channel = 0; channel < 4; ++channel)
+        clear.color.float32[channel] = ((color >> (channel * 8)) & 255) / 255.0f;
+      firstVisible = i;
+      break;
+    }
+  }
   VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
   render.renderPass = renderPass_;
   render.framebuffer = frame().framebuffer;
@@ -1493,7 +1519,8 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   viewport.maxDepth = 1.0f;
   vkCmdSetViewport(command, 0, 1, &viewport);
 
-  for (const auto &primitive : decodedFrame.primitives) {
+  for (size_t i = firstVisible; i < decodedFrame.primitives.size(); ++i) {
+    const auto& primitive = decodedFrame.primitives[i];
     const int32_t x0 = std::clamp(primitive.clip.x0, 0,
                                   static_cast<int32_t>(rasterWidth_));
     const int32_t y0 = std::clamp(primitive.clip.y0, 0,

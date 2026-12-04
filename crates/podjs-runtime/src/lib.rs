@@ -598,6 +598,7 @@ fn mount_pod(
             let requested=bridge.clone();
             ns.set("requestFramePreparation",Function::new(ctx.clone(),move |value:bool|
                 requested.borrow_mut().frame_preparation_requested=value)?)?;
+            ns.set("nativeRasterPager",true)?;
             let warmed=bridge.clone();
             ns.set("textureWarmed",Function::new(ctx.clone(),move |handle:i32|warmed.borrow().warmed_textures.contains(&handle))?)?;
             ns.set("frameIdleRemainingMs",Function::new(ctx.clone(),move ||->f64 {
@@ -1780,11 +1781,11 @@ pub extern "C" fn pod_runtime_frame(runtime: *mut PodRuntime, input: *const PodI
 /// Record immutable texture handles after Vulkan has submitted their transfer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pod_runtime_record_warmed_textures(runtime:*mut PodRuntime,handles:*const i32,count:usize){
-    if handles.is_null() || count>10 {return;}
+    if count>10 || (count!=0 && handles.is_null()) {return;}
     if let Ok(runtime)=runtime_mut(runtime) {
         let mut state=runtime.bridge.borrow_mut();
         state.warmed_textures.clear();
-        state.warmed_textures.extend_from_slice(unsafe{std::slice::from_raw_parts(handles,count)});
+        if count!=0 {state.warmed_textures.extend_from_slice(unsafe{std::slice::from_raw_parts(handles,count)}); }
     }
 }
 

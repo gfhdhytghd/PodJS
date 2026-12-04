@@ -1,3 +1,4 @@
+import {__onHostEvent} from "./watch.ts";
 import {onFrame} from "@pocketjs/framework/lifecycle";
 import {traceServiceWork} from "./service-trace.ts";
 import {requestFramePreparation,cancelFramePreparation,framePreparationAvailable,yieldIdleFrame,yieldWorkTurn} from "./text-layout.ts";
@@ -336,14 +337,16 @@ export function systemTextResourceStatus():SystemTextResourceStatus {
   entries:Object.freeze(current)});
 }
 
-export interface RasterTextLayer {handle:number;width:number;height:number;label:string}
+export interface RasterTextLayer {bufferId?:number;handle:number;width:number;height:number;label:string}
 export interface RasterLayerLayout {
+ pagerBackground?:number;
  widthPx:number;heightPx:number;lines:(SystemTextLineOptions & {x:number;y:number})[];
 }
 
 /** Desired immutable layouts share a bounded GPU warm set across owners. */
+let nextRasterBuffer=1;
 const rasterWarmOwners=new Map<object,number[]>();
-export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],layout:(page:T)=>RasterLayerLayout|undefined){
+export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],layout:(page:T)=>RasterLayerLayout|undefined,compositor?:()=>boolean){
  const cache=new Map<T,RasterTextLayer|null>();
  const failed=new Set<T>();
  const waiting=new Map<T,number>();
@@ -363,6 +366,13 @@ export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],
  });
  const [revision,publish]=createSignal(0);
  let desired:readonly T[]=[],closed=false;
+ const bufferIds=new WeakMap<T,number>();
+ function keyFor(page:T){
+  if(!compositor?.())return;
+  let key=bufferIds.get(page);
+  if(key===undefined){key=nextRasterBuffer++;bufferIds.set(page,key);}
+  return key;
+ }
  const running=new Set<T>();
  const waits=new Set<ReturnType<typeof yieldIdleFrame>>();
  const capacity=gpu?.textureWarmed?2:1;
@@ -392,7 +402,7 @@ export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],
   try{
    const geometry=traceServiceWork("text.layerGeometry",()=>layout(page));
    if(!geometry)return;
-   const result=await textRaster.layer(geometry.widthPx,geometry.heightPx,geometry.lines).result;
+   const result=await textRaster.layer(geometry.widthPx,geometry.heightPx,geometry.lines,geometry.pagerBackground,geometry.pagerBackground===undefined?undefined:keyFor(page)).result;
    path=result.path;
    while(!closed&&desired.includes(page)&&!framePreparationAvailable()){
     const wait=yieldIdleFrame();waits.add(wait);
@@ -403,7 +413,7 @@ export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],
     take:()=>{path=undefined;},unavailable:()=>{path=result.path;}
    },result.psm??3));
    if(handle!==null&&handle>=0){
-    cache.set(page,{handle,width:result.width,height:result.height,label:geometry.lines.map(line=>line.text).join("\n")});
+    cache.set(page,{handle,bufferId:result.bufferId,width:result.width,height:result.height,label:geometry.lines.map(line=>line.text).join("\n")});
     if(gpu?.textureWarmed){waiting.set(page,Date.now()+400);setPendingWarm(true);}
     hint();publish(v=>v+1);
    }
@@ -432,10 +442,51 @@ export function createRasterTextLayers<T extends object>(pages:()=>readonly T[],
  });
  return {
   get(page:T){revision();return waiting.has(page)?undefined:cache.get(page)??undefined;},
+  bufferId(page:T){return keyFor(page);},
+  registered(page:T){revision();return cache.get(page)??undefined;},
+  useRegistered(page:T){
+   if(cache.get(page)&&waiting.delete(page)){setPendingWarm(waiting.size>0);publish(v=>v+1);}
+  },
   preparing(page:T){revision();return targets().includes(page)&&!failed.has(page)&&(!cache.get(page)||waiting.has(page));},
  };
 }
 
+/** The native host can present the neighboring texture without a scene image. */
+export function hasNativeRasterPager():boolean {
+ return (globalThis as {pod?:{nativeRasterPager?:boolean}}).pod?.nativeRasterPager===true;
+}
+
+let nextPagerOwner=1;
+export interface RasterPagerRegion {
+ ring?:{acknowledgedInput?:number;settled?:boolean;scope:number;center:number;buffers:readonly number[];x:number};
+ current?:RasterTextLayer; previous?:RasterTextLayer; next?:RasterTextLayer;
+ width:number;scale:number;left:number;right:number;top:number;bottom:number;y:number;canHold?:boolean;tapZones?:readonly [number,number,number,number];
+}
+/** The Android host shifts pinned draw commands, preserving surrounding chrome.
+ * Other hosts continue to use the ordinary gesture recognizer. */
+export function createRasterPager(region:()=>RasterPagerRegion|undefined,turn:(direction:1|-1,composited?:boolean,input?:number)=>void,hold?: (y:number)=>void){
+ const pod=(globalThis as {pod?:{emit?:(s:string)=>void}}).pod;
+ if(!pod?.emit)return;
+ const owner=nextPagerOwner++;
+ let enabled=false,last="";
+ const disable=()=>{
+  if(enabled)pod.emit!(JSON.stringify({t:"render.rasterPager",owner}));
+  enabled=false;last="";
+ };
+ createEffect(()=>{
+  const r=region();
+  if(!r){disable();return;}
+  const message=JSON.stringify({t:"render.rasterPager",owner,ring:r.ring,current:r.current?.handle??-1,previous:r.previous?.handle??-1,next:r.next?.handle??-1,
+   width:r.width,scale:r.scale,left:r.left,right:r.right,top:r.top,bottom:r.bottom,y:r.y,tapZones:r.tapZones,hold:!!hold&&r.canHold!==false});
+  if(message!==last){last=message;enabled=true;pod.emit!(message);}
+ });
+ const stop=__onHostEvent(e=>{
+  if(e.t!=="render.slideResult"||e.owner!==owner||!enabled)return;
+  if(e.held===true && typeof e.y==="number")hold?.(e.y);
+  else if(e.direction===1||e.direction===-1)turn(e.direction,e.composited===true,typeof e.input==="number"?e.input:0);
+ });
+ onCleanup(()=>{stop();disable();});
+}
 export function RasterTextLayerImage(props:{layer:RasterTextLayer;scale:number;translateX?:number;visible?:boolean;hiddenFromAccessibility?:boolean}){
  const node=createElement("image");setProp(node,"class","absolute left-[0] top-[0]");
  if(!props.hiddenFromAccessibility)setProp(node,"accessibilityRole","text");

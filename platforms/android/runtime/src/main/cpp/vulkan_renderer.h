@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "gpu_draw_list.h"
+#include <atomic>
 #include "renderer_diagnostics.h"
 
 class VulkanRenderer {
@@ -32,7 +33,7 @@ class VulkanRenderer {
   size_t rasterBytes() const { return size_t{rasterWidth_} * rasterHeight_ * 4; }
   bool drain();
   void trimMemory();
-  bool warmTextures(GpuResourceSource, const std::vector<int32_t>&);
+  bool warmTextures(GpuResourceSource, const std::vector<int32_t>&, const std::atomic<bool>& input, bool& interrupted, std::vector<int32_t>& ready);
   // Presentation can be discarded while paused even when guest words are unchanged.
   void invalidateContent() { lastHash_ = 0; }
   void replaceWindow(ANativeWindow* window, uint32_t width, uint32_t height);
@@ -41,7 +42,7 @@ class VulkanRenderer {
   bool submitRgba(const uint8_t* pixels, size_t byteLength, uint64_t contentHash);
 
   // Canonical path: decode and rasterize the DrawList directly on the GPU.
-  bool submitDrawList(GpuResourceSource runtime, const PodDrawList& list);
+  bool submitDrawList(GpuResourceSource runtime, const PodDrawList& list, bool slide = false);
 
   struct SubmitPerf {
     double decodeMs{};

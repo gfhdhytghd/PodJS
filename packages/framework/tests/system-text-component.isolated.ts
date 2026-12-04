@@ -9,6 +9,10 @@ mock.module('@pocketjs/framework/renderer',()=>({
 }));
 const images:[number,number][]=[],freed:number[]=[],files:string[]=[];
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({setImage:(id:number,handle:number)=>images.push([id,handle]),freeTexture:(id:number)=>freed.push(id)})}));
+const hostEvents=new Set<(event:Record<string,unknown>)=>void>();
+mock.module('../src/watch.ts',()=>({__onHostEvent:(callback:(event:Record<string,unknown>)=>void)=>{
+ hostEvents.add(callback);return ()=>hostEvents.delete(callback);
+}}));
 const layers:{resolve:(value:any)=>void}[]=[];
 const requests:{options:any;resolve:(value:any)=>void}[]=[];let texture=700;
 mock.module('../src/services.ts',()=>({
@@ -16,7 +20,7 @@ mock.module('../src/services.ts',()=>({
  fileChunks:{remove:async(path:string)=>{files.push(path);}},base64ToBytes:()=>{throw Error('file upload must avoid pixel bytes');},
  hasTextureFileUpload:()=>true,uploadTextureFile:()=>texture++
 }));
-const {SystemTextLine,createRasterTextLayers,createSystemTextCache,prefetchSystemTextLines,systemTextResourceCounts,systemTextMemoryStats}=await import('../src/text.tsx');
+const {SystemTextLine,createRasterPager,createRasterTextLayers,createSystemTextCache,prefetchSystemTextLines,systemTextResourceCounts,systemTextMemoryStats}=await import('../src/text.tsx');
 const settle=async()=>{for(let i=0;i<16;i++)await Promise.resolve();};
 test('fixed text scene preserves clipping, fallback, carets, raster identity and final ownership',async()=>{
  let dispose!:()=>void,root!:Node;const caretEvents:any[]=[];
@@ -157,4 +161,18 @@ test('a page layer releases a late file and frees its visible texture on evictio
  expect(freed.filter(handle=>handle===ready.handle)).toHaveLength(1);
  stop();
  expect(freed.filter(handle=>handle===ready.handle)).toHaveLength(1);
+});
+
+test('retained pager handles one owned release and ignores disabled or disposed contacts',()=>{
+ const previous=(globalThis as any).pod,messages:Record<string,unknown>[]=[],turns:number[]=[];
+ (globalThis as any).pod={emit:(message:string)=>messages.push(JSON.parse(message))};
+ let dispose!:()=>void;
+ try{
+  const [active,setActive]=createSignal(true);
+  createRoot(stop=>{dispose=stop;createRasterPager(()=>active()?{width:100,scale:2,left:20,right:80,top:0,bottom:80,y:0}:undefined,d=>turns.push(d));});
+  const owner=messages[0]!.owner;
+  const send=(id:unknown)=>{for(const callback of hostEvents)callback({t:'render.slideResult',owner:id,direction:1});};
+  send(-1);send(owner);setActive(false);send(owner);dispose();send(owner);
+  expect(turns).toEqual([1]);expect(messages.at(-1)).toEqual({t:'render.rasterPager',owner});
+ }finally{(globalThis as any).pod=previous;}
 });

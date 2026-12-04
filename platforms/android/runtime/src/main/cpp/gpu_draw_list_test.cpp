@@ -11,6 +11,7 @@ static uint64_t revision = 3;
 static bool truncated = false;
 static uint8_t linearSampling = 0;
 static bool textureAvailable = true;
+static const PodTextureView *textureOverride = nullptr;
 static bool runtimeFont=false;
 static uint32_t mockCellW=1,mockCellH=1,mockGlyphCount=2;
 static uint64_t mockEpoch=77;
@@ -21,6 +22,7 @@ extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
   static const uint8_t pal[1024] = {0, 0, 255, 255, 0, 255, 0, 128};
   if (handle != 0x10007 || !textureAvailable)
     return 1;
+  if (textureOverride) { *out = *textureOverride; return 0; }
   *out = {handle, revision, px,  truncated ? 1u : 2u, 2,
           1,      5,        pal, sizeof(pal),         linearSampling};
   return 0;
@@ -53,6 +55,32 @@ int main() {
   std::string error;
   GpuFrame frame;
   GpuDecodeCache cache;
+  // Compare every palette entry, a zero run and a partial final group.
+  // Both the index buffer and palette can start on unaligned addresses.
+  {
+    constexpr size_t count = 531;
+    std::vector<uint8_t> indices(count + 1), palette(1025);
+    for (size_t i = 0; i < 256; ++i) {
+      indices[17+i] = static_cast<uint8_t>(i);
+      for (size_t c = 0; c < 4; ++c) palette[1+i*4+c] = uint8_t(i * 17 + c);
+    }
+    indices[count] = 253;
+    PodTextureView view{0x10007, 20, indices.data()+1, count, count, 1, 5,
+                        palette.data()+1, 1024, 0};
+    textureOverride = &view;
+    for (bool transparentZero : {false, true}) {
+      if (transparentZero) std::fill_n(palette.data()+1, 4, 0);
+      ++view.revision;
+      GpuDecodeCache fresh;
+      GpuImage image;
+      assert(fresh.get(runtime, 0x10007, &image, &error));
+      for (size_t i = 0; i < count; ++i)
+        for (size_t c = 0; c < 4; ++c)
+          assert((*image.rgba)[i*4+c] == palette[1+indices[1+i]*4+c]);
+    }
+    textureOverride = nullptr;
+  }
+
   auto decode = [&](const std::vector<uint32_t> &words, uint32_t scale = 2) {
     return decodeGpuDrawList(runtime, {words.data(), words.size(), 0, 0, 0},
                              scale, &frame, &cache, &error);

@@ -71,6 +71,8 @@ impl CommittedDraw {
     }
 }
 
+mod raster_slide;
+
 pub struct PodRenderSnapshot {
     _texture_memory:Vec<std::sync::Arc<memory_budget::Lease>>,
     resources: RenderResources,

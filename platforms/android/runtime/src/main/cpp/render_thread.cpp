@@ -3,6 +3,7 @@
 #include <sys/resource.h>
 #include "render_thread.h"
 #include <android/log.h>
+#include <android/trace.h>
 #include <chrono>
 
 namespace {
@@ -66,7 +67,7 @@ void RenderThread::control(std::function<void()> fn, bool cancelPending) {
   std::unique_ptr<Frame> discarded;
   {
     std::lock_guard lock(mutex_);
-    accepting_=false;
+    accepting_=false;preparedSlide_.reset();slide_.reset();slidePending_=false;
     warmSnapshot_.reset();warmHandles_.clear();
     if(cancelPending) { discarded=std::move(pending_); acceptedHash_=0; }
     command_=[this, ack, fn=std::move(fn)] {
@@ -109,7 +110,7 @@ bool RenderThread::handoff(Snapshot snapshot,uint64_t sequence) {
   std::unique_ptr<Frame> discarded;
   {
     std::lock_guard lock(mutex_);
-    if(!accepting_) return false;
+    if(!accepting_||slide_) return false;
     latestSequence_=sequence;
     if(pending_) ++replaced_;
     discarded=std::move(pending_);
@@ -121,6 +122,41 @@ bool RenderThread::handoff(Snapshot snapshot,uint64_t sequence) {
   discarded.reset();
   wake_.notify_one();
   return true;
+}
+void RenderThread::prepareSlide(Snapshot snapshot,int current,int previous,int next,int width) {
+  std::shared_ptr<Slide> prepared;
+  if(snapshot && valid() && current>=0 && (previous>=0||next>=0)){
+    prepared=std::make_shared<Slide>();
+    prepared->commands=pod_raster_slide_create(snapshot.get(),current,previous,next,width);
+    if(prepared->commands)prepared->snapshot=std::move(snapshot);else prepared.reset();
+  }
+  std::lock_guard lock(mutex_);preparedSlide_=std::move(prepared);
+}
+void RenderThread::armSlide(bool active,int64_t periodNs,int64_t vsyncNs) {
+  {
+    std::lock_guard lock(mutex_);
+    slidePeriodNs_=periodNs>=2'000'000 && periodNs<=100'000'000 ? periodNs : 0;
+    slideVsyncNs_=vsyncNs>0 ? vsyncNs : nowNs();
+  }
+  if(active)wake_.notify_one();
+}
+bool RenderThread::beginSlide() {
+  std::lock_guard lock(mutex_);
+  if(!accepting_||!preparedSlide_)return false;
+  pending_.reset();slide_=preparedSlide_;slidePending_=false;slideNextNs_=0;acceptedHash_=0;
+  return true;
+}
+void RenderThread::moveSlide(int dx) {
+  {std::lock_guard lock(mutex_);if(!slide_)return;slideX_=dx;slidePending_=true;}
+  wake_.notify_one();
+}
+void RenderThread::endSlide() {
+  {std::lock_guard lock(mutex_);slide_.reset();slidePending_=false;acceptedHash_=0;}
+  wake_.notify_one();
+}
+void RenderThread::setWarmInput(bool active) {
+  {std::lock_guard lock(mutex_);warmInput_=active;}
+  wake_.notify_one();
 }
 void RenderThread::warmTextures(Snapshot snapshot,std::vector<int32_t> handles) {
   if(!snapshot || handles.size()>10)return;
@@ -137,6 +173,7 @@ RenderThread::Poll RenderThread::poll(uint64_t sequence) {
   latestSequence_=sequence;
   Poll out{completed_,replaced_,sequence>=lastCompleted_ && lastCompleted_ ? sequence-lastCompleted_ : 0};
   out.preparedTextures.swap(completedWarm_);
+  out.warmedChanged=warmedChanged_;warmedChanged_=false;
   completed_.count=0; replaced_=0;
   return out;
 }
@@ -155,11 +192,28 @@ void RenderThread::run() {
     std::function<void()> command;
     std::unique_ptr<Frame> frame;
     Snapshot warm;std::vector<int32_t> handles;
+    std::shared_ptr<Slide> slide;int dx=0;
     {
       std::unique_lock lock(mutex_);
-      wake_.wait(lock,[this]{return stopping_||command_||pending_||warmSnapshot_;});
+      wake_.wait(lock,[this]{return stopping_||command_||pending_||slidePending_||(!slide_&&!warmInput_&&warmSnapshot_);});
       if(stopping_) return;
       if(command_) command=std::move(command_);
+      else if(slidePending_){
+        // The first MOVE is immediately eligible. Later coordinates replace
+        // each other in the same hardware VSYNC interval, even when the UI
+        // thread is occupied between ACTION_MOVE events.
+        const auto now=nowNs();
+        if(now<slideNextNs_){
+          wake_.wait_for(lock,std::chrono::nanoseconds(slideNextNs_-now),
+              [this]{return stopping_||command_||!slidePending_;});
+          continue;
+        }
+        slide=slide_;dx=slideX_;slidePending_=false;
+        if(slidePeriodNs_){
+          const auto elapsed=now>=slideVsyncNs_?now-slideVsyncNs_:0;
+          slideNextNs_=now+slidePeriodNs_-elapsed%slidePeriodNs_;
+        }
+      }
       else if(pending_)frame=std::move(pending_);
       else{warm=std::move(warmSnapshot_);handles=std::move(warmHandles_);}
     }
@@ -168,10 +222,25 @@ void RenderThread::run() {
       std::lock_guard lock(mutex_);health_.progress(nowNs(),bool(pending_)||bool(command_));
       continue;
     }
+    if(slide){
+      const bool tracing=ATrace_isEnabled();
+      if(tracing)ATrace_beginSection("PodJS.rasterSlide.submit");
+      PodDrawList list{};
+      if(pod_raster_slide_update(slide->commands,dx,&list)==0 && renderer_->needsRedraw(list.content_hash))
+        renderer_->submitDrawList(GpuResourceSource(slide->snapshot.get()),list,true);
+      if(tracing)ATrace_endSection();
+      continue;
+    }
     if(warm){
-      if(renderer_->warmTextures(GpuResourceSource(warm.get()),handles)){
-        std::lock_guard lock(mutex_);
-        completedWarm_=std::move(handles);
+      bool interrupted=false;
+      std::vector<int32_t> ready;
+      const bool submitted=renderer_->warmTextures(GpuResourceSource(warm.get()),handles,warmInput_,interrupted,ready);
+      std::lock_guard lock(mutex_);
+      if(interrupted && accepting_ && !warmSnapshot_){
+        warmSnapshot_=std::move(warm);
+        warmHandles_=std::move(handles);
+      }else if(submitted){
+        completedWarm_=std::move(ready);warmedChanged_=true;
       }
       continue;
     }

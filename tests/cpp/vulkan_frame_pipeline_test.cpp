@@ -775,6 +775,15 @@ extern "C" int32_t pod_render_snapshot_glyph(PodRenderSnapshot* s,uint32_t slot,
 extern "C" int32_t pod_render_snapshot_rgba(const PodRenderSnapshot*,uint32_t,uint8_t* out,size_t n) {
   assert(std::this_thread::get_id()!=hostLane);++fallbackCalls;std::fill(out,out+n,42);return 0;
 }
+// These host tests exercise Vulkan ownership. The Rust raster-slide tests
+// independently compare the transformed draw commands with the source scene.
+extern "C" PodRasterSlide* pod_raster_slide_create(const PodRenderSnapshot*,int32_t,int32_t,int32_t,int32_t) {
+  assert(false && "unexpected slide in Vulkan ownership test");return nullptr;
+}
+extern "C" void pod_raster_slide_destroy(PodRasterSlide* slide) {assert(!slide);}
+extern "C" int32_t pod_raster_slide_update(PodRasterSlide*,int32_t,PodDrawList*) {
+  assert(false && "unexpected slide in Vulkan ownership test");return 1;
+}
 static RenderThread::Snapshot pinned(const std::vector<uint32_t>& words,uint64_t hash) {
   ++snapshotPins;return RenderThread::Snapshot(new PodRenderSnapshot{words,hash,textureRevision});
 }
@@ -839,7 +848,7 @@ static void twoPendingFramesKeepBuffersAndTexturesAlive() {
     assert(alive.liveTextures >= 1 && alive.liveTextureBytes >= 8);
     assert(alive.stagingCapacityBytes > 0 && alive.stagingAllocatedBytes >= alive.stagingCapacityBytes);
     assert(alive.clipAllocatedBytes > 0 && alive.rasterAllocatedBytes > 0);
-    assert(alive.cpuImageBytes == 8); // Two slot refs + decoder refer to one CPU buffer.
+    assert(alive.cpuImageBytes == 8); // The first upload and decoder share one buffer.
     assert(waits.size() == waitStart); // Sampling did not wait for/collect a fence.
     verifyPending(); // Frame 1's clip and upload data are unchanged by frame 2.
 
@@ -853,7 +862,9 @@ static void twoPendingFramesKeepBuffersAndTexturesAlive() {
     assert(imageMemory.count(oldTexture));
     auto retired = renderer.memoryStats();
     assert(retired.retiredTextures == 1 && retired.retiredTextureBytes == 8);
-    assert(retired.cpuImageBytes == 16); // Old in-flight revision plus current.
+    // Frame 2 uses the resident GPU texture. Only the current revision
+    // retains decoded CPU pixels after frame 1 has retired.
+    assert(retired.cpuImageBytes == 8);
 
     assert(waits.size() == waitStart + 1 && waits.back() == first.fence);
     assert(submissions.back().command == first.command);
@@ -1145,7 +1156,27 @@ static void budgetedRendererReleasesUnusedTexturesAndLargeStagingAfterFence() {
   verifyPending();
 }
 
+static void activeInputDefersWarmTransfers() {
+  ANativeWindow window{};
+  RenderThread renderer(&window,32,32,32,32);
+  renderer.setWarmInput(true);
+  renderer.warmTextures(pinned(image,70),{0x10007,1});
+  gatePresent();
+  assert(renderer.handoff(pinned(image,71),71));
+  awaitPresent();
+  assert(!renderer.poll(71).warmedChanged);
+  releasePresent();
+  renderer.setWarmInput(false);
+  awaitPins(0);
+  auto polled=renderer.poll(72);
+  assert(polled.warmedChanged && polled.preparedTextures==std::vector<int32_t>{0x10007});
+  renderer.warmTextures(pinned(image,73),{});
+  awaitPins(0);
+  polled=renderer.poll(73);
+  assert(polled.warmedChanged && polled.preparedTextures.empty());
+}
 int main() {
+  activeInputDefersWarmTransfers();
   emptyReplacedAndDetachedSnapshotsRecover();
   unchangedSnapshotAfterPauseIsPresented();
   twoPendingFramesKeepBuffersAndTexturesAlive();

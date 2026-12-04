@@ -26,17 +26,38 @@ final class PodTextRasterServices {
         synchronized JSONObject snapshot() throws Exception {return new JSONObject().put("created",created).put("recycled",recycled).put("live",live).put("peak",peak).put("liveBytes",bytes).put("peakBytes",peakBytes);}
     }
     static final class InputGate {
-        private volatile boolean held;
+        final PodRasterRing.Buffers buffers=new PodRasterRing.Buffers();
+        private volatile long resumeAt;
         synchronized void touch(boolean active){
-            held=active;
+            // Input preempts the worker immediately. A stationary finger or a
+            // retained native pan need not stall shaping for the entire contact.
+            resumeAt=active?System.nanoTime()+4_000_000:0;
             if(!active)notifyAll();
         }
         void yieldToInput(CancellationSignal cancellation) throws InterruptedException {
-            if(!held)return;
-            synchronized(this){while(held){cancellation.throwIfCanceled();wait(25);}}
+            if(System.nanoTime()>=resumeAt)return;
+            synchronized(this){
+                for(long left;(left=resumeAt-System.nanoTime())>0;){
+                    cancellation.throwIfCanceled();wait(left/1_000_000,(int)(left%1_000_000));
+                }
+            }
         }
     }
     private static native byte[] packLayer(int[] pixels);
+    private static native byte[] indexBitmap(Bitmap bitmap,int[] representatives);
+    private static byte[] indexLayer(Bitmap bitmap) {
+        int[] samples=new int[256];
+        byte[] packed=indexBitmap(bitmap,samples);
+        if(packed==null)return null;
+        int width=bitmap.getWidth();
+        for(int alpha=0;alpha<256;alpha++){
+            int pos=samples[alpha];if(pos<0)continue;
+            int argb=bitmap.getPixel(pos%width,pos/width),at=alpha*4;
+            packed[at]=(byte)(argb>>16);packed[at+1]=(byte)(argb>>8);
+            packed[at+2]=(byte)argb;packed[at+3]=(byte)(argb>>24);
+        }
+        return packed;
+    }
     static JSONObject raster(Context context, JSONObject args, CancellationSignal cancellation) throws Exception {
         return raster(context,args,cancellation,null);
     }
@@ -101,6 +122,8 @@ final class PodTextRasterServices {
         try{bitmap=Bitmap.createBitmap(textureWidth,textureHeight,Bitmap.Config.ARGB_8888);memory.commit();}catch(RuntimeException|Error error){memory.close();throw error;}File output=null;
         long trackedBytes=stats==null?0:bitmap.getAllocationByteCount();if(stats!=null)stats.allocate(trackedBytes);
         try {
+            boolean traceLayer=layer&&android.util.Log.isLoggable("PodFramePerf",android.util.Log.DEBUG);
+            long started=traceLayer?System.nanoTime():0;
             Canvas canvas=new Canvas(bitmap);
             org.json.JSONArray carets=new org.json.JSONArray();
             if(layer){
@@ -118,16 +141,21 @@ final class PodTextRasterServices {
                     canvas.restore();
                 }
             }else drawLine(context,args,cancellation,cache,canvas,carets);
+            int bufferId=layer&&input!=null&&args.has("pagerBackground")
+                ?input.buffers.add(args.optInt("_pagerGeneration"),args.optInt("pagerKey"),bitmap,width,height,(int)args.optLong("pagerBackground")):0;
+            long drawn=traceLayer?System.nanoTime():0;
             File root=new File(PodTakeover.filesRoot(context),"text");if(!root.isDirectory()&&!root.mkdirs())throw new java.io.IOException("text directory unavailable");
             output=File.createTempFile("line-",".rgba",root);
             int pixelFormat=3;
             byte[] indexed=null;
             if(layer){
                 if(input!=null)input.yieldToInput(cancellation);
-                int[] argb=new int[textureWidth*textureHeight];
-                bitmap.getPixels(argb,0,textureWidth,0,0,textureWidth,textureHeight);
-                if(input!=null)input.yieldToInput(cancellation);
-                indexed=packLayer(argb);
+                indexed=indexLayer(bitmap);
+                if(android.util.Log.isLoggable("PodPaletteDiff",android.util.Log.DEBUG)&&indexed!=null){
+                    int[] argb=new int[textureWidth*textureHeight];
+                    bitmap.getPixels(argb,0,textureWidth,0,0,textureWidth,textureHeight);
+                    if(!java.util.Arrays.equals(indexed,packLayer(argb)))throw new IllegalStateException("palette differential failed");
+                }
             }
             if(indexed!=null){
                 if(input!=null)input.yieldToInput(cancellation);
@@ -151,7 +179,8 @@ final class PodTextRasterServices {
             }
             }
             cancellation.throwIfCanceled();
-            return new JSONObject().put("psm",pixelFormat).put("carets",carets).put("path","text/"+output.getName()).put("width",textureWidth).put("height",textureHeight).put("contentWidth",width).put("contentHeight",height);
+            if(traceLayer)android.util.Log.i("PodFramePerf","rasterWorker lines="+args.getJSONArray("layerLines").length()+" drawUs="+(drawn-started)/1000+" packWriteUs="+(System.nanoTime()-drawn)/1000);
+            return new JSONObject().put("bufferId",bufferId).put("psm",pixelFormat).put("carets",carets).put("path","text/"+output.getName()).put("width",textureWidth).put("height",textureHeight).put("contentWidth",width).put("contentHeight",height);
         }catch(Exception error){if(output!=null)output.delete();throw error;}finally{bitmap.recycle();memory.close();if(stats!=null)stats.recycle(trackedBytes);}
     }
     static void discard(Context context,Object value){

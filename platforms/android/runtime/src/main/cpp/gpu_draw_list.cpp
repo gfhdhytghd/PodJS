@@ -90,6 +90,27 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
     out->rgba = std::move(pixels);
     return true;
   }
+  if (v.pixel_format == 5) {
+    // Text pages have long runs of transparent padding. The destination
+    // vector is already zero-filled. Skip those runs only if entry 0 is RGBA 0.
+    uint32_t firstColor;
+    std::memcpy(&firstColor, v.palette, sizeof(firstColor));
+    uint8_t *dst = pixels->data();
+    size_t i = 0;
+    if (!firstColor) {
+      for (; count - i >= 8; i += 8) {
+        uint64_t indices;
+        std::memcpy(&indices, v.pixels + i, sizeof(indices));
+        if (!indices) continue;
+        for (size_t n = i; n < i + 8; ++n)
+          std::memcpy(dst + n * 4, v.palette + v.pixels[n] * 4, 4);
+      }
+    }
+    for (; i < count; ++i)
+      std::memcpy(dst + i * 4, v.palette + v.pixels[i] * 4, 4);
+    out->rgba = std::move(pixels);
+    return true;
+  }
   for (size_t n = 0; n < count; n++) {
     uint32_t r = 0, g = 0, b = 0, a = 255;
     if (v.pixel_format == 0) {
@@ -103,12 +124,6 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
       g = ((q >> 4) & 15) * 17;
       b = ((q >> 8) & 15) * 17;
       a = ((q >> 12) & 15) * 17;
-    } else if (v.pixel_format == 5) {
-      const uint8_t *p = v.palette + v.pixels[n] * 4;
-      r = p[0];
-      g = p[1];
-      b = p[2];
-      a = p[3];
     } else
       return bad(nullptr, error, "unsupported texture format");
     (*pixels)[n * 4 + 0] = r;

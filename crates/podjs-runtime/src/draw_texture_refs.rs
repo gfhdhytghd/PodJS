@@ -2,6 +2,24 @@
 //! conservative whole-registry invalidation path instead of omitting a resource.
 use pocketjs_core::spec::draw_op as op;
 
+pub(super) fn command_len(words:&[u32])->Option<usize>{
+    let code=*words.first()?;
+    Some(match code {
+            op::RECT=>4, op::GRAD_RECT=>6, op::SCISSOR=>3, op::SCISSOR_POP=>1,
+            op::TRI=>7, op::ROUNDED_CLIP=>5,
+            op::TEX_QUAD=>9, op::TEX_QUAD_F32=>11, op::TEX_TRI=>12,
+            op::GLYPH_RUN|op::GLYPH_RUN_XFORM|op::GLYPH_RUN_F32=>{
+                let count=(*words.get(1)?>>16) as usize;
+                let (header,stride)=match code {op::GLYPH_RUN=>(3usize,2usize),op::GLYPH_RUN_XFORM=>(5,2),_=>(7,3)};
+                header.checked_add(count.checked_mul(stride)?)?
+            }
+            op::TEXT_RUN=>8usize.checked_add((*words.get(7)? as usize).div_ceil(4))?,
+            // Auxiliary surfaces can depend on resources not named by the outer
+            // list. They and future opcodes use the original complete registry.
+            _=>return None,
+    })
+}
+
 pub(crate) fn referenced(words: &[u32]) -> Option<Vec<i32>> {
     // Preserve the legacy resource-only snapshot contract before a scene draws.
     if words.is_empty() { return None; }
@@ -9,20 +27,7 @@ pub(crate) fn referenced(words: &[u32]) -> Option<Vec<i32>> {
     let mut at=0usize;
     while at<words.len() {
         let code=words[at];
-        let length=match code {
-            op::RECT=>4, op::GRAD_RECT=>6, op::SCISSOR=>3, op::SCISSOR_POP=>1,
-            op::TRI=>7, op::ROUNDED_CLIP=>5,
-            op::TEX_QUAD=>9, op::TEX_QUAD_F32=>11, op::TEX_TRI=>12,
-            op::GLYPH_RUN|op::GLYPH_RUN_XFORM|op::GLYPH_RUN_F32=>{
-                let count=(*words.get(at+1)?>>16) as usize;
-                let (header,stride)=match code {op::GLYPH_RUN=>(3usize,2usize),op::GLYPH_RUN_XFORM=>(5,2),_=>(7,3)};
-                header.checked_add(count.checked_mul(stride)?)?
-            }
-            op::TEXT_RUN=>8usize.checked_add((*words.get(at+7)? as usize).div_ceil(4))?,
-            // Auxiliary surfaces can depend on resources not named by the outer
-            // list. They and future opcodes use the original complete registry.
-            _=>return None,
-        };
+        let length=command_len(&words[at..])?;
         let end=at.checked_add(length)?;words.get(at..end)?;
         if matches!(code,op::TEX_QUAD|op::TEX_QUAD_F32|op::TEX_TRI) { handles.push(words[at+1] as i32); }
         at=end;

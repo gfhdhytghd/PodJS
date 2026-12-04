@@ -39,6 +39,7 @@ class RenderThread {
     CompletionBatch completed;
     uint64_t replaced{}, lagFrames{};
     std::vector<int32_t> preparedTextures;
+    bool warmedChanged{};
   };
   RenderThread(ANativeWindow*, uint32_t, uint32_t, uint32_t, uint32_t);
   ~RenderThread();
@@ -50,7 +51,13 @@ class RenderThread {
   size_t fallbackCapacityBytes() const { return fallbackCapacity_.load(); }
   // Consumes ownership even if suspended; returned bool means queued, not displayed.
   bool handoff(Snapshot snapshot, uint64_t sequence);
+  void setWarmInput(bool active);
   void warmTextures(Snapshot, std::vector<int32_t>);
+  void prepareSlide(Snapshot, int current, int previous, int next, int width);
+  void armSlide(bool active,int64_t periodNs,int64_t vsyncNs);
+  bool beginSlide();
+  void moveSlide(int dx);
+  void endSlide();
   Poll poll(uint64_t sequence);
   void traceCheckpoint(uint64_t id);
   void replaceWindow(ANativeWindow*, uint32_t, uint32_t);
@@ -76,8 +83,19 @@ class RenderThread {
   std::condition_variable healthWake_;
   mutable std::mutex mutex_;
   std::condition_variable wake_;
+  struct Slide {
+    Snapshot snapshot;
+    PodRasterSlide* commands{};
+    ~Slide(){pod_raster_slide_destroy(commands);}
+  };
+  std::shared_ptr<Slide> preparedSlide_, slide_;
+  bool slidePending_{};
+  int slideX_{};
+  uint64_t slidePeriodNs_{},slideVsyncNs_{},slideNextNs_{};
   std::unique_ptr<Frame> pending_;
   std::vector<int32_t> completedWarm_;
+  bool warmedChanged_{};
+  std::atomic<bool> warmInput_{};
   Snapshot warmSnapshot_;
   std::vector<int32_t> warmHandles_;
   std::function<void()> command_;

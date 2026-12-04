@@ -94,7 +94,7 @@ final class PodServices implements Closeable {
     private Runnable unsubscribeMemory=()->{};
     private void trimMemory(int level){
         if(closed)return;
-        if(level>0){imageWorkers.execute(()->{try{images.execute("image.release",new JSONObject());}catch(Exception ignored){}});textWorker.execute(paragraphLayouts::clear);sqlWorker.execute(()->{if(database!=null&&!database.inTransaction())database.execSQL("PRAGMA shrink_memory");});}
+        if(level>0){imageWorkers.execute(()->{try{images.execute("image.release",new JSONObject());}catch(Exception ignored){}});textWorker.execute(paragraphLayouts::clear);textLayerWorker.execute(layerParagraphs::clear);sqlWorker.execute(()->{if(database!=null&&!database.inTransaction())database.execSQL("PRAGMA shrink_memory");});}
         PodMediaMemoryAccounting.trim(level);
         try{sink.complete(new JSONObject().put("t","memory.pressure").put("level",level).toString());}catch(Exception ignored){}
     }
@@ -103,9 +103,13 @@ final class PodServices implements Closeable {
     private PaintAwaiter paintAwaiter;
     void attachPaintAwaiter(PaintAwaiter awaiter){paintAwaiter=awaiter;}
     private final PodParagraphLayout.Cache paragraphLayouts=new PodParagraphLayout.Cache();
+    // Each cache is confined to its own executor. A full-page raster can
+    // contain several lines from the same shaped paragraph.
+    private final PodParagraphLayout.Cache layerParagraphs=new PodParagraphLayout.Cache();
     private final ServiceWorkStats workStats=new ServiceWorkStats();
     private ExecutorService serviceExecutor(String lane){return Executors.newSingleThreadExecutor(r->new Thread(()->{
-        if(headlessWork||"TextLayer".equals(lane))android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        if(headlessWork)android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+        else if("TextLayer".equals(lane))android.os.Process.setThreadPriority(3);
         android.util.Log.i("PodJSService","executor="+lane+" lane="+(headlessWork?"background":"foreground")+" tid="+android.os.Process.myTid());r.run();
     },"Pod"+lane+(headlessWork?"BG":"FG")));}
     private final ExecutorService worker = serviceExecutor("Device");
@@ -350,6 +354,8 @@ final class PodServices implements Closeable {
                 args.put("_podBytes",bytes);
             }
         }
+        if(method.equals("text.raster")&&args.has("pagerKey"))
+            args.put("_pagerGeneration",layerInput.buffers.generation());
         Request request = new Request();
         request.method = method;
         // Closing an owned session must not wait behind its blocked receive/RPC.
@@ -791,7 +797,7 @@ final class PodServices implements Closeable {
                 } else if (method.startsWith("discovery.")) {
                     value = method.startsWith("discovery.network")?networks.execute(method,args,request.cancellation):"discovery.mdns".equals(method)?discovery.execute(method,args,request.cancellation):bleDiscovery.execute(method,args,request.cancellation);
                 } else if ("text.raster".equals(method)) {
-                    value = PodTextRasterServices.raster(context,args,request.cancellation,args.has("layerLines")?null:paragraphLayouts,textBitmapStats,args.has("layerLines")?layerInput:null);
+                    value = PodTextRasterServices.raster(context,args,request.cancellation,args.has("layerLines")?layerParagraphs:paragraphLayouts,textBitmapStats,args.has("layerLines")?layerInput:null);
                 } else if ("text.layout".equals(method)) {
                     value = PodTextLayoutServices.layout(context,args, request.cancellation,paragraphLayouts);
                 } else if ("text.layoutBatch".equals(method)) {
@@ -1198,7 +1204,7 @@ final class PodServices implements Closeable {
         streamWorkers.shutdownNow();frameRevocation.shutdown();
         rangeWorker.shutdownNow();
         transfers.shutdownNow();
-        textWorker.execute(paragraphLayouts::clear);
+        textWorker.execute(paragraphLayouts::clear);textLayerWorker.execute(layerParagraphs::clear);
         textWorker.shutdown();
         layerInput.touch(false);
         textLayerWorker.shutdown();

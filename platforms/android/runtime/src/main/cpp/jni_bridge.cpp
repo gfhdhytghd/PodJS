@@ -1,3 +1,4 @@
+#include <android/bitmap.h>
 #include <malloc.h>
 #include "process_memory_budget.h"
 #include <jni.h>
@@ -83,6 +84,10 @@ struct Host {
   double renderCheckpointUntilMs=0,lastSnapshotMonoMs=0;
   int renderCheckpointFrames=0;
   uint64_t lastResourceGeneration = 0;
+  int slideCurrent=-1,slidePrevious=-1,slideNext=-1,slideWidth=0;
+  uint64_t preparedSlideHash=0;
+  bool slideArmed=false;
+  int64_t lastDisplayVsync=0;
   ~Host() {
     if((fontFallback||benchmarkClass)&&vm) {
       JNIEnv* env=nullptr;bool attached=vm->GetEnv(reinterpret_cast<void**>(&env),JNI_VERSION_1_6)!=JNI_OK;
@@ -135,6 +140,38 @@ static int32_t systemFontMetrics(uintptr_t userdata,float px,uint32_t bold,uint3
   else if(values&&env->GetArrayLength(values)==4){jint data[4];env->GetIntArrayRegion(values,0,4,data);for(int i=0;i<4;i++)output[i]=uint32_t(data[i]);result=0;}
   if(values)env->DeleteLocalRef(values);if(attached)host->vm->DetachCurrentThread();return result;
 }
+// Index premultiplied pixels by alpha. Android supplies the exact straight
+// color of each representative in Java, including low-coverage rounding.
+extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodTextRasterServices_indexBitmap(JNIEnv* env,jclass,jobject bitmap,jintArray samples) {
+  AndroidBitmapInfo info{};
+  if(!bitmap||!samples||env->GetArrayLength(samples)!=256||AndroidBitmap_getInfo(env,bitmap,&info)||
+     info.format!=ANDROID_BITMAP_FORMAT_RGBA_8888||!info.width||!info.height||info.width>512||info.height>512)return nullptr;
+  const size_t count=size_t(info.width)*info.height;
+  auto output=env->NewByteArray(1024+count);
+  if(!output)return nullptr;
+  void* pixels=nullptr;
+  if(AndroidBitmap_lockPixels(env,bitmap,&pixels)!=ANDROID_BITMAP_RESULT_SUCCESS)return nullptr;
+  auto* bytes=static_cast<uint8_t*>(env->GetPrimitiveArrayCritical(output,nullptr));
+  std::array<jint,256> positions;positions.fill(-1);
+  std::array<uint32_t,256> colors{};
+  bool ok=bytes!=nullptr;
+  for(uint32_t y=0;ok&&y<info.height;y++){
+    const auto* row=reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(pixels)+y*info.stride);
+    auto* dest=bytes+1024+y*info.width;
+    for(uint32_t x=0;x<info.width;x++){
+      const uint32_t value=row[x],alpha=value>>24;
+      dest[x]=alpha;
+      if(value==0)continue;
+      if(positions[alpha]<0){positions[alpha]=jint(y*info.width+x);colors[alpha]=value;}
+      else if(colors[alpha]!=value){ok=false;break;}
+    }
+  }
+  if(bytes)env->ReleasePrimitiveArrayCritical(output,bytes,ok?0:JNI_ABORT);
+  AndroidBitmap_unlockPixels(env,bitmap);
+  if(!ok)return nullptr;
+  env->SetIntArrayRegion(samples,0,256,positions.data());
+  return output;
+}
 extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodTextRasterServices_packLayer(JNIEnv* env,jclass,jintArray pixels) {
   if(!pixels)return nullptr;
   const jsize count=env->GetArrayLength(pixels);
@@ -149,6 +186,48 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_dev_podjs_runtime_PodTextRasterServ
   if(dst)env->ReleasePrimitiveArrayCritical(output,dst,packed?0:JNI_ABORT);
   env->ReleasePrimitiveArrayCritical(pixels,const_cast<int32_t*>(src),JNI_ABORT);
   return packed?output:nullptr;
+}
+static void prepareSlide(Host* h){
+  if(!h->slideArmed)return;
+  const bool enabled=h->slideCurrent>=0&&(h->slidePrevious>=0||h->slideNext>=0);
+  h->renderer->prepareSlide(RenderThread::Snapshot(enabled?pod_runtime_pin_snapshot(h->runtime):nullptr),
+      h->slideCurrent,h->slidePrevious,h->slideNext,h->slideWidth);
+  h->preparedSlideHash=h->lastSnapshotHash;
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeConfigureSlide(JNIEnv*,jclass,jlong p,jint current,jint previous,jint next,jint width) {
+  auto* h=reinterpret_cast<Host*>(p);if(!h||!h->renderer)return;
+  if(h->slideCurrent==current&&h->slidePrevious==previous&&h->slideNext==next&&h->slideWidth==width)return;
+  h->slideCurrent=current;h->slidePrevious=previous;h->slideNext=next;h->slideWidth=width;
+  prepareSlide(h);
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePostPageTurn(JNIEnv*,jclass,jlong p,jint owner,jint direction,jboolean composited,jlong input) {
+  auto* h=reinterpret_cast<Host*>(p);
+  if(!h||!owner||(direction!=1&&direction!=-1))return;
+  char event[128];
+  snprintf(event,sizeof(event),R"({"t":"render.slideResult","owner":%d,"direction":%d,"composited":%s,"input":%lld})",owner,direction,composited?"true":"false",(long long)input);
+  pod_runtime_post_event(h->runtime,event);
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeSetWarmInput(JNIEnv*,jclass,jlong p,jboolean active) {
+  auto* h=reinterpret_cast<Host*>(p);
+  if(h&&h->renderer)h->renderer->setWarmInput(active);
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeArmSlide(JNIEnv*,jclass,jlong p,jboolean active,jlong periodNs) {
+  auto* h=reinterpret_cast<Host*>(p);
+  if(!h||!h->renderer||h->slideArmed==bool(active))return;
+  h->slideArmed=active;
+  h->renderer->armSlide(active,periodNs,h->lastDisplayVsync);
+  if(active)prepareSlide(h);
+  else h->renderer->prepareSlide({},-1,-1,-1,0);
+}
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBeginSlide(JNIEnv*,jclass,jlong p) {
+  auto* h=reinterpret_cast<Host*>(p);
+  return h&&h->renderer&&h->renderer->beginSlide();
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeMoveSlide(JNIEnv*,jclass,jlong p,jint dx) {
+  auto* h=reinterpret_cast<Host*>(p);if(h&&h->renderer)h->renderer->moveSlide(dx);
+}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeEndSlide(JNIEnv*,jclass,jlong p) {
+  auto* h=reinterpret_cast<Host*>(p);if(h&&h->renderer)h->renderer->endSlide();
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeWarmTextures(JNIEnv* env,jclass,jlong ptr,jintArray ids) {
   auto* host=reinterpret_cast<Host*>(ptr);
@@ -544,7 +623,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nati
   auto* h=reinterpret_cast<Host*>(p);
   return h && h->renderer && h->renderer->valid() ? JNI_TRUE : JNI_FALSE;
 }
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeResize(JNIEnv* env,jclass,jlong p,jobject s,jint w,jint ht){auto*h=reinterpret_cast<Host*>(p);if(!h)return;h->width=static_cast<uint32_t>(w);h->height=static_cast<uint32_t>(ht);auto*n=ANativeWindow_fromSurface(env,s);h->renderer->replaceWindow(n,w,ht);ANativeWindow_release(n);}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeResize(JNIEnv* env,jclass,jlong p,jobject s,jint w,jint ht){auto*h=reinterpret_cast<Host*>(p);if(!h)return;h->width=static_cast<uint32_t>(w);h->height=static_cast<uint32_t>(ht);auto*n=ANativeWindow_fromSurface(env,s);h->renderer->replaceWindow(n,w,ht);prepareSlide(h);ANativeWindow_release(n);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeDetachSurface(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(h)h->renderer->replaceWindow(nullptr,0,0);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeInput(JNIEnv* env,jclass,jlong p,jintArray ids,jfloatArray xy,jint count,jint rotary){auto*h=reinterpret_cast<Host*>(p);if(!h)return;std::vector<jint> id(count);std::vector<jfloat> pos(count*2);if(count){env->GetIntArrayRegion(ids,0,count,id.data());env->GetFloatArrayRegion(xy,0,count*2,pos.data());}std::vector<PodTouch> next(count);for(int i=0;i<count;i++)next[i]={(uint32_t)id[i],pos[i*2]*h->logicalWidth/std::max(1u,h->width),pos[i*2+1]*h->logicalHeight/std::max(1u,h->height)};h->touches.submit(std::move(next));h->rotary+=rotary;}
 static jint pumpHostServices(jlong p,bool resultsOnly) {
@@ -624,11 +703,12 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_dev_podjs_runtime_PodRuntimeView_na
 }
 static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
   if (!h) return false;
+  if(frameTimeNanos>0)h->lastDisplayVsync=frameTimeNanos;
   const uint64_t sequence = ++h->diagnosticFrameSequence;
   auto hostTiming = h->hostDiagnostics.beginHostFrame(sequence,0);
   const double start = monoMs();
   auto completions = h->renderer->poll(sequence);
-  if(!completions.preparedTextures.empty())
+  if(completions.warmedChanged)
     pod_runtime_record_warmed_textures(h->runtime,completions.preparedTextures.data(),completions.preparedTextures.size());
   const double pollMs = trace ? monoMs()-start : 0;
   const auto& touches = h->touches.nextFrame();
@@ -670,6 +750,7 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
 
     }
     snapshotTiming.finish(snapshotResult==0,snapshotResult);
+    if(!snapshotResult&&h->slideCurrent>=0&&h->preparedSlideHash!=list.content_hash)prepareSlide(h);
     if(h->renderCheckpointFrames>0 && monoMs()<=h->renderCheckpointUntilMs){
       --h->renderCheckpointFrames;
       __android_log_print(ANDROID_LOG_INFO,"PodRenderTiming",
@@ -828,7 +909,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativ
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePollNet(JNIEnv* env,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(!h)return nullptr;const char* line=pod_runtime_poll_net_command(h->runtime);return line?env->NewStringUTF(line):nullptr;}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeCompleteHttp(JNIEnv* env,jclass,jlong p,jint handle,jint status,jstring url,jstring headers,jbyteArray body){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*u=env->GetStringUTFChars(url,nullptr);const char*hs=env->GetStringUTFChars(headers,nullptr);jsize n=env->GetArrayLength(body);std::vector<uint8_t>b(n);env->GetByteArrayRegion(body,0,n,reinterpret_cast<jbyte*>(b.data()));pod_runtime_complete_http(h->runtime,handle,status,u,hs,b.data(),b.size());env->ReleaseStringUTFChars(url,u);env->ReleaseStringUTFChars(headers,hs);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFailHttp(JNIEnv* env,jclass,jlong p,jint handle,jstring code,jstring message){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*c=env->GetStringUTFChars(code,nullptr);const char*m=env->GetStringUTFChars(message,nullptr);pod_runtime_fail_http(h->runtime,handle,c,m);env->ReleaseStringUTFChars(code,c);env->ReleaseStringUTFChars(message,m);}
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s!=0)h->renderCheckpointFrames=0;if(s==2){h->touches.clear();h->rotary=0;h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s==0)prepareSlide(h);else h->renderCheckpointFrames=0;if(s==2){h->touches.clear();h->rotary=0;h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeTheme(JNIEnv* env,jclass,jlong p,jstring theme){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*t=env->GetStringUTFChars(theme,nullptr);pod_runtime_set_theme(h->runtime,t);env->ReleaseStringUTFChars(theme,t);}
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBack(JNIEnv*,jclass,jlong p){
   auto*h=reinterpret_cast<Host*>(p);

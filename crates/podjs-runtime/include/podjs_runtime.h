@@ -431,6 +431,10 @@ void pod_runtime_destroy(PodRuntime *runtime);
 // Caller-owned mapped PAK bytes must outlive all snapshots as well as runtime.
 PodRenderSnapshot* pod_runtime_pin_snapshot(PodRuntime* runtime);
 void pod_render_snapshot_destroy(PodRenderSnapshot* snapshot);
+typedef struct PodRasterSlide PodRasterSlide;
+PodRasterSlide* pod_raster_slide_create(const PodRenderSnapshot*, int32_t current, int32_t previous, int32_t next, int32_t width);
+void pod_raster_slide_destroy(PodRasterSlide*);
+int32_t pod_raster_slide_update(PodRasterSlide*, int32_t dx, PodDrawList*);
 int32_t pod_render_snapshot_draw_list(const PodRenderSnapshot*, PodDrawList*);
 int32_t pod_render_snapshot_texture(const PodRenderSnapshot*, int32_t, PodTextureView*);
 int32_t pod_render_snapshot_font(const PodRenderSnapshot*, uint32_t, PodFontView*);
