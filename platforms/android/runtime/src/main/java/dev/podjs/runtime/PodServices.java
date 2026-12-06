@@ -972,6 +972,39 @@ final class PodServices implements Closeable {
         }
         return database;
     }
+    private void resetDatabase() {
+        SQLiteDatabase stale = database;
+        database = null;
+        if (stale != null) {
+            try { stale.close(); } catch (Throwable ignored) {}
+        }
+    }
+    private static boolean isNestedTransactionError(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            String msg = cur.getMessage();
+            if (msg != null && msg.contains("cannot start a transaction within a transaction")) return true;
+        }
+        return false;
+    }
+    private SQLiteDatabase beginSqlTransaction(String mode) {
+        if (!"immediate".equals(mode) && !"exclusive".equals(mode))
+            throw new IllegalArgumentException("Invalid SQL transaction mode");
+        for (int attempt = 0; attempt < 2; attempt++) {
+            SQLiteDatabase current = db();
+            try {
+                if ("immediate".equals(mode)) current.beginTransactionNonExclusive();
+                else current.beginTransaction();
+                return current;
+            } catch (RuntimeException error) {
+                if (attempt == 0 && isNestedTransactionError(error)) {
+                    resetDatabase();
+                    continue;
+                }
+                throw error;
+            }
+        }
+        throw new IllegalStateException("Unreachable SQL transaction retry");
+    }
     private Object sql(String method, JSONObject args, CancellationSignal cancellation) throws Exception {
         try(AutoCloseable foreground=PodActiveValidationAndroid.workload(context).foreground()) {
             return sqlForeground(method,args,cancellation);
@@ -1004,26 +1037,39 @@ final class PodServices implements Closeable {
             // Android's non-exclusive transaction maps to BEGIN IMMEDIATE.
             // Existing callers retain their original exclusive mode.
             String mode = args.optString("mode", "exclusive");
-            if ("immediate".equals(mode)) db().beginTransactionNonExclusive();
-            else if ("exclusive".equals(mode)) db().beginTransaction();
-            else throw new IllegalArgumentException("Invalid SQL transaction mode");
+            SQLiteDatabase txDb = beginSqlTransaction(mode);
+            Throwable bodyFailure = null;
             try {
-                if(args.optBoolean("guardedFull")&&synchronous(db())<2)
+                if(args.optBoolean("guardedFull")&&synchronous(txDb)<2)
                     throw new IOException("LOCAL_IO");
                 for (int i=0;i<statements.length();i++) {
                     cancellation.throwIfCanceled();
-                    if(statements.getJSONObject(i).has("program")) PodSqlProgram.execute(db(),statements.getJSONObject(i).getJSONObject("program"),cancellation);
+                    if(statements.getJSONObject(i).has("program")) PodSqlProgram.execute(txDb,statements.getJSONObject(i).getJSONObject("program"),cancellation);
                     else execute(statements.getJSONObject(i));
                     if (reportChanges) {
-                        try (Cursor cursor = db().rawQuery("SELECT changes()", null)) {
+                        try (Cursor cursor = txDb.rawQuery("SELECT changes()", null)) {
                             if (!cursor.moveToFirst()) throw new IllegalStateException("Missing SQLite change count");
                             changes.put(cursor.getLong(0));
                         }
                     }
                 }
                 cancellation.throwIfCanceled();
-                if(!args.optBoolean("validateOnly",false)&&!PodSqlProgram.validateOnly(statements))db().setTransactionSuccessful();
-            } finally { db().endTransaction(); }
+                if(!args.optBoolean("validateOnly",false)&&!PodSqlProgram.validateOnly(statements))txDb.setTransactionSuccessful();
+            } catch (Throwable failure) {
+                bodyFailure = failure;
+                throw failure;
+            } finally {
+                try {
+                    txDb.endTransaction();
+                } catch (RuntimeException | Error endFailure) {
+                    // Android's SQLiteSession pops mTransactionStack before COMMIT/ROLLBACK;
+                    // if endTransaction throws, the pooled native connection can stay inside an
+                    // open transaction forever. Close and reset so the next call gets a clean DB.
+                    resetDatabase();
+                    if (bodyFailure != null) bodyFailure.addSuppressed(endFailure);
+                    else throw endFailure;
+                }
+            }
             return reportChanges ? changes : JSONObject.NULL;
         }
         if ("sql.execute".equals(method)) { execute(args); return JSONObject.NULL; }
@@ -1173,7 +1219,10 @@ final class PodServices implements Closeable {
         if("rfcomm.requestPermission".equals(request.method))main.post(()->bluetoothPermission.cancel(id));
         if("discovery.requestPermission".equals(request.method))main.post(()->discoveryPermission.cancel(id));
         if("provision.requestPermission".equals(request.method))main.post(()->provisionPermission.cancel(id));
-        if(request.future != null) request.future.cancel(true);
+        if(request.future != null) {
+            boolean interrupt = request.method == null || !request.method.startsWith("sql.");
+            request.future.cancel(interrupt);
+        }
         if(request.dialog != null) request.dialog.dismiss();
     }
     @Override public void close() {
