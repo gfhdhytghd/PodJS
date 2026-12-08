@@ -126,6 +126,8 @@ final class PodServices implements Closeable {
     private volatile PodHttpServices contentHttp;
     // Secure UI actions bypass this guest's file/cache queue as well as headless work.
     private final ExecutorService secureWorker = serviceExecutor("Secure");
+    // Keep guest SQL admission separate from file, crypto and secure work.
+    private static final HostWorkPriority SQL_PRIORITY = new HostWorkPriority();
     private volatile boolean headlessWork;
     private final Runnable unsubscribeData;
     void headlessWork() { headlessWork = true; }
@@ -772,15 +774,21 @@ final class PodServices implements Closeable {
         args.put("requestId", id);
         final boolean trackedFile = args.optBoolean("trackProgress") && ("file.hash".equals(method) || "file.commit".equals(method));
         if(method.startsWith("provision."))request.cancellation.setOnCancelListener(()->provisioning.cancelOperation(method,args,request.cancelReason));
-        // Only shared device/secure work uses this gate. Network transfers and
-        // main-thread dialogs never hold an admission ticket while awaiting IO.
+        final boolean guestSql = method.startsWith("sql.");
+        // Network transfers and main-thread dialogs do not hold device admission while awaiting IO.
         if (!("secure.get".equals(method)&&!headlessWork&&device.hasWarmSecureStore()) && !method.endsWith(".release") && !method.equals("file.copyRanges") && !trackedFile && (method.startsWith("secure.") || method.startsWith("crypto.") || method.startsWith("file.") || "log.append".equals(method) || "uri.parse".equals(method)))
             request.priority = HostWorkPriority.DEVICE.reserve(headlessWork);
         final long queuedAt=System.nanoTime();
         try { request.future = (method.equals("stream.framedRevoke") ? frameRevocation : method.startsWith("provision.") || method.startsWith("rfcomm.") || method.startsWith("tcp.") || method.startsWith("stream.") || method.startsWith("websocket.") || method.startsWith("discovery.") ? streamWorkers : (method.equals("file.copyRanges") || trackedFile) ? rangeWorker : method.startsWith("content.") ? contentWorker : method.startsWith("http.") ? transfers : method.startsWith("sql.") ? sqlWorker : method.equals("text.raster") && args.has("layerLines") ? textLayerWorker : method.startsWith("text.") ? textWorker : method.startsWith("secure.") ? secureWorker : worker).submit(() -> {
             long workAt=0,cpuAt=android.os.Debug.threadCpuTimeNanos();boolean workSuccess=false;
+            HostWorkPriority.Ticket sqlAdmission = null;
             try {
-                if (request.priority != null) request.priority.enter();
+                if (guestSql) {
+                    if (headlessWork) HostWorkPriority.DEVICE.awaitBackground();
+                    // Reserve on the SQL worker so a ticket follows that worker's execution order.
+                    sqlAdmission = SQL_PRIORITY.reserve(headlessWork);
+                    sqlAdmission.enter(() -> !request.cancellation.isCanceled());
+                } else if (request.priority != null) request.priority.enter();
                 else if(method.startsWith("http.")&&args.optBoolean("background",false)){
                     try(HostWorkPriority.Ticket admission=HostWorkPriority.DEVICE.reserve(true)){admission.enter(()->!request.cancellation.isCanceled());}
                 }
@@ -858,6 +866,7 @@ final class PodServices implements Closeable {
                 else if ("http.download".equals(method) && value instanceof JSONObject) http.discard((JSONObject)value);
                 else if ("content.http".equals(method) && value instanceof JSONObject) contentHttp.discard((JSONObject)value);
             } catch (Exception error) {
+                if (guestSql) logSqlFailure(error);
                 if (requests.remove(id, request)) failure(id,
                     error instanceof SqlBeginBusy ? "sql_begin_busy" :
                     "sql.query".equals(method) && error instanceof SQLiteException && isSqlBusy((SQLiteException)error) ? "SQLITE_BUSY" :
@@ -865,6 +874,7 @@ final class PodServices implements Closeable {
                     error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(),
                     error instanceof SocketTimeoutException || error instanceof SocketException || error instanceof UnknownHostException);
             } finally {
+                if (sqlAdmission != null) sqlAdmission.close();
                 if (request.priority != null) request.priority.close();
                 long ended=System.nanoTime(),chars=0;
                 if(workAt==0)workAt=ended;
@@ -993,6 +1003,19 @@ final class PodServices implements Closeable {
         return message.contains("sqlite_busy") || message.contains("database is locked");
     }
 
+    private void logSqlFailure(Exception error) {
+        Throwable cause = error instanceof SqlBeginBusy ? error.getCause() : error;
+        // SQLite messages can contain the full statement and guest data.
+        String message;
+        if (error instanceof SqlBeginBusy) message = "SQLITE_BUSY at transaction start";
+        else if (cause instanceof SQLiteTableLockedException) message = "SQLITE_LOCKED";
+        else if (error instanceof SQLiteException && isSqlBusy((SQLiteException)error)) message = "SQLITE_BUSY";
+        else if (error instanceof SQLiteException) message = "SQLite operation failed";
+        else message = "SQL service operation failed";
+        android.util.Log.w("PodJSService", "sqlFailure lane=" + (headlessWork ? "background" : "foreground")
+                + " type=" + cause.getClass().getSimpleName() + " message=" + message);
+    }
+
     private SQLiteDatabase db() {
         if (database == null) {
             java.io.File path = PodTakeover.database(context);
@@ -1002,14 +1025,15 @@ final class PodServices implements Closeable {
             SQLiteDatabase.OpenParams options = new SQLiteDatabase.OpenParams.Builder()
                     .addOpenFlags(SQLiteDatabase.CREATE_IF_NECESSARY)
                     .setErrorHandler(PodDatabaseErrorHandler.INSTANCE)
-                    .setSynchronousMode("FULL") // Also supported before the API 33 constant.
+                    // Guarded transfers require FULL even inside an existing transaction.
+                    .setSynchronousMode("FULL")
                     .build();
             SQLiteDatabase opened = SQLiteDatabase.openDatabase(context.getDatabasePath(path.getPath()), options);
             try {
             opened.setForeignKeyConstraintsEnabled(true);
             // This pool has one connection (no ENABLE_WRITE_AHEAD_LOGGING).
             // The assignment returns a row, which older Android executes only as a query.
-            try (SQLiteStatement timeout = opened.compileStatement("PRAGMA busy_timeout = 3000")) {
+            try (SQLiteStatement timeout = opened.compileStatement("PRAGMA busy_timeout = 8000")) {
                 timeout.simpleQueryForLong();
             }
             // Sync transactions touch more than the default 25 distinct SQL
