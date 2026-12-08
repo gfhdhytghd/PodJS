@@ -23,7 +23,7 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
     private static final long MAX_SAMPLE_DEFERRAL_MS = 1500;
     private static final long PRESSURE_SAMPLE_MS = 750;
     private static final long HEALTHY_SAMPLE_MS = 5000;
-    private static volatile long interactionUntilMs;
+    private static volatile long lastInteractionMs = -1;
     private final long limit;
     private final boolean oww242Graphics;
     private static final long OWW242_OPTIONAL_MEDIA_HEADROOM=12L*1024*1024;
@@ -151,13 +151,20 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
         });
     }
 
-    /** Foreground input only. The sampler reads this deadline without taking a UI lock. */
+    /** Foreground input only. Background work reads this timestamp without taking a UI lock. */
     static void noteInteraction() {
-        interactionUntilMs = android.os.SystemClock.elapsedRealtime() + INPUT_SETTLE_MS;
+        lastInteractionMs = android.os.SystemClock.elapsedRealtime();
+    }
+
+    static boolean hasRecentInteraction(long quietMs) {
+        long last = lastInteractionMs;
+        return last >= 0 && android.os.SystemClock.elapsedRealtime() - last < quietMs;
     }
 
     private void sampleLoop() {
+        long last = lastInteractionMs;
         long now = android.os.SystemClock.elapsedRealtime();
+        long interactionUntilMs = last < 0 ? 0 : last + INPUT_SETTLE_MS;
         boolean mediaActive = HostWorkPriority.DEVICE.mediaActive();
         boolean allocationPressure = nativePressure();
         long delayMs = 0;

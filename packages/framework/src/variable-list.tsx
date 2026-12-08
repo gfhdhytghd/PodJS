@@ -26,7 +26,12 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
     let top = props.verticalPadding ?? props.padding ?? 0;
     return props.entries.map(entry => { const row = { ...entry, top }; top += entry.height + (props.gap ?? 0); return row; });
   });
-  const rawTotal = () => { const last = rawRows().at(-1); return last ? last.top + last.height + (props.verticalPadding ?? props.padding ?? 0) : 0; };
+  // Inline canvas style is reevaluated on every offset change. Keep its height
+  // lookup tied to the source geometry so scroll ticks do not read the index.
+  const rawTotal = createMemo(() => {
+    const last = rawRows().at(-1);
+    return last ? last.top + last.height + (props.verticalPadding ?? props.padding ?? 0) : 0;
+  });
   const warned=new Set<string>();
   const insets=createMemo(()=>{
     if(!props.round||props.fixed)return {start:0,end:0,unfit:[]};

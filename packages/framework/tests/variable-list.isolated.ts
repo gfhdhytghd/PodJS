@@ -147,3 +147,48 @@ test('expanded row taps preserve visual press priority and follow the scroll off
   hitNode.mockImplementation(()=>null);pressNode.mockClear();dispose();
  }
 });
+
+test('indexed list reuses its mounted window and height until the scroll crosses a row boundary', () => {
+ const reads = mock((index: number) => entries.at(index));
+ const render = mock(() => null);
+ const entries = [0, 100, 200, 300].map(top => ({top, height: 80, key: top, render}));
+ let dispose!: () => void;
+ let scroller!: import('../src/variable-list.tsx').VariableListHandle['scroller'];
+ const tree = createRoot(stop => {
+  dispose = stop;
+  return VariableList({
+   height: 50, overscan: 0, entries: [],
+   indexedEntries: {entries: {length: entries.length, at: reads}, indices: new Map(), scope: entries},
+   ref: handle => scroller = handle.scroller,
+  });
+ });
+ try {
+  const [, canvas, first] = children(tree);
+  expect(canvas.props.style.height).toBe(380);
+  expect(first.props.style.insetT).toBe(0);
+  reads.mockClear();
+  for (const offset of [10, 20, 49]) {
+   scroller.scrollTo(offset, {immediate: true});
+   expect(canvas.props.style).toEqual({height: 380, translateY: -offset});
+   const nodes = children(tree);
+   expect(nodes).toHaveLength(3);
+   expect(nodes[2]).toBe(first);
+  }
+  expect(reads).not.toHaveBeenCalled();
+  expect(render).toHaveBeenCalledTimes(1);
+
+  scroller.scrollTo(50, {immediate: true});
+  const [, , retained, second] = children(tree);
+  expect(retained).toBe(first);
+  expect(second.props.style.insetT).toBe(100);
+  expect(render).toHaveBeenCalledTimes(2);
+
+  scroller.scrollTo(81, {immediate: true});
+  expect(canvas.props.style.translateY).toBe(-81);
+  expect(children(tree)).toHaveLength(3);
+  expect(children(tree)[2]).toBe(second);
+  expect(render).toHaveBeenCalledTimes(2);
+ } finally {
+  dispose();
+ }
+});

@@ -7,6 +7,7 @@ import java.util.Properties;
 import java.util.concurrent.*;
 
 final class PodActiveValidationAndroid {
+    private static final long INPUT_QUIET_MS = 2_000;
     private static final ConcurrentHashMap<String,PodActiveValidation.Workload> workloads=new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String,Boolean> scheduled=new ConcurrentHashMap<>();
     private static final ScheduledExecutorService executor=Executors.newSingleThreadScheduledExecutor(r->{
@@ -41,6 +42,9 @@ final class PodActiveValidationAndroid {
             policy.deep(g,receipt,()->{
                 CancellationSignal signal=new CancellationSignal();
                 try(PodActiveValidation.Workload.Reader reader=workload(c).read(signal::cancel)) {
+                    if (PodProcessMemoryBudget.hasRecentInteraction(INPUT_QUIET_MS)) {
+                        throw new PodActiveValidation.Yield();
+                    }
                     PodRoomV18Converter room=new PodRoomV18Converter(null,f->new PodRoomAndroidDb(f,true,signal),"unused").withTimings(PodTakeoverDiagnostics::timed);
                     room.active(g);
                     reader.check();
