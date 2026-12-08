@@ -866,7 +866,7 @@ final class PodServices implements Closeable {
                 else if ("http.download".equals(method) && value instanceof JSONObject) http.discard((JSONObject)value);
                 else if ("content.http".equals(method) && value instanceof JSONObject) contentHttp.discard((JSONObject)value);
             } catch (Exception error) {
-                if (guestSql) logSqlFailure(error);
+                if (guestSql) logSqlFailure(error, args.optInt("diagnosticSite", 0));
                 if (requests.remove(id, request)) failure(id,
                     error instanceof SqlBeginBusy ? "sql_begin_busy" :
                     "sql.query".equals(method) && error instanceof SQLiteException && isSqlBusy((SQLiteException)error) ? "SQLITE_BUSY" :
@@ -1003,7 +1003,7 @@ final class PodServices implements Closeable {
         return message.contains("sqlite_busy") || message.contains("database is locked");
     }
 
-    private void logSqlFailure(Exception error) {
+    private void logSqlFailure(Exception error, int site) {
         Throwable cause = error instanceof SqlBeginBusy ? error.getCause() : error;
         // SQLite messages can contain the full statement and guest data.
         String message;
@@ -1013,7 +1013,7 @@ final class PodServices implements Closeable {
         else if (error instanceof SQLiteException) message = "SQLite operation failed";
         else message = "SQL service operation failed";
         android.util.Log.w("PodJSService", "sqlFailure lane=" + (headlessWork ? "background" : "foreground")
-                + " type=" + cause.getClass().getSimpleName() + " message=" + message);
+                + " site=" + site + " type=" + cause.getClass().getSimpleName() + " message=" + message);
     }
 
     private SQLiteDatabase db() {
@@ -1023,24 +1023,24 @@ final class PodServices implements Closeable {
             // Configure the pool before it opens any connections. Android rejects
             // changes to synchronous while a connection is in a transaction.
             SQLiteDatabase.OpenParams options = new SQLiteDatabase.OpenParams.Builder()
-                    .addOpenFlags(SQLiteDatabase.CREATE_IF_NECESSARY)
+                    .addOpenFlags(SQLiteDatabase.CREATE_IF_NECESSARY | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING)
                     .setErrorHandler(PodDatabaseErrorHandler.INSTANCE)
                     // Guarded transfers require FULL even inside an existing transaction.
                     .setSynchronousMode("FULL")
                     .build();
             SQLiteDatabase opened = SQLiteDatabase.openDatabase(context.getDatabasePath(path.getPath()), options);
             try {
-            opened.setForeignKeyConstraintsEnabled(true);
-            // This pool has one connection (no ENABLE_WRITE_AHEAD_LOGGING).
-            // The assignment returns a row, which older Android executes only as a query.
-            try (SQLiteStatement timeout = opened.compileStatement("PRAGMA busy_timeout = 8000")) {
-                timeout.simpleQueryForLong();
-            }
-            // Sync transactions touch more than the default 25 distinct SQL
-            // shapes. Keep SQLite's bounded per-connection prepared cache warm.
-            opened.setMaxSqlCacheSize(PodProcessMemoryBudget.limit()>0?24:100);
-            if(PodProcessMemoryBudget.limit()>0)opened.execSQL("PRAGMA cache_size=-512");
-            database=opened; // Publish only the fully initialized connection.
+                opened.setForeignKeyConstraintsEnabled(true);
+                // Only the primary connection exists at open. It handles writes.
+                // Android 11 requires a query for PRAGMAs that return a row.
+                try (SQLiteStatement timeout = opened.compileStatement("PRAGMA busy_timeout = 8000")) {
+                    timeout.simpleQueryForLong();
+                }
+                // Sync transactions touch more than the default 25 distinct SQL
+                // shapes. Keep SQLite's bounded per-connection prepared cache warm.
+                opened.setMaxSqlCacheSize(PodProcessMemoryBudget.limit()>0?24:100);
+                if(PodProcessMemoryBudget.limit()>0)opened.execSQL("PRAGMA cache_size=-512");
+                database=opened; // Publish only the fully initialized pool.
             }catch(RuntimeException|Error failure){PodTakeoverCoordinator.closeAfterFailure(opened,failure);throw failure;}
         }
         return database;

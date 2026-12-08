@@ -6,11 +6,11 @@ import android.database.sqlite.SQLiteStatement;
 import android.os.CancellationSignal;
 import android.os.Looper;
 import androidx.test.core.app.ApplicationProvider;
+import java.io.File;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import org.json.JSONObject;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -28,23 +28,23 @@ import static org.junit.Assert.*;
 @SQLiteMode(SQLiteMode.Mode.NATIVE)
 public class PodServicesSqlContentionTest {
     @Test @Config(sdk = {30, 35})
-    public void busyTimeoutIsConfiguredOnOpenAndAfterReset() {
+    public void walFullAndBusyTimeoutAreConfiguredOnOpenAndAfterReset() {
         Context context = ApplicationProvider.getApplicationContext();
         try (PodServices host = new PodServices(context, ignored -> {})) {
             SQLiteDatabase first = ReflectionHelpers.callInstanceMethod(host, "db");
-            assertEquals("8000", scalar(first, "PRAGMA busy_timeout"));
+            assertGuestConfiguration(first);
             ReflectionHelpers.callInstanceMethod(host, "resetDatabase");
             SQLiteDatabase reopened = ReflectionHelpers.callInstanceMethod(host, "db");
             assertNotSame(first, reopened);
-            assertEquals("8000", scalar(reopened, "PRAGMA busy_timeout"));
+            assertGuestConfiguration(reopened);
         }
     }
 
-    @Test public void foregroundSchemaWriteCancelsValidationAndWaitsForReadLock() throws Exception {
+    @Test public void foregroundSchemaWriteCancelsValidationAndCommitsWithAReaderOpen() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         try (PodServices host = new PodServices(context, ignored -> {})) {
             SQLiteDatabase writer = ReflectionHelpers.callInstanceMethod(host, "db");
-            assertEquals("delete", scalar(writer, "PRAGMA journal_mode=DELETE"));
+            assertGuestConfiguration(writer);
             // Disable SQLite's fallback on the writer to exercise the handoff itself.
             assertEquals("0", scalar(writer, "PRAGMA busy_timeout = 0"));
             PodActiveValidation.Workload workload = PodActiveValidationAndroid.workload(context);
@@ -69,14 +69,24 @@ public class PodServicesSqlContentionTest {
                         assertTrue(cancelled.await(5, TimeUnit.SECONDS));
                         assertTrue(signal.isCanceled());
                         assertThrows(PodActiveValidation.Yield.class, validation::check);
-                        assertThrows(TimeoutException.class, () -> schemaWrite.get(20, TimeUnit.MILLISECONDS));
+                        assertSame(JSONObject.NULL, schemaWrite.get(5, TimeUnit.SECONDS));
+                        assertEquals("0", scalar(reader,
+                                "SELECT count(*) FROM sqlite_master WHERE name='contention_probe'"));
                     } finally {
                         reader.endTransaction();
                     }
                 }
-                assertSame(JSONObject.NULL, schemaWrite.get(5, TimeUnit.SECONDS));
-                assertEquals("1", scalar(writer,
-                        "SELECT count(*) FROM sqlite_master WHERE name='contention_probe'"));
+                File file = new File(writer.getPath());
+                assertTrue(new File(file + "-wal").isFile());
+                assertTrue(new File(file + "-shm").isFile());
+                try (PodRoomAndroidDb validation = new PodRoomAndroidDb(file, true, new CancellationSignal())) {
+                    assertEquals(1L, validation.query(
+                            "SELECT count(*) AS n FROM sqlite_master WHERE name='contention_probe'").get(0).get("n"));
+                }
+                ReflectionHelpers.callInstanceMethod(host, "resetDatabase");
+                try (PodRoomAndroidDb recovery = PodRoomAndroidDb.recoverPublished(file)) {
+                    assertEquals("wal", recovery.query("PRAGMA journal_mode").get(0).get("journal_mode"));
+                }
             } finally {
                 foreground.join(5000);
             }
@@ -89,6 +99,7 @@ public class PodServicesSqlContentionTest {
         try (PodServices host = new PodServices(context, replies::add)) {
             host.dispatch(new JSONObject().put("t", "service.request").put("version", 1)
                     .put("id", 1).put("method", "sql.execute").put("args", new JSONObject()
+                            .put("diagnosticSite", 30)
                             .put("sql", "INSERT INTO private_guest_probe VALUES ('private_guest_value')")));
             long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
             String reply = null;
@@ -99,8 +110,14 @@ public class PodServicesSqlContentionTest {
             assertNotNull(reply);
             assertFalse(new JSONObject(reply).getBoolean("ok"));
             assertTrue(ShadowLog.getLogsForTag("PodJSService").stream()
-                    .anyMatch(log -> log.msg.equals("sqlFailure lane=foreground type=SQLiteException message=SQLite operation failed")));
+                    .anyMatch(log -> log.msg.equals("sqlFailure lane=foreground site=30 type=SQLiteException message=SQLite operation failed")));
         }
+    }
+
+    private static void assertGuestConfiguration(SQLiteDatabase database) {
+        assertEquals("wal", scalar(database, "PRAGMA journal_mode"));
+        assertEquals("2", scalar(database, "PRAGMA synchronous"));
+        assertEquals("8000", scalar(database, "PRAGMA busy_timeout"));
     }
 
     private static String scalar(SQLiteDatabase database, String sql) {

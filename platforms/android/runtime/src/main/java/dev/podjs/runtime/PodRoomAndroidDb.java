@@ -17,15 +17,23 @@ final class PodRoomAndroidDb implements PodRoomV18Converter.Db {
     static PodRoomAndroidDb recoverPublished(File file)throws Exception {
         PodFileConverter.safe(file.getParentFile(),file.getName());
         if(!file.isFile())throw new java.io.IOException("active_database_invalid");
-        try(PodRoomAndroidDb recovery=new PodRoomAndroidDb(file)) {
+        try(PodRoomAndroidDb recovery=new PodRoomAndroidDb(file, null,
+                SQLiteDatabase.OPEN_READWRITE | SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING)) {
             recovery.query("PRAGMA user_version");
         }
         return new PodRoomAndroidDb(file,true,null);
     }
     PodRoomAndroidDb(File file,boolean readOnly,android.os.CancellationSignal cancellation) {
+        this(file,cancellation,readOnly?SQLiteDatabase.OPEN_READONLY:SQLiteDatabase.CREATE_IF_NECESSARY);
+    }
+    private PodRoomAndroidDb(File file,android.os.CancellationSignal cancellation,int flags) {
         this.cancellation=cancellation;
         try {PodRoomV18Converter.checkDatabaseFamily(file);}catch(java.io.IOException unsafe){throw new IllegalStateException("migration_storage_invalid",unsafe);}
-        db=SQLiteDatabase.openDatabase(file.getAbsolutePath(),null,(readOnly?SQLiteDatabase.OPEN_READONLY:SQLiteDatabase.CREATE_IF_NECESSARY) | SQLiteDatabase.NO_LOCALIZED_COLLATORS, PodDatabaseErrorHandler.INSTANCE);
+        SQLiteDatabase.OpenParams.Builder options = new SQLiteDatabase.OpenParams.Builder()
+                .addOpenFlags(flags | SQLiteDatabase.NO_LOCALIZED_COLLATORS)
+                .setErrorHandler(PodDatabaseErrorHandler.INSTANCE);
+        if ((flags & SQLiteDatabase.ENABLE_WRITE_AHEAD_LOGGING) != 0) options.setSynchronousMode("FULL");
+        db=SQLiteDatabase.openDatabase(file,options.build());
     }
     public void exec(String sql,Object... args)throws Exception {
         // Rollback must remain usable after a deadline or interrupted statement.
