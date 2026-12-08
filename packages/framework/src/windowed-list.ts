@@ -36,11 +36,14 @@ function sameFields<T extends object>(a:T,b:T):boolean {
 export function createWindowedList<T extends WindowRow>(options:{source:Accessor<readonly T[]|WindowRowList<T>>;lower:Accessor<number>;upper:Accessor<number>;retainRows?:number;minRows?:number;recycleKey?:(row:T)=>unknown;equals?:(a:T,b:T)=>boolean}):Accessor<WindowItem<T>[]> {
  const select=createWindowRows<T>(options.retainRows,options.minRows);
  const mount=createLiveWindowRows<T,WindowItem<T>>(read=>options.recycleKey?({get key(){return read().key??read();},value:read}):({key:read().key??read(),value:read}),options.equals??sameFields,options.recycleKey);
- return createMemo(()=>{
-  const source=options.source(),selected=select(source,options.lower(),options.upper());
-  const scope=(source as WindowRowList<T>).indexOfKey?(source as WindowRowList<T>).scope:source;
-  return mount(selected,scope);
+ // Bounds change with every scroll tick. Only reconcile owners when the
+ // selector publishes a new set of rows, or when the source scope changes.
+ const selected=createMemo(()=>select(options.source(),options.lower(),options.upper()));
+ const scope=createMemo(()=>{
+  const source=options.source() as WindowRowList<T>;
+  return source.indexOfKey?source.scope:source;
  });
+ return createMemo(()=>mount(selected(),scope()));
 }
 /** Compose small headers/footers with pre-positioned body rows without copying
  * or remapping the full body. Body keys must agree with its index.

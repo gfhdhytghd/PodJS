@@ -16,6 +16,10 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
     private static volatile PodProcessMemoryBudget instance;
     private final Handler main=new Handler(Looper.getMainLooper());
     private final CopyOnWriteArrayList<java.util.function.IntConsumer> listeners=new CopyOnWriteArrayList<>();
+    private static final long INPUT_SETTLE_MS = 600;
+    private static final long MAX_SAMPLE_DEFERRAL_MS = 1500;
+    private static final long PRESSURE_SAMPLE_MS = 750;
+    private static volatile long interactionUntilMs;
     private final long limit;
     private final boolean oww242Graphics;
     private static final long OWW242_OPTIONAL_MEDIA_HEADROOM=12L*1024*1024;
@@ -23,6 +27,7 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
     private volatile long pss;
     private volatile int lastLevel;
     private long lastPressure,lastPurge,lastGuestOom;
+    private long sampleDeferredSinceMs = -1;
     private final java.util.concurrent.ScheduledExecutorService sampler;
     private PodProcessMemoryBudget(Context context,long bytes) {
         limit=bytes;
@@ -79,17 +84,44 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
             for(java.util.function.IntConsumer listener:listeners){try{listener.accept(level);}catch(RuntimeException unavailable){android.util.Log.w("PodMemoryBudget","trimCallbackUnavailable");}}
         });
     }
+    /** Foreground input only. The sampler reads this deadline without taking a UI lock. */
+    static void noteInteraction() {
+        interactionUntilMs = android.os.SystemClock.elapsedRealtime() + INPUT_SETTLE_MS;
+    }
+
     private void sampleLoop() {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
-        long delayMs = sample();
+        long now = android.os.SystemClock.elapsedRealtime();
+        boolean mediaActive = HostWorkPriority.DEVICE.mediaActive();
+        boolean allocationPressure = nativePressure();
+        long delayMs = 0;
+        if (!mediaActive && now < interactionUntilMs && !allocationPressure) {
+            if (sampleDeferredSinceMs < 0) sampleDeferredSinceMs = now;
+            delayMs = interactionDeferralMs(now, interactionUntilMs, sampleDeferredSinceMs,
+                    lastLevel, pss, nativeUpper(), limit);
+        }
+        if (delayMs == 0) {
+            sampleDeferredSinceMs = -1;
+            delayMs = sample(mediaActive, allocationPressure);
+        }
         if (sampler != null && !sampler.isShutdown()) {
             sampler.schedule(this::sampleLoop, delayMs, TimeUnit.MILLISECONDS);
         }
     }
-    static long nextSampleDelayMs(boolean mediaActive,int level,boolean needsTrim,long pss,long limit){
-        return mediaActive&&level==0&&!needsTrim&&pss>0&&limit>48_000_000&&pss<limit-48_000_000?3000:750;
+
+    static long interactionDeferralMs(long now, long interactionUntil, long deferredSince,
+            int level, long pss, long upper, long limit) {
+        if (level != 0 || pss <= 0 || pss >= limit - 32_000_000 || upper >= limit - 12_000_000)
+            return 0;
+        return Math.max(0, Math.min(interactionUntil - now,
+                MAX_SAMPLE_DEFERRAL_MS - (now - deferredSince)));
     }
-    private long sample() {
+
+    static long nextSampleDelayMs(boolean mediaActive,int level,boolean needsTrim,long pss,long limit){
+        long headroom = mediaActive ? 48_000_000 : 32_000_000;
+        return level==0 && !needsTrim && pss>0 && pss<limit-headroom ? 3000 : PRESSURE_SAMPLE_MS;
+    }
+    private long sample(boolean mediaActive, boolean allocationPressure) {
       try {
         long start=nativeSampleStart();
         PodProcessMemoryReader.Snapshot value=memory.snapshot();
@@ -98,13 +130,13 @@ public final class PodProcessMemoryBudget implements ComponentCallbacks2 {
         if(measured<=0)throw new IllegalStateException("PSS unavailable");
         pss=measured;nativeSample(pss,start);
         int level=pss>=limit-12_000_000?3:pss>=limit-32_000_000?2:0;
-        boolean needsTrim=nativePressure();if(needsTrim)level=Math.max(level,2);
+        boolean needsTrim=nativePressure() | allocationPressure;if(needsTrim)level=Math.max(level,2);
         if(needsTrim)android.util.Log.i("PodMemoryBudget","allocationPressure budgetPssBytes="+pss+" measuredPssKiB="+value.totalKiB+" upperBytes="+nativeUpper()+" "+nativeResidents());
         if(level!=0||lastLevel!=0)pressure(level);
         long now=android.os.SystemClock.elapsedRealtime();
         if(level>0&&now-lastPurge>=3000){nativePurge();lastPurge=now;}
-        return nextSampleDelayMs(HostWorkPriority.DEVICE.mediaActive(),level,needsTrim,pss,limit);
-      }catch(RuntimeException unavailable){pressure(3);return 750;}
+        return nextSampleDelayMs(mediaActive,level,needsTrim,pss,limit);
+      }catch(RuntimeException unavailable){pressure(3);return PRESSURE_SAMPLE_MS;}
     }
     public static boolean admitBackground(){return limit()==0||nativeUpper()+8_000_000<=limit()&&nativeJsAvailable()>=8_000_000;}
     static boolean deferBackground(){return limit()>0&&(nativeUpper()+4_000_000>limit()||nativeJsAvailable()<4_000_000);}

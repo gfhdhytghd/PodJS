@@ -62,12 +62,25 @@ public class PodProcessMemoryReaderTest {
         }
         try{new PodProcessMemoryReader.Snapshot(new PodProcessMemoryReader.Reading(Long.MAX_VALUE,0),new PodProcessMemoryReader.Reading(1,1),0);fail("overflow accepted");}catch(ArithmeticException expected){}
     }
-    @Test public void memorySamplerBacksOffOnlyDuringSteadyMediaPlaybackWithHeadroom(){
+    @Test public void memorySamplerBacksOffWhenThereIsHeadroom(){
         long limit=256_000_000L;
         assertEquals(3000L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,150_000_000L,limit));
-        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(false,0,false,150_000_000L,limit));
+        assertEquals(3000L,PodProcessMemoryBudget.nextSampleDelayMs(false,0,false,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(false,3,false,248_000_000L,limit));
         assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,2,false,150_000_000L,limit));
         assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,true,150_000_000L,limit));
         assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,215_000_000L,limit));
+    }
+    @Test public void interactionDefersHealthySamplingOnlyUntilSettleOrDeadline(){
+        long limit = 256_000_000L;
+        long pss = 150_000_000L;
+        long upper = 170_000_000L;
+        assertEquals(600L,PodProcessMemoryBudget.interactionDeferralMs(1000,1600,1000,0,pss,upper,limit));
+        assertEquals(100L,PodProcessMemoryBudget.interactionDeferralMs(2400,3000,1000,0,pss,upper,limit));
+        assertEquals(0L,PodProcessMemoryBudget.interactionDeferralMs(2500,3100,1000,0,pss,upper,limit));
+        assertEquals(0L,PodProcessMemoryBudget.interactionDeferralMs(1600,1600,1000,0,pss,upper,limit));
+        assertEquals(0L,PodProcessMemoryBudget.interactionDeferralMs(1000,1600,1000,2,pss,upper,limit));
+        assertEquals(0L,PodProcessMemoryBudget.interactionDeferralMs(1000,1600,1000,0,pss,245_000_000L,limit));
+        assertEquals(0L,PodProcessMemoryBudget.interactionDeferralMs(1000,1600,1000,0,0,upper,limit));
     }
 }

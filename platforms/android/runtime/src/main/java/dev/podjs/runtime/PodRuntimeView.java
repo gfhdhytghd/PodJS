@@ -174,6 +174,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 android.view.Display display = getDisplay();
                 float refreshHz = display == null ? 60f : Math.max(1f, display.getRefreshRate());
                 long idleDeadline = inputFree ? frameTime + (long)(1_000_000_000d / refreshHz) : 0;
+                if (activeTouchCount > 0) PodProcessMemoryBudget.noteInteraction();
                 boolean oom = nativeFrame(host, frameTime, trace);
                 // A normal Handler message runs after this Choreographer's
                 // traversal, including the TextureView/HWUI submission.
@@ -887,6 +888,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 + " epochMs=" + System.currentTimeMillis() + " moves=" + tracedMoves);
         }
         if (host == 0) return false;
+        PodProcessMemoryBudget.noteInteraction();
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){pointerDownTime=event.getDownTime();setWarmInput(rasterPager.configured());}
         else if(action==MotionEvent.ACTION_UP||action==MotionEvent.ACTION_CANCEL)setWarmInput(false);
@@ -969,7 +971,10 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     public boolean handleScrollMotion(MotionEvent event) {
-        if (services.handleInlineCrownScroll(event)) return true;
+        if (services.handleInlineCrownScroll(event)) {
+            PodProcessMemoryBudget.noteInteraction();
+            return true;
+        }
         float degrees = scrollDegrees(event);
         if (Float.isNaN(degrees)) return false;
         // Retain unscaled Android motion for applications matching physical device policies.
@@ -1040,7 +1045,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         rotaryRemainder += degrees * 1000f;
         int whole = (int) rotaryRemainder;
         rotaryRemainder -= whole;
-        if (whole != 0 && host != 0) {nativeInput(host, new int[0], new float[0], 0, whole);requestFrame();}
+        if (whole != 0 && host != 0) {
+            PodProcessMemoryBudget.noteInteraction();
+            nativeInput(host, new int[0], new float[0], 0, whole);
+            requestFrame();
+        }
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(!focused&&rasterPager!=null){rasterPager.cancel();setWarmInput(false);}updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
