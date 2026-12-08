@@ -21,9 +21,10 @@ pub extern "C" fn pod_runtime_accessibility_action(
     if !runtime.surface.with_ui(|ui| {
         ui.accepts_accessibility_action(node_id, content_hash, action as u8)
     }) { return ERR_STATE; }
-    runtime.bridge.borrow_mut().events.push_back(
-        json!({"t":"accessibility.action","nodeId":node_id,"action":name}).to_string()
-    );
+    runtime.bridge.borrow_mut().events.push_back(HostEvent::new(
+        json!({"t":"accessibility.action","nodeId":node_id,"action":name}).to_string(),
+        false,
+    ));
     OK
 }
 

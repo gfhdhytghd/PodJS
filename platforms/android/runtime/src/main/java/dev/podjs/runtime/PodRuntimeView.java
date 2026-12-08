@@ -43,18 +43,18 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private volatile HostLifetime hostLifetime;
     private HostLifetime rendererTimingOwner;
     private final Handler serviceHandler = new Handler(Looper.getMainLooper());
-    private final HostTurnQueue completionQueue = new HostTurnQueue(new HostTurnQueue.Poster(){
-        public void post(Runnable job,long delayMs){serviceHandler.postDelayed(job,delayMs);}
-        public void remove(Runnable job){serviceHandler.removeCallbacks(job);}
-    },System::nanoTime);
+    private final PodFrameWorkPoster frameWork = new PodFrameWorkPoster(
+        serviceHandler, this::canScheduleFrameWork, this::interactiveFrameWork,
+        this::frameIntervalNanos);
+    private final HostTurnQueue completionQueue = new HostTurnQueue(
+        frameWork, System::nanoTime, frameWork::deadline);
     private final HostEffectPump effectPump=new HostEffectPump(
         ()->nativePollEffect(host),()->nativePollNet(host),this::dispatchHostEffect,this::handleNetwork,System::nanoTime);
     private PodHostWatchdog hangWatchdog;
     private HostLifetime queuedJobTurn;
-    private Runnable jobContinuation;
     private boolean effectsPending;
-    private boolean serviceTurnRunning;
     private HostLifetime queuedServiceTurn;
+    private HostLifetime serviceRetry;
     private boolean rootSwipeEnabled = true;
     private final PodAccessibility accessibility;
     private boolean accessibilityEnabled;
@@ -109,7 +109,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             // SCREEN_OFF can precede Activity.onPause. Run a nonvisual guest turn
             // inline so durable checkpoints complete before this receiver returns.
             hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
-            try {pumpNativeServices(host,false);drainHostEffects(false,true);}
+            try {pumpCheckpointServices(host);drainHostEffects(false,true);}
             finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
         }
     };
@@ -171,9 +171,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 }
                 boolean trace = traceFrames();
                 boolean inputFree = (!rasterContact||rasterPager.coldDrag()) && activeTouchCount == 0;
-                android.view.Display display = getDisplay();
-                float refreshHz = display == null ? 60f : Math.max(1f, display.getRefreshRate());
-                long idleDeadline = inputFree ? frameTime + (long)(1_000_000_000d / refreshHz) : 0;
+                long idleDeadline = inputFree ? frameTime + frameIntervalNanos() : 0;
                 if (activeTouchCount > 0) PodProcessMemoryBudget.noteInteraction();
                 boolean oom = nativeFrame(host, frameTime, trace);
                 // A normal Handler message runs after this Choreographer's
@@ -239,6 +237,24 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             if (active && host!=0 && (activeTouchCount>0||nativeNeedsFrame(host))) requestFrame();
         }
     };
+
+    private boolean canScheduleFrameWork() {
+        return lifecycleState == 0 && isAvailable() && getWindowVisibility() == VISIBLE;
+    }
+
+    private boolean interactiveFrameWork() {
+        return activeTouchCount > 0 || rasterContact || frameScheduled;
+    }
+
+    private long frameIntervalNanos() {
+        android.view.Display display = getDisplay();
+        float refreshHz = display == null ? 60f : Math.max(1f, display.getRefreshRate());
+        return (long)(1_000_000_000d / refreshHz);
+    }
+
+    private void requestDemandedFrame() {
+        if (host != 0 && active && (activeTouchCount > 0 || nativeNeedsFrame(host))) requestFrame();
+    }
 
     private static double nanosToMs(long nanos) { return nanos / 1_000_000.0; }
     private static String distributionMs(FrameTimingWindow.Distribution value) {
@@ -310,15 +326,14 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private void pumpServicesWhileSuspended() {
         if (host == 0 || lifecycleState == 0) return;
         hangPhase(MainThreadWatchdog.Phase.SERVICE);
-        try {pumpNativeServices(host,false);drainHostEffects(false);}
+        try {queueServiceTurn(hostLifetime);}
         finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
     }
 
     private void setHost(long handle) {
         completionQueue.clear();
         effectPump.reset();
-        if(jobContinuation!=null)serviceHandler.removeCallbacks(jobContinuation);
-        queuedJobTurn=null;jobContinuation=null;effectsPending=false;
+        queuedJobTurn=null;queuedServiceTurn=null;serviceRetry=null;effectsPending=false;
         if(hangWatchdog!=null){hangWatchdog.close();hangWatchdog=null;}
         if(rasterPager!=null)rasterPager.reset();
         if(rasterRing!=null){rasterRing.disable();services.layerInput.buffers.clear();}
@@ -352,24 +367,33 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private void scheduleJobContinuation(final HostLifetime owner){
         if(!ownsHost(owner)||queuedJobTurn==owner||(!effectsPending&&!nativeHasPendingJobs(owner.handle)))return;
         queuedJobTurn=owner;
-        jobContinuation=()->{
-            if(!ownsHost(owner)||queuedJobTurn!=owner)return;
-            queuedJobTurn=null;jobContinuation=null;
+        completionQueue.post(() -> {
+            if (!ownsHost(owner) || queuedJobTurn != owner) return;
+            queuedJobTurn = null;
             hangPhase(MainThreadWatchdog.Phase.JOBS);
-            try{
-                if (nativePumpJobs(owner.handle)) PodProcessMemoryBudget.recoverGuestMemory();
-                drainHostEffects(lifecycleState==0);
-            }finally{
+            try {
+                int micros = frameWork.remainingMicros();
+                if (micros > 0 && nativeHasPendingJobs(owner.handle)) {
+                    android.os.Trace.beginSection("PodJS.jobSlice");
+                    try {
+                        handlePumpStatus(owner, nativePumpJobSlice(owner.handle, micros));
+                    } finally {
+                        android.os.Trace.endSection();
+                    }
+                }
+                drainSliceEffects();
+            } finally {
                 hangPhase(MainThreadWatchdog.Phase.IDLE);
                 scheduleJobContinuation(owner);
-                requestFrame();
+                requestDemandedFrame();
             }
-        };
-        // A real looper boundary, coalesced and never postponed by more work.
-        // Delay gives due input/Choreographer work priority without stopping IO
-        // when no frames arrive (background, surface loss, static content).
-        serviceHandler.postDelayed(jobContinuation,HostTurnQueue.YIELD_MS);
+        });
     }
+
+    private void drainSliceEffects() {
+        effectsPending = effectPump.drainBefore(lifecycleState == 0, false, frameWork.deadline());
+    }
+
     private void destroyHost() {
         PodShellProvider.detach(this);
         long previous = host;
@@ -422,36 +446,68 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final SlowServiceCallbacks slowServiceCallbacks;
     private int guestCallbackLogs;
     private boolean serviceTraceGuestEnabled;
-    private void postHostCompletion(HostLifetime owner, Runnable completion) {
+    private void postHostCompletion(HostLifetime owner, java.util.function.BooleanSupplier completion) {
         postHostCompletion(owner,completion,null);
     }
-    private void postHostCompletion(HostLifetime owner, Runnable completion, ServiceResultTrace.Completion category) {
+    private void postHostCompletion(HostLifetime owner, java.util.function.BooleanSupplier completion, ServiceResultTrace.Completion category) {
         postHostCompletion(owner,completion,category,null,false);
     }
-    private void postHostCompletion(HostLifetime owner,Runnable completion,ServiceResultTrace.Completion category,String method,boolean status) {
+    private void postHostCompletion(HostLifetime owner,java.util.function.BooleanSupplier completion,ServiceResultTrace.Completion category,String method,boolean status) {
         if (owner == null) return;
-        completionQueue.post(() -> {
-            if (!ownsHost(owner)) return;
-            hangPhase(MainThreadWatchdog.Phase.SERVICE);
-            long began=category==null&&method==null?0:System.nanoTime();
-            if(category!=null)android.os.Trace.beginSection("PodJS.serviceCompletion");
-            try {
-                completion.run();
-                pumpServiceResults(owner);
-            } finally {
-                if(category!=null) {
-                    android.os.Trace.endSection();
-                    String record=serviceResultTrace.finish(category,System.nanoTime()-began);
-                    if(record!=null)android.util.Log.i("PodJSService",record);
+        completionQueue.post(new Runnable() {
+            private boolean waitingForRoom;
+
+            @Override public void run() {
+                if (!ownsHost(owner)) return;
+                hangPhase(MainThreadWatchdog.Phase.SERVICE);
+                long began=category==null&&method==null?0:System.nanoTime();
+                if(category!=null)android.os.Trace.beginSection("PodJS.serviceCompletion");
+                try {
+                    if (waitingForRoom) {
+                        // Alternate retry and drain turns even if posting a
+                        // large reply consumed the previous slice by itself.
+                        pumpCompletionSlice(owner);
+                        waitingForRoom = false;
+                        completionQueue.retryFirst(this);
+                        return;
+                    }
+                    if (completion.getAsBoolean()) {
+                        pumpCompletionSlice(owner);
+                    } else {
+                        waitingForRoom = true;
+                        completionQueue.retryFirst(this);
+                    }
+                } finally {
+                    if(category!=null) {
+                        android.os.Trace.endSection();
+                        String record=serviceResultTrace.finish(category,System.nanoTime()-began);
+                        if(record!=null)android.util.Log.i("PodJSService",record);
+                    }
+                    String slow=slowServiceCallbacks.finish(method,status,System.nanoTime()-began);
+                    if(slow!=null)android.util.Log.w("PodJSPerf",slow);
+                    hangPhase(MainThreadWatchdog.Phase.IDLE);
+                    scheduleJobContinuation(owner);
+                    requestDemandedFrame();
                 }
-                String slow=slowServiceCallbacks.finish(method,status,System.nanoTime()-began);
-                if(slow!=null)android.util.Log.w("PodJSPerf",slow);
-                hangPhase(MainThreadWatchdog.Phase.IDLE);
-                scheduleJobContinuation(owner);
-                requestFrame();
             }
         });
     }
+
+    private void pumpCompletionSlice(HostLifetime owner) {
+        int micros = frameWork.remainingMicros();
+        if (micros == 0 || serviceRetry == owner) {
+            queueServiceTurn(owner);
+            return;
+        }
+        android.os.Trace.beginSection("PodJS.serviceSlice");
+        try {
+            handlePumpStatus(owner, nativePumpServiceSlice(owner.handle, lifecycleState == 0, micros));
+            drainSliceEffects();
+        } finally {
+            android.os.Trace.endSection();
+        }
+    }
+
     private void receiveServiceEvent(String event) {
         HostLifetime owner = hostLifetime;
         if (owner == null) return;
@@ -489,42 +545,46 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 nativePostEvent(owner.handle,"{\"t\":\"diagnostic.serviceTrace\",\"enabled\":true}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
                 serviceTraceGuestEnabled=true;
             }
-            nativePostEvent(owner.handle, bytes);
+            // Queue-full is retryable. Leave this completion at the head of
+            // the mailbox until native has room, with newer replies behind it.
+            return nativePostEvent(owner.handle, bytes) != -2;
         },category,callbackMethod,callbackStatus);
     }
-    private void queueServiceRetry(HostLifetime owner, long delayMs) {
-        if (queuedServiceTurn == owner) return;
+    private void queueServiceTurn(HostLifetime owner) {
+        if (!ownsHost(owner) || queuedServiceTurn == owner || serviceRetry == owner) return;
         queuedServiceTurn = owner;
-        serviceHandler.postDelayed(() -> {
-            if (queuedServiceTurn != owner) return;
+        completionQueue.post(() -> {
+            if (!ownsHost(owner) || queuedServiceTurn != owner) return;
             queuedServiceTurn = null;
-            pumpServiceResults(owner);
-        }, delayMs);
-    }
-
-    private void pumpServiceResults(HostLifetime owner) {
-        if (Looper.myLooper() != Looper.getMainLooper()) throw new IllegalStateException("Service turns require the main looper");
-        if (!ownsHost(owner)) return;
-        if (serviceTurnRunning) {
-            queueServiceRetry(owner, 0);
-            return;
-        }
-        serviceTurnRunning = true;
-        try {
-            boolean deferred = pumpNativeServices(owner.handle,lifecycleState == 0);
-            if (ownsHost(owner)) {
-                if (deferred) queueServiceRetry(owner, 250);
-                drainHostEffects(lifecycleState == 0);
+            hangPhase(MainThreadWatchdog.Phase.SERVICE);
+            try {
+                pumpCompletionSlice(owner);
+            } finally {
+                hangPhase(MainThreadWatchdog.Phase.IDLE);
+                scheduleJobContinuation(owner);
+                requestDemandedFrame();
             }
-        } finally { serviceTurnRunning = false;requestFrame(); }
+        });
     }
 
-    private boolean pumpNativeServices(long handle, boolean resultsOnly) {
-        // Keep these in sync with the status codes in podjs_runtime.h.
-        final int serviceDeferred = -4, guestOutOfMemory = -5;
-        int status = resultsOnly ? nativePumpServiceResults(handle) : nativePumpServices(handle);
-        if (status == guestOutOfMemory) PodProcessMemoryBudget.recoverGuestMemory();
-        return status == serviceDeferred || status == guestOutOfMemory;
+    private void handlePumpStatus(HostLifetime owner, int status) {
+        final int pending = 2, serviceDeferred = -4, guestOutOfMemory = -5;
+        if (status == pending) {
+            queueServiceTurn(owner);
+        } else if (status == serviceDeferred || status == guestOutOfMemory) {
+            if (status == guestOutOfMemory) PodProcessMemoryBudget.recoverGuestMemory();
+            if (serviceRetry == owner) return;
+            serviceRetry = owner;
+            serviceHandler.postDelayed(() -> {
+                if (serviceRetry != owner) return;
+                serviceRetry = null;
+                queueServiceTurn(owner);
+            }, 250);
+        }
+    }
+
+    private void pumpCheckpointServices(long handle) {
+        if (nativePumpServices(handle) == -5) PodProcessMemoryBudget.recoverGuestMemory();
     }
 
     public PodRuntimeView(Context context, String targetId) {
@@ -772,7 +832,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         // The worker prepared and presented frame zero, including its first
         // mapped font uploads. Continue guest/service turns on the main loop.
         long pumpBegan = PodStartupTrace.now();
-        pumpServiceResults(hostLifetime);
+        queueServiceTurn(hostLifetime);
         PodStartupTrace.stage("firstServiceResults", pumpBegan);
         Choreographer.getInstance().removeFrameCallback(frameCallback);frameScheduled=false;
         if (active) requestFrame();
@@ -1031,10 +1091,16 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             JSONObject responseHeaders = new JSONObject();
             for (Map.Entry<String, java.util.List<String>> entry : connection.getHeaderFields().entrySet()) if (entry.getKey() != null && !entry.getValue().isEmpty()) responseHeaders.put(entry.getKey(), entry.getValue().get(0));
             byte[] body = output.toByteArray(); String finalUrl = connection.getURL().toString(); String encodedHeaders = responseHeaders.toString();
-            postHostCompletion(owner, () -> nativeCompleteHttp(owner.handle, handle, status, finalUrl, encodedHeaders, body));
+            postHostCompletion(owner, () -> {
+                nativeCompleteHttp(owner.handle, handle, status, finalUrl, encodedHeaders, body);
+                return true;
+            });
         } catch (Exception error) {
             String message = error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage();
-            postHostCompletion(owner, () -> nativeFailHttp(owner.handle, handle, "network_error", message));
+            postHostCompletion(owner, () -> {
+                nativeFailHttp(owner.handle, handle, "network_error", message);
+                return true;
+            });
         } finally {
             if (connection != null) { requests.remove(handle, connection); connection.disconnect(); }
         }
@@ -1102,7 +1168,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private void flushActivityState() {
         if(host==0)return;
         hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
-        try {pumpNativeServices(host,false);drainHostEffects(false,true);}
+        try {pumpCheckpointServices(host);drainHostEffects(false,true);}
         finally {hangPhase(MainThreadWatchdog.Phase.IDLE);}
     }
     public String savedActivityState() { flushActivityState(); return services.activityState.saved(); }
@@ -1121,7 +1187,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native byte[] nativeTakeBytes(long host,int id);
     private static native int nativePutBytes(long host,byte[] bytes);
     private static native void nativeDropBytes(long host,int id);
-    private static native void nativePostEvent(long host, byte[] event);
+    private static native int nativePostEvent(long host, byte[] event);
     private static native void nativeAccessibilityEnabled(long host, boolean enabled);
     private static native byte[] nativeAccessibilitySnapshot(long host, long[] metadata);
     private static native boolean nativeAccessibilityAction(long host, int id, long hash, int action);
@@ -1147,8 +1213,8 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native void nativeEndSlide(long host);
     private static native void nativeInput(long host, int[] ids, float[] xy, int count, int rotaryMilliDegrees);
     private static native int nativePumpServices(long host);
-    private static native int nativePumpServiceResults(long host);
-    private static native boolean nativePumpJobs(long host);
+    private static native int nativePumpServiceSlice(long host, boolean resultsOnly, int micros);
+    private static native int nativePumpJobSlice(long host, int micros);
     private static native boolean nativeHasPendingJobs(long host);
     private static native boolean nativeHasContent(long host);
     private static native void nativeRenderCheckpoint(long host,long sequence);

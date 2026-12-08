@@ -21,8 +21,11 @@ final class HostEffectPump {
     }
     void reset(){nextNetwork=false;}
     boolean drain(boolean foreground,boolean checkpoint){
-        long began=clock.getAsLong();int count=0,empty=0;
-        while(checkpoint||(count<64&&(count==0||clock.getAsLong()-began<HostTurnQueue.BUDGET_NS))){
+        return drainBefore(foreground, checkpoint, clock.getAsLong()+HostTurnQueue.BUDGET_NS);
+    }
+    boolean drainBefore(boolean foreground, boolean checkpoint, long deadline) {
+        int count=0,empty=0;
+        while(checkpoint||(count<64&&clock.getAsLong()<deadline)){
             boolean net=nextNetwork;nextNetwork=!nextNetwork;
             String value=(net?network:effects).get();
             if(value==null){if(++empty==2)return false;continue;}

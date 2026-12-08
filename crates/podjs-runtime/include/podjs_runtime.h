@@ -317,6 +317,12 @@ int32_t pod_runtime_pump_services(PodRuntime *runtime);
  * Does not advance the frame clock, layout/animation, or draw snapshot. Hosts
  * must serialize this call with frames and runtime destruction. */
 int32_t pod_runtime_pump_service_results(PodRuntime *runtime);
+/* Cooperative service/job slices. A callback or job is atomic. Return
+ * SLICE_PENDING when the event FIFO needs another service slice. Promise
+ * continuation demand is reported by pod_runtime_has_pending_jobs. */
+#define POD_RUNTIME_SLICE_PENDING 2
+int32_t pod_runtime_pump_service_slice(PodRuntime *runtime, bool results_only, uint32_t max_micros);
+int32_t pod_runtime_pump_job_slice(PodRuntime *runtime, uint32_t max_micros);
 /* Cooperative interactive scheduling. Zero/zero keeps legacy behavior; other
  * valid budgets are 1..4096 jobs and 1..16000 microseconds. One JS job is atomic
  * and may exceed this target. Callers must schedule a host continuation while

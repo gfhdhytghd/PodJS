@@ -237,3 +237,100 @@ fn atomic_job_overrun_is_counted_without_interrupting_its_state_mutations() {
     let v:Value=serde_json::from_str(cstr(pod_runtime_poll_effect(r)).unwrap()).unwrap();assert_eq!(v,json!({"state":2}));
     pod_runtime_destroy(r);
 }
+
+#[test]
+fn service_slices_yield_between_callbacks_and_finish_promises_in_fifo_order() {
+    let source = r#"
+        globalThis.seen = [];
+        globalThis.settled = [];
+        globalThis.frame = () => {};
+        globalThis.__pocketPumpServices = () => {
+            while (pod.dispatchEvent(event => {
+                seen.push(event.id);
+                Promise.resolve().then(() => settled.push(event.id));
+                testAtomicWork();
+            })) {}
+        };
+    "#;
+    let runtime = job_runtime(source);
+    assert_eq!(pod_runtime_set_job_budget(runtime, 64, 2_000), OK);
+    const REPLIES: u32 = 12;
+    // Each callback consumes the budget. This tests where the pump yields
+    // without asserting a wall-clock upper bound on a loaded test machine.
+    runtime_mut(runtime).unwrap().guest.with(|ctx| {
+        let work = Function::new(ctx.clone(), || {
+            let began = Instant::now();
+            while began.elapsed() < std::time::Duration::from_millis(3) {
+                std::hint::spin_loop();
+            }
+        }).unwrap();
+        ctx.globals().set("testAtomicWork", work).unwrap();
+    });
+    for id in 0..REPLIES {
+        let event = CString::new(json!({"t":"service.result","id":id}).to_string()).unwrap();
+        assert_eq!(pod_runtime_post_event(runtime, event.as_ptr()), OK);
+    }
+    let read = |name: &str| runtime_mut(runtime).unwrap().guest.with(|ctx| {
+        ctx.globals().get::<_, Vec<u32>>(name).unwrap()
+    });
+
+    for _ in 0..64 {
+        let before = read("seen").len();
+        let status = pod_runtime_pump_service_slice(runtime, true, 2_000);
+        let after = read("seen").len();
+        assert!(after - before <= 1);
+        if status == OK {
+            assert_eq!(after, REPLIES as usize);
+            break;
+        }
+        assert_eq!(status, SLICE_PENDING);
+    }
+    assert_eq!(read("seen"), (0..REPLIES).collect::<Vec<_>>());
+    for _ in 0..64 {
+        if !pod_runtime_has_pending_jobs(runtime) { break; }
+        assert_eq!(pod_runtime_pump_job_slice(runtime, 2_000), OK);
+    }
+    assert!(!pod_runtime_has_pending_jobs(runtime));
+    assert_eq!(read("settled"), read("seen"));
+
+    // The pre-slice entry point reproduces a >32 ms callback burst even
+    // with the same 2 ms QuickJS job budget configured.
+    for id in REPLIES..2 * REPLIES {
+        let event = CString::new(json!({"t":"service.result","id":id}).to_string()).unwrap();
+        assert_eq!(pod_runtime_post_event(runtime, event.as_ptr()), OK);
+    }
+    let began = Instant::now();
+    assert_eq!(pod_runtime_pump_service_results(runtime), OK);
+    assert!(began.elapsed() >= std::time::Duration::from_millis(36));
+    assert_eq!(read("seen"), (0..2 * REPLIES).collect::<Vec<_>>());
+    pod_runtime_destroy(runtime);
+}
+
+#[test]
+fn nonvisual_results_do_not_request_an_idle_frame_but_host_input_does() {
+    let source = r#"
+        globalThis.__pocketNeedsFrame = () => false;
+        globalThis.__pocketPumpServices = () => {
+            while (pod.dispatchEvent(() => {})) {}
+        };
+        globalThis.frame = globalThis.__pocketPumpServices;
+    "#;
+    let runtime = job_runtime(source);
+    assert_eq!(pod_runtime_set_job_budget(runtime, 64, 2_000), OK);
+    assert_eq!(pod_runtime_frame(runtime, std::ptr::null()), OK);
+    let owner = runtime_mut(runtime).unwrap();
+    owner.surface.with_ui(|ui| { ui.draw(); });
+    assert!(!pod_runtime_needs_frame(runtime));
+
+    let reply = c"{\"t\":\"service.result\"}";
+    assert_eq!(pod_runtime_post_event(runtime, reply.as_ptr()), OK);
+    assert_eq!(pod_runtime_pump_service_slice(runtime, true, 4_000), OK);
+    assert!(!pod_runtime_needs_frame(runtime));
+
+    let input = c"{\"t\":\"back\"}";
+    assert_eq!(pod_runtime_post_event(runtime, input.as_ptr()), OK);
+    assert!(pod_runtime_needs_frame(runtime));
+    assert_eq!(pod_runtime_frame(runtime, std::ptr::null()), OK);
+    assert!(!pod_runtime_needs_frame(runtime));
+    pod_runtime_destroy(runtime);
+}

@@ -68,6 +68,7 @@ pub const QUICKJS_BYTECODE_FORMAT: &str = "quickjs-rquickjs-0.12.2-bc26-le-v1";
 pub const QUICKJS_BYTECODE_VERSION: u32 = 26;
 const OK: i32 = 0;
 const IDLE: i32 = 1;
+const SLICE_PENDING: i32 = 2;
 const ERR_ARGUMENT: i32 = -1;
 const ERR_STATE: i32 = -2;
 const ERR_GUEST: i32 = -3;
@@ -234,8 +235,10 @@ pub struct PodRuntimePerfStats {
 struct PodBridge {
     bytes: byte_bridge::ByteBridge,
     texture_memory: BTreeMap<i32,std::sync::Arc<memory_budget::Lease>>,
-    events: VecDeque<String>,
+    events: VecDeque<HostEvent>,
     service_results_only: bool,
+    event_deadline: Option<Instant>,
+    events_yielded: bool,
     frame_deadline: Option<Instant>,
     warmed_textures: Vec<i32>,
     frame_preparation_requested: bool,
@@ -248,6 +251,7 @@ struct PodBridge {
 struct HostTransportInner {
     commands: VecDeque<String>,
     completions: VecDeque<TransportCompletion>,
+    single_completion: bool,
 }
 
 #[derive(Clone, Default)]
@@ -283,13 +287,21 @@ impl HttpTransport for HostTransport {
     }
 
     fn drain(&mut self, output: &mut Vec<TransportCompletion>) {
-        output.extend(self.inner.borrow_mut().completions.drain(..));
+        let mut inner = self.inner.borrow_mut();
+        if inner.single_completion {
+            output.extend(inner.completions.pop_front());
+        } else {
+            output.extend(inner.completions.drain(..));
+        }
     }
 }
 
 pub struct PodRuntime {
     last_glyph:Option<std::sync::Arc<[u8]>>,
     guest: Guest,
+    job_budget: Option<pocket_mod::JobBudget>,
+    frame_events_yielded: bool,
+    frame_input_pending: bool,
     surface: UiSurface,
     fs: Rc<RefCell<FsModule>>,
     net: NetSurface<HostTransport>,
@@ -507,19 +519,32 @@ fn budget_upload_texture(surface:&UiSurface,bridge:Option<&Rc<RefCell<PodBridge>
     handle
 }
 
-fn is_service_event(raw: &str) -> bool {
-    #[derive(serde::Deserialize)]
-    struct EventType<'a> {
-        #[serde(borrow)]
-        t: Option<std::borrow::Cow<'a, str>>,
-    }
-    serde_json::from_str::<EventType<'_>>(raw)
-        .is_ok_and(|event| matches!(event.t.as_deref(), Some("service.result" | "browser.auth.status")))
+struct HostEvent {
+    raw: String,
+    service_result: bool,
 }
 
-fn next_pod_event(bridge: &PodBridge) -> Option<usize> {
+impl HostEvent {
+    fn new(raw: String, service_result: bool) -> Self {
+        Self { raw, service_result }
+    }
+}
+
+fn has_eligible_event(bridge: &PodBridge) -> bool {
     if bridge.service_results_only {
-        bridge.events.iter().position(|raw| is_service_event(raw))
+        bridge.events.iter().any(|event| event.service_result)
+    } else {
+        !bridge.events.is_empty()
+    }
+}
+
+fn next_pod_event(bridge: &mut PodBridge) -> Option<usize> {
+    if bridge.event_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        bridge.events_yielded |= has_eligible_event(bridge);
+        return None;
+    }
+    if bridge.service_results_only {
+        bridge.events.iter().position(|event| event.service_result)
     } else {
         (!bridge.events.is_empty()).then_some(0)
     }
@@ -530,16 +555,16 @@ fn take_pod_event<'js>(ctx: Ctx<'js>, bridge: &mut PodBridge) -> rquickjs::Resul
     let Some(index) = index else { return Ok(None) };
     // Parse before removing the event. The next turn retains the reply if
     // QuickJS cannot allocate its value.
-    let event = ctx.json_parse(bridge.events[index].as_bytes())?;
+    let event = ctx.json_parse(bridge.events[index].raw.as_bytes())?;
     bridge.events.remove(index);
     Ok(Some(event))
 }
 
 fn dispatch_pod_event<'js>(ctx: Ctx<'js>, dispatch: Function<'js>, bridge: &RefCell<PodBridge>) -> rquickjs::Result<bool> {
-    let (index, event, raw) = {
+    let (index, event, queued) = {
         let mut bridge = bridge.borrow_mut();
-        let Some(index) = next_pod_event(&bridge) else { return Ok(false) };
-        let event = ctx.json_parse(bridge.events[index].as_bytes())?;
+        let Some(index) = next_pod_event(&mut bridge) else { return Ok(false) };
+        let event = ctx.json_parse(bridge.events[index].raw.as_bytes())?;
         (index, event, bridge.events.remove(index).unwrap())
     };
     let denials = memory_budget::denial_count();
@@ -547,13 +572,13 @@ fn dispatch_pod_event<'js>(ctx: Ctx<'js>, dispatch: Function<'js>, bridge: &RefC
     let result = dispatch.call::<_, ()>((event,));
     if result.is_err()
         && (memory_budget::denial_count() != denials || memory_budget::oom_count() != ooms)
-        && is_service_event(&raw)
+        && queued.service_result
     {
         // The callback may need to construct a rejection before it can settle
         // the request. Retry the queued reply without repeating host IO.
         let mut bridge = bridge.borrow_mut();
         let index = index.min(bridge.events.len());
-        bridge.events.insert(index, raw);
+        bridge.events.insert(index, queued);
     }
     result.map(|()| true)
 }
@@ -655,12 +680,20 @@ fn mount_pod(
                 if b.events.is_empty() {
                     return None;
                 };
+                if b.event_deadline.is_some() {
+                    let index = next_pod_event(&mut b)?;
+                    let event = b.events.remove(index).unwrap();
+                    // This legacy API delivers one atomic batch per call. Keep
+                    // the remainder in the native FIFO for the next pump.
+                    b.events_yielded |= has_eligible_event(&b);
+                    return Some(format!("[{}]", event.raw));
+                }
                 let events = if b.service_results_only {
                     let mut results = Vec::new();
                     let mut retained = VecDeque::new();
                     for event in b.events.drain(..) {
-                        if is_service_event(&event) {
-                            results.push(event);
+                        if event.service_result {
+                            results.push(event.raw);
                         } else {
                             retained.push_back(event);
                         }
@@ -668,7 +701,7 @@ fn mount_pod(
                     b.events = retained;
                     results
                 } else {
-                    b.events.drain(..).collect::<Vec<_>>()
+                    b.events.drain(..).map(|event| event.raw).collect::<Vec<_>>()
                 };
                 if events.is_empty() {
                     return None;
@@ -687,7 +720,7 @@ fn mount_pod(
                         && value.get("method").and_then(Value::as_str).is_some_and(|m|m.starts_with("acoustic."));
                     let mut bridge=b.borrow_mut();
                     if acoustic && !serde_json::from_str::<Vec<String>>(&bridge.capabilities).unwrap_or_default().iter().any(|c|c=="debug.acoustic") {
-                        bridge.events.push_back(json!({"t":"service.result","id":value.get("id"),"ok":false,"code":"permission_denied","message":"Acoustic capability not granted"}).to_string());
+                        bridge.events.push_back(HostEvent::new(json!({"t":"service.result","id":value.get("id"),"ok":false,"code":"permission_denied","message":"Acoustic capability not granted"}).to_string(), true));
                     } else {bridge.effects.push_back(line);}
                 }
             })?,
@@ -947,6 +980,8 @@ fn create_runtime(config: *const PodRuntimeConfig, use_display_density: bool) ->
         texture_memory:BTreeMap::new(),
         events: VecDeque::new(),
         service_results_only: false,
+        event_deadline: None,
+        events_yielded: false,
         frame_deadline: None,
         warmed_textures: Vec::new(),
         frame_preparation_requested: false,
@@ -971,6 +1006,9 @@ fn create_runtime(config: *const PodRuntimeConfig, use_display_density: bool) ->
     let net = NetSurface::new(transport.clone());
     Box::into_raw(Box::new(PodRuntime {
         guest,
+        job_budget: None,
+        frame_events_yielded: false,
+        frame_input_pending: false,
         surface,
         last_glyph:None,
         fs,
@@ -1527,7 +1565,7 @@ pub extern "C" fn pod_runtime_set_lifecycle(runtime: *mut PodRuntime, state: u32
         .bridge
         .borrow_mut()
         .events
-        .push_back(json!({ "t": "lifecycle", "state": state_name }).to_string());
+        .push_back(HostEvent::new(json!({ "t": "lifecycle", "state": state_name }).to_string(), false));
     OK
 }
 
@@ -1546,7 +1584,7 @@ pub extern "C" fn pod_runtime_set_theme(runtime: *mut PodRuntime, theme: *const 
         .bridge
         .borrow_mut()
         .events
-        .push_back(json!({ "t": "theme", "theme": theme }).to_string());
+        .push_back(HostEvent::new(json!({ "t": "theme", "theme": theme }).to_string(), false));
     OK
 }
 
@@ -1599,12 +1637,19 @@ pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *cons
     if !event.is_object() { return ERR_ARGUMENT; }
     let mut bridge = runtime.bridge.borrow_mut();
     if bridge.events.len() >= 256
-        || bridge.events.iter().map(String::len).sum::<usize>() + raw.len() > 4 * 1024 * 1024
+        || bridge.events.iter().map(|event| event.raw.len()).sum::<usize>() + raw.len() > 4 * 1024 * 1024
     {
         set_error("host event queue full; retain and retry after guest drain");
         return ERR_STATE;
     }
-    bridge.events.push_back(raw.to_owned());
+    let service_result = matches!(
+        event.get("t").and_then(Value::as_str),
+        Some("service.result" | "browser.auth.status")
+    );
+    bridge.events.push_back(HostEvent::new(raw.to_owned(), service_result));
+    // Non-result host input must still wake a passive foreground guest.
+    // Clear this one-shot demand when the frame has a chance to consume it.
+    runtime.frame_input_pending |= runtime.job_budget.is_some() && !service_result;
     drop(bridge);
     collect_memory_pressure(&runtime.guest, &event, memory_budget::limit() > 0);
     OK
@@ -1638,19 +1683,23 @@ pub extern "C" fn pod_runtime_pump_services(runtime: *mut PodRuntime) -> i32 {
 }
 
 fn call_service_pump(guest: &Guest) -> anyhow::Result<()> {
-    let result = guest.with(|ctx| {
+    let result = invoke_service_pump(guest);
+    if result.is_ok() {
+        guest.drain_jobs();
+    }
+    guest.keep_collection_below_limit();
+    result
+}
+
+fn invoke_service_pump(guest: &Guest) -> anyhow::Result<()> {
+    guest.with(|ctx| {
         let pump: rquickjs::Value = ctx.globals().get("__pocketPumpServices").catch(&ctx)
             .map_err(|error| anyhow::anyhow!("{error}"))?;
         if let Some(pump) = pump.as_function() {
             pump.call::<_, ()>(()).catch(&ctx).map_err(|error| anyhow::anyhow!("{error}"))?;
         }
         Ok(())
-    });
-    if result.is_ok() {
-        guest.drain_jobs();
-    }
-    guest.keep_collection_below_limit();
-    result
+    })
 }
 
 /// Opt-in interactive host budget. No ABI struct is enlarged; existing hosts
@@ -1662,6 +1711,7 @@ pub extern "C" fn pod_runtime_set_job_budget(runtime: *mut PodRuntime, max_jobs:
         if !(1..=4096).contains(&max_jobs) || !(1..=16000).contains(&max_micros) { return ERR_ARGUMENT; }
         Some(pocket_mod::JobBudget { max_jobs, max_time: std::time::Duration::from_micros(max_micros as u64) })
     };
+    runtime.job_budget = budget;
     runtime.guest.set_job_budget(budget);
     OK
 }
@@ -1706,6 +1756,81 @@ pub extern "C" fn pod_runtime_pump_service_results(runtime: *mut PodRuntime) -> 
     let result = call_service_pump(&runtime.guest);
     runtime.bridge.borrow_mut().service_results_only = previous_mode;
     finish_service_pump(&runtime.guest, denials, ooms, result)
+}
+
+/// Cooperative service slice. A dispatched callback, transport promotion or
+/// QuickJS job is atomic; check the common deadline before starting more work.
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_pump_service_slice(
+    runtime: *mut PodRuntime, results_only: bool, max_micros: u32,
+) -> i32 {
+    let deadline = Instant::now() + std::time::Duration::from_micros(max_micros.into());
+    let Ok(runtime) = runtime_mut(runtime) else { return ERR_ARGUMENT; };
+    if !(1..=16000).contains(&max_micros) { return ERR_ARGUMENT; }
+    if !runtime.mounted { return ERR_STATE; }
+    let transport_pending = promote_one_completion(runtime);
+    let previous = begin_event_slice(runtime, deadline, results_only);
+    let denials = memory_budget::denial_count();
+    let ooms = memory_budget::oom_count();
+    // Run the realm pumps once even if transport promotion consumed the
+    // budget. Event dispatch honors the deadline, and NET can settle IO
+    // that has already been promoted by this turn.
+    let result = invoke_service_pump(&runtime.guest);
+    if result.is_ok() {
+        drain_jobs_before(runtime, deadline);
+    }
+    runtime.guest.keep_collection_below_limit();
+    let yielded = end_event_slice(runtime, previous);
+    let status = finish_service_pump(&runtime.guest, denials, ooms, result);
+    if status == OK && (yielded || transport_pending) { SLICE_PENDING } else { status }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_pump_job_slice(runtime: *mut PodRuntime, max_micros: u32) -> i32 {
+    let deadline = Instant::now() + std::time::Duration::from_micros(max_micros.into());
+    let Ok(runtime) = runtime_mut(runtime) else { return ERR_ARGUMENT; };
+    if !(1..=16000).contains(&max_micros) { return ERR_ARGUMENT; }
+    if !runtime.mounted { return ERR_STATE; }
+    let previous = begin_event_slice(runtime, deadline, true);
+    let ooms = memory_budget::oom_count();
+    drain_jobs_before(runtime, deadline);
+    let yielded = end_event_slice(runtime, previous);
+    if recover_guest_oom(&runtime.guest, ooms) { ERR_GUEST_OOM }
+    else if yielded { SLICE_PENDING }
+    else { OK }
+}
+
+fn promote_one_completion(runtime: &PodRuntime) -> bool {
+    runtime.transport.inner.borrow_mut().single_completion = true;
+    runtime.net.begin_tick();
+    let mut transport = runtime.transport.inner.borrow_mut();
+    transport.single_completion = false;
+    !transport.completions.is_empty()
+}
+
+fn begin_event_slice(runtime: &PodRuntime, deadline: Instant, results_only: bool) -> bool {
+    let mut bridge = runtime.bridge.borrow_mut();
+    bridge.event_deadline = Some(deadline);
+    bridge.events_yielded = false;
+    std::mem::replace(&mut bridge.service_results_only, results_only)
+}
+
+fn end_event_slice(runtime: &PodRuntime, previous_mode: bool) -> bool {
+    let mut bridge = runtime.bridge.borrow_mut();
+    bridge.service_results_only = previous_mode;
+    bridge.event_deadline = None;
+    std::mem::take(&mut bridge.events_yielded)
+}
+
+fn drain_jobs_before(runtime: &PodRuntime, deadline: Instant) {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() { return; }
+    runtime.guest.set_job_budget(Some(pocket_mod::JobBudget {
+        max_jobs: runtime.job_budget.as_ref().map_or(64, |budget| budget.max_jobs),
+        max_time: remaining,
+    }));
+    runtime.guest.drain_jobs();
+    runtime.guest.set_job_budget(runtime.job_budget);
 }
 
 fn finish_service_pump(guest: &Guest, denials: usize, ooms: usize, result: anyhow::Result<()>) -> i32 {
@@ -1758,10 +1883,15 @@ pub extern "C" fn pod_runtime_frame(runtime: *mut PodRuntime, input: *const PodI
                 .bridge
                 .borrow_mut()
                 .events
-                .push_back(json!({ "t": "axis", "axis": axis, "delta": delta }).to_string());
+                .push_back(HostEvent::new(json!({ "t": "axis", "axis": axis, "delta": delta }).to_string(), false));
         }
     }
-    runtime.net.begin_tick();
+    let transport_pending = if runtime.job_budget.is_some() {
+        promote_one_completion(runtime)
+    } else {
+        runtime.net.begin_tick();
+        false
+    };
     let touches = if input.touches.is_null() || input.touch_count == 0 {
         &[][..]
     } else {
@@ -1780,8 +1910,14 @@ pub extern "C" fn pod_runtime_frame(runtime: *mut PodRuntime, input: *const PodI
     // Keep QuickJS's adaptive foreground threshold. The process ledger
     // requests collection and cache reclamation when pressure rises.
     let ooms = memory_budget::oom_count();
+    runtime.frame_input_pending = false;
     let guest_began = Instant::now();
+    let previous_mode = runtime.job_budget.map(|budget| {
+        begin_event_slice(runtime, guest_began + budget.max_time, false)
+    });
     let result = runtime.guest.frame_with_touch_hits(input.buttons, analog, &words, &hits[..hit_count]);
+    runtime.frame_events_yielded = previous_mode.is_some_and(|mode| end_event_slice(runtime, mode))
+        || transport_pending;
     runtime.guest_micros = guest_began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
     if recover_guest_oom(&runtime.guest, ooms) {
         runtime.surface_tick_micros = 0;
@@ -1852,7 +1988,8 @@ pub extern "C" fn pod_runtime_set_idle_budget(runtime:*mut PodRuntime,micros:u32
 pub extern "C" fn pod_runtime_needs_frame(runtime: *mut PodRuntime) -> bool {
     let Ok(runtime) = runtime_mut(runtime) else { return false; };
     if !runtime.mounted || runtime.lifecycle != 0 { return false; }
-    runtime.bridge.borrow().frame_preparation_requested || runtime.surface.with_ui(|ui| ui.needs_frame()) || runtime.guest.with(|ctx| {
+    runtime.frame_events_yielded || runtime.frame_input_pending
+        || runtime.bridge.borrow().frame_preparation_requested || runtime.surface.with_ui(|ui| ui.needs_frame()) || runtime.guest.with(|ctx| {
         ctx.globals().get::<_, Function>("__pocketNeedsFrame")
             .and_then(|f| f.call::<_, bool>(())).catch(&ctx).unwrap_or(true)
     })
@@ -2253,7 +2390,7 @@ impl PodRuntime {
                 "drawCapacityBytes":self.draw.words.capacity()*4,
                 "accessibilityCapacityBytes":self.accessibility_json.capacity(),
                 "events":bridge.events.len(), "effects":bridge.effects.len(),
-                "eventBytes":bridge.events.iter().map(|v|v.len()).sum::<usize>(),
+                "eventBytes":bridge.events.iter().map(|event|event.raw.len()).sum::<usize>(),
                 "effectBytes":bridge.effects.iter().map(|v|v.len()).sum::<usize>(),
                 "netCommands":self.transport.inner.borrow().commands.len(),
                 "netCompletions":self.transport.inner.borrow().completions.len()},
@@ -2601,7 +2738,7 @@ mod tests {
             let bridge=unsafe {&*runtime}.bridge.borrow();
             if granted {assert_eq!(bridge.effects.len(),1);}else{
                 assert!(bridge.effects.is_empty());
-                let reply:Value=serde_json::from_str(bridge.events.back().unwrap()).unwrap();
+                let reply:Value=serde_json::from_str(&bridge.events.back().unwrap().raw).unwrap();
                 assert_eq!(reply["id"],7);assert_eq!(reply["code"],"permission_denied");assert_eq!(reply["ok"],false);
             }
             drop(bridge);pod_runtime_destroy(runtime);
@@ -3580,9 +3717,9 @@ mod tests {
         assert_eq!(pod_runtime_post_event(runtime, next.as_ptr()), ERR_STATE);
         let bridge = unsafe { &*runtime }.bridge.clone();
         assert_eq!(bridge.borrow().events.len(), 256);
-        assert_eq!(bridge.borrow_mut().events.pop_front().unwrap(), event.to_str().unwrap());
+        assert_eq!(bridge.borrow_mut().events.pop_front().unwrap().raw, event.to_str().unwrap());
         assert_eq!(pod_runtime_post_event(runtime, next.as_ptr()), OK);
-        assert_eq!(bridge.borrow().events.back().unwrap(), next.to_str().unwrap());
+        assert_eq!(bridge.borrow().events.back().unwrap().raw, next.to_str().unwrap());
         bridge.borrow_mut().events.clear();
         let large = CString::new(format!("{{\"x\":\"{}\"}}", "x".repeat(1024 * 1024 - 8))).unwrap();
         assert_eq!(large.as_bytes().len(), 1024 * 1024);
@@ -3866,7 +4003,7 @@ mod tests {
         assert_eq!(node.id, id); // Failed reads do not overwrite a caller's output.
         assert_eq!(pod_runtime_accessibility_action(runtime, id, hash, 1), OK);
         let event = unsafe { &mut *runtime }.bridge.borrow_mut().events.pop_back().unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&event).unwrap(), json!({"t":"accessibility.action","nodeId":id,"action":"activate"}));
+        assert_eq!(serde_json::from_str::<Value>(&event.raw).unwrap(), json!({"t":"accessibility.action","nodeId":id,"action":"activate"}));
         assert_eq!(pod_runtime_accessibility_action(runtime, id, hash ^ 1, 1), ERR_STATE);
         assert_eq!(pod_runtime_accessibility_action(runtime, id, hash, 2), ERR_STATE);
         assert_eq!(pod_runtime_accessibility_action(runtime, id, hash, 3), ERR_ARGUMENT);
