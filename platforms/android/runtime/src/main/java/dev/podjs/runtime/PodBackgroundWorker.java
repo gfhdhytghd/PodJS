@@ -11,6 +11,7 @@ public final class PodBackgroundWorker extends Worker {
     private PodBackgroundRun active;
     public PodBackgroundWorker(Context context, WorkerParameters params) { super(context,params); }
     @Override public Result doWork() {
+        if (PodProcessMemoryBudget.systemUnderPressure()) return Result.retry();
         if (!PodTakeover.ready(getApplicationContext())) return Result.retry();
         String app = getInputData().getString("app"), task = getInputData().getString("task");
         try (PodBackgroundScheduler scheduler = new PodBackgroundScheduler(getApplicationContext())) {

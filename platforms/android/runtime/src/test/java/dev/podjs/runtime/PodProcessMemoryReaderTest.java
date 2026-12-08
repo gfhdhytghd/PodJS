@@ -7,8 +7,10 @@ public class PodProcessMemoryReaderTest {
     static final class Source implements PodProcessMemoryReader.Source {
         PodProcessMemoryReader.Reading local=new PodProcessMemoryReader.Reading(90000,6400);
         PodProcessMemoryReader.Reading system=new PodProcessMemoryReader.Reading(138000,48000);
-        int queries;boolean unavailable;
-        public PodProcessMemoryReader.Reading local(){return local;}
+        int queries,localReads,rollupReads;boolean unavailable;
+        long rollup;
+        public PodProcessMemoryReader.Reading local(){localReads++;return local;}
+        public long rollupKiB(){rollupReads++;return rollup;}
         public PodProcessMemoryReader.Reading system(){queries++;if(unavailable)throw new IllegalStateException("unavailable");return system;}
     }
     @Test public void protectedGraphicsCanMoveAnOtherwisePassingProbeOverTheGate(){
@@ -62,14 +64,49 @@ public class PodProcessMemoryReaderTest {
         }
         try{new PodProcessMemoryReader.Snapshot(new PodProcessMemoryReader.Reading(Long.MAX_VALUE,0),new PodProcessMemoryReader.Reading(1,1),0);fail("overflow accepted");}catch(ArithmeticException expected){}
     }
-    @Test public void memorySamplerBacksOffWhenThereIsHeadroom(){
+    @Test public void memorySamplerUsesFiveSecondsUntilPressure(){
         long limit=256_000_000L;
-        assertEquals(3000L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,150_000_000L,limit));
-        assertEquals(3000L,PodProcessMemoryBudget.nextSampleDelayMs(false,0,false,150_000_000L,limit));
-        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(false,3,false,248_000_000L,limit));
-        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,2,false,150_000_000L,limit));
-        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,true,150_000_000L,limit));
-        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(true,0,false,215_000_000L,limit));
+        assertEquals(5000L,PodProcessMemoryBudget.nextSampleDelayMs(0,false,150_000_000L,limit));
+        assertEquals(5000L,PodProcessMemoryBudget.nextSampleDelayMs(0,false,215_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(3,false,248_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(2,false,150_000_000L,limit));
+        assertEquals(750L,PodProcessMemoryBudget.nextSampleDelayMs(0,true,150_000_000L,limit));
+    }
+    @Test public void healthyRollupSkipsBothAndroidQueriesAndRefreshesGraphicsPeriodically(){
+        Source source=new Source();
+        long[] now={0};
+        PodProcessMemoryReader reader=new PodProcessMemoryReader(source,()->now[0]);
+        assertEquals(131600,reader.budgetKiB(180000,false,0));
+        source.rollup=80000;
+        now[0]=5000;
+        assertEquals(128000,reader.budgetKiB(180000,false,0));
+        assertEquals(1,source.localReads);
+        assertEquals(1,source.queries);
+        now[0]=30000;
+        source.system=new PodProcessMemoryReader.Reading(150000,56000);
+        assertEquals(139600,reader.budgetKiB(180000,false,0));
+        assertEquals(2,source.queries);
+    }
+    @Test public void unavailableOrNearLimitRollupFallsBackAndActiveWatchDecodersBypassIt(){
+        Source source=new Source();
+        PodProcessMemoryReader reader=new PodProcessMemoryReader(source,()->0L);
+        assertEquals(131600,reader.budgetKiB(180000,false,0));
+        assertEquals(131600,reader.budgetKiB(180000,false,0));
+        source.rollup=132000;
+        assertEquals(131600,reader.budgetKiB(180000,false,0));
+        source.rollup=80000;
+        assertEquals(131600,reader.budgetKiB(180000,true,1));
+        assertEquals(4,source.localReads);
+        assertEquals(2,source.rollupReads);
+    }
+    @Test public void rollupParserReadsOnlyAggregatePssInKiB() throws Exception {
+        assertEquals(12500,rollupValue("[rollup]\nRss: 54321 kB\nPss:  12500 kB\nPss_Anon: 10000 kB\n"));
+        assertEquals(0,rollupValue("Pss_Anon: 10000 kB\n"));
+        assertEquals(0,rollupValue("Pss: 10000 B\n"));
+        assertEquals(0,rollupValue("Pss: 99999999999999999999 kB\n"));
+    }
+    private static long rollupValue(String content)throws Exception {
+        return PodProcessMemoryReader.readRollupKiB(new java.io.BufferedReader(new java.io.StringReader(content)));
     }
     @Test public void interactionDefersHealthySamplingOnlyUntilSettleOrDeadline(){
         long limit = 256_000_000L;

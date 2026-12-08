@@ -75,7 +75,7 @@ public final class PodCloudWorker extends Worker {
         try{
             // Do not construct/compile a guest while playback or idle CPU debt
             // prevents useful work. WorkManager owns the retry timer.
-            if(HostWorkPriority.DEVICE.mediaActive()||System.currentTimeMillis()<PodCloudWork.cpuNotBefore(context)){status="backoff";outcomeCode="admission_deferred";return Result.retry();}
+            if(HostWorkPriority.DEVICE.mediaActive()||!PodProcessMemoryBudget.admitBackground()||System.currentTimeMillis()<PodCloudWork.cpuNotBefore(context)){status="backoff";outcomeCode="admission_deferred";return Result.retry();}
             if(manualToken!=null&&!manualToken.matches("[a-zA-Z0-9_-]{1,96}")){outcomeCode="invalid_manual_token";return Result.failure();}
             queuedToken=manualToken!=null?manualToken:PodCloudWork.pendingToken(context);
             if(PodCloudWork.held(context)){PodCloudWork.deferHeld(context,queuedToken);status="yielded";outcomeCode="local_transfer_held";return Result.success();}

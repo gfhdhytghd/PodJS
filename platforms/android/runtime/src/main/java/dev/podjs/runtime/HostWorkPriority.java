@@ -24,16 +24,26 @@ final class HostWorkPriority {
     }
     synchronized Ticket reserve(boolean headless) {
         Ticket ticket = new Ticket(headless);
+        if (headless && PodProcessMemoryBudget.systemUnderPressure()) {
+            ticket.cancelled = true;
+            return ticket;
+        }
         (headless ? background : foreground).addLast(ticket);
         notifyAll();
         return ticket;
     }
     private Ticket next() {
-        if (!mediaActive() && !background.isEmpty() && (foreground.isEmpty() || foregroundBurst >= 8)) return background.peekFirst();
+        if (!mediaActive() && !PodProcessMemoryBudget.systemUnderPressure() && !background.isEmpty() && (foreground.isEmpty() || foregroundBurst >= 8)) return background.peekFirst();
         return foreground.peekFirst();
     }
+    synchronized void cancelQueuedBackground() {
+        for (Ticket ticket : background) ticket.cancelled=true;
+        background.clear();
+        notifyAll();
+    }
     synchronized void awaitBackground() throws InterruptedException {
-        while(mediaActive())wait();
+        while(mediaActive()&&!PodProcessMemoryBudget.systemUnderPressure())wait();
+        if(PodProcessMemoryBudget.systemUnderPressure())throw new InterruptedException("Background memory pressure");
     }
     final class Ticket implements AutoCloseable {
         private final boolean headless;
@@ -49,11 +59,14 @@ final class HostWorkPriority {
                 return true;
             }
         }
+        private boolean mayEnter(java.util.function.BooleanSupplier current) {
+            return !cancelled && (!headless || !PodProcessMemoryBudget.systemUnderPressure()) && current.getAsBoolean();
+        }
         void enter() throws InterruptedException { enter(() -> true); }
         void enter(java.util.function.BooleanSupplier current) throws InterruptedException {
             synchronized (HostWorkPriority.this) {
-                while (!cancelled && current.getAsBoolean() && (active != null || next() != this)) HostWorkPriority.this.wait(100);
-                if (cancelled || !current.getAsBoolean() || Thread.currentThread().isInterrupted()) { cancel(); throw new InterruptedException("Host work cancelled"); }
+                while (mayEnter(current) && (active != null || next() != this)) HostWorkPriority.this.wait(100);
+                if (!mayEnter(current) || Thread.currentThread().isInterrupted()) { cancel(); throw new InterruptedException("Host work cancelled"); }
                 (headless ? background : foreground).remove(this);
                 entered = true; active = this;
                 foregroundBurst = headless ? 0 : foregroundBurst + 1;
