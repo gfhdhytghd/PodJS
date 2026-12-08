@@ -23,7 +23,7 @@ final class PodBrowserWaitView extends FrameLayout {
 
     PodBrowserWaitView(Context context) {
         super(context);
-        float density = context.getResources().getDisplayMetrics().density;
+        float density = PodDisplay.density(context.getResources());
         ring = new Ring(context);
         addView(ring, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         message = new TextView(context);

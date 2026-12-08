@@ -117,8 +117,10 @@ public final class PodVideoServices implements AutoCloseable {
         this.mediaPrefixCache=cache;
         try { mediaRoot = PodTakeover.filesRoot(this.context).getCanonicalFile(); }
         catch (IOException e) { throw new IllegalStateException("service_root_unavailable", e); }
-        density = this.context.getResources().getDisplayMetrics().density;
+        density = PodDisplay.density(this.context.getResources());
     }
+
+    void setViewportDensity(float density) { this.density = density; }
 
     /** Installs a non-interactive video texture below the transparent PodJS controls. */
     public void attachToParent(ViewGroup host) {
@@ -218,7 +220,7 @@ public final class PodVideoServices implements AutoCloseable {
         decoderLease=true;
         JSONObject transform = a.optJSONObject("transform");
         if (transform != null) readTransform(transform);
-        applyBounds(a.optJSONObject("bounds")); autoplay=a.optBoolean("autoplay", true); mediaGate(true); backgroundPlayback=a.optBoolean("backgroundPlayback",false); lifecyclePaused=false; density=context.getResources().getDisplayMetrics().density;
+        applyBounds(a.optJSONObject("bounds")); autoplay=a.optBoolean("autoplay", true); mediaGate(true); backgroundPlayback=a.optBoolean("backgroundPlayback",false); lifecyclePaused=false;
         Map<String,String> headers = headers(a.optJSONObject("headers"));
         analytics=new PodVideoAnalytics();analytics.startupSeq=PodBenchmark.videoPreparationSequence(a);
         analytics.clientGeneration=a.optLong("clientGeneration",0);

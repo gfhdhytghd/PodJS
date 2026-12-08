@@ -44,6 +44,22 @@ test("generic dialog uses supplied assets, labels, measurement and guards both a
  for(const n of buttons())n.props.onPress();expect(calls).toEqual(["no","yes"]);
  setBusy(true);await settle();for(const n of buttons()){expect(n.props.focusable).toBe(false);n.props.onPress();}expect(calls).toEqual(["no","yes"]);
 });
+test("dialog keeps its watch geometry and centers on a tall viewport", () => {
+ for (const [width, height] of [[233, 233], [265, 265], [360, 800]]) {
+  const root = createRoot(dispose => {
+   disposers.push(dispose);
+   return WatchConfirmDialog({width, height, title:"Continue", message:"message", busy:false,
+    measureLines:()=>["one","two"], confirm:{icon:"ok.svg",label:"Accept",class:"confirm"},
+    cancel:{icon:"back.svg",label:"Back",class:"cancel"}, onConfirm:()=>{}, onCancel:()=>{}});
+  });
+  const resolve = (value:any) => typeof value === "function" ? value() : value;
+  const cancel = nodes(root).find(n => n.props.class === "cancel")!;
+  const style = resolve(cancel.props.style);
+  expect(style.insetL).toBeCloseTo(113 * width / 466);
+  expect(style.insetT).toBeCloseTo((height - width) / 2 + 332 * width / 466);
+  expect(style.insetT + style.height).toBeLessThanOrEqual(height);
+ }
+});
 test("swipe supports arbitrary actions and reveal width with default Date clock",async()=>{
  const calls:string[]=[];const root=createRoot(dispose=>{disposers.push(dispose);return SwipeActionCard({open:true,swipeEnabled:true,revealWidth:96,actions:[{label:"Archive",icon:"archive.svg",right:8,accessibilityLabel:"Archive item",onPress:()=>calls.push("archive")}],onOpen:()=>{},onStartSwipe:()=>calls.push("start"),onOpenSwipe:()=>calls.push("reveal"),onCloseSwipe:()=>calls.push("close"),children:"body"});});
  await settle();const g=gestures[0];expect(nodes(root).find(n=>n.props.style?.translateX!==undefined)?.props.style.translateX).toBe(-96);

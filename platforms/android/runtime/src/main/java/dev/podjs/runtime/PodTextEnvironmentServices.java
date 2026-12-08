@@ -13,6 +13,10 @@ final class PodTextEnvironmentServices {
     private static final double MAX_SP_VALUE = 8192;
 
     static JSONObject read(Context context, JSONObject args) throws Exception {
+        return read(context, args, Float.NaN);
+    }
+
+    static JSONObject read(Context context, JSONObject args, float viewportDensity) throws Exception {
         JSONArray values = new JSONArray();
         if (args.has("spValues")) {
             Object requested = args.opt("spValues");
@@ -37,13 +41,15 @@ final class PodTextEnvironmentServices {
         if (!Float.isFinite(metrics.density) || metrics.density <= 0 || !Float.isFinite(fontScale) || fontScale <= 0)
             throw new IllegalStateException("Current text environment is unavailable");
 
+        float density = Float.isFinite(viewportDensity) ? viewportDensity : PodDisplay.density(resources);
+        float densityRatio = density / metrics.density;
         JSONArray pixels = new JSONArray();
         for (float size : sizes) {
-            float px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, metrics);
+            float px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, size, metrics) * densityRatio;
             if (!Float.isFinite(px) || px < 0) throw new IllegalStateException("Current SP conversion is unavailable");
             pixels.put((double) px);
         }
-        return new JSONObject().put("density", (double) metrics.density)
+        return new JSONObject().put("density", (double) density)
                 .put("fontScale", (double) fontScale).put("spValuesPx", pixels);
     }
 }

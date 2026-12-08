@@ -213,6 +213,8 @@ int32_t pod_runtime_accessibility_tree(PodRuntime *runtime, PodAccessibilityTree
 int32_t pod_runtime_accessibility_node(PodRuntime *runtime, size_t index, PodAccessibilityNode *out);
 const char *pod_runtime_last_error(void);
 PodRuntime *pod_runtime_create(const PodRuntimeConfig *config);
+/* Size the logical viewport from display_density, independently of raster_density. */
+PodRuntime *pod_runtime_create_with_display_density(const PodRuntimeConfig *config);
 uint32_t pod_runtime_logical_width(const PodRuntime *runtime);
 uint32_t pod_runtime_logical_height(const PodRuntime *runtime);
 int32_t pod_runtime_load_pak(PodRuntime *runtime, const uint8_t *bytes, size_t length);

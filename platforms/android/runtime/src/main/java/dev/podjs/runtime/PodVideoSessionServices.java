@@ -129,7 +129,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         decoderCapabilities = new PodVideoDecoderCapabilities(this.context);
         try { mediaRoot = PodTakeover.filesRoot(this.context).getCanonicalFile(); }
         catch (Exception error) { throw new IllegalStateException("service_root_unavailable", error); }
-        density = this.context.getResources().getDisplayMetrics().density;
+        density = PodDisplay.density(this.context.getResources());
         this.context.registerComponentCallbacks(this);
         unsubscribeMemory=PodProcessMemoryBudget.observe(level->{if(level>0)main.post(()->{if(!closed)keyframes.trim();});});
     }
@@ -167,11 +167,12 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         }
     }
 
+    void setViewportDensity(float density) { this.density = density; }
+
     void attachToParent(ViewGroup host) {
         main.post(() -> {
             if (closed || host == null) return;
             parent = host;
-            density = context.getResources().getDisplayMetrics().density;
             for (Session session : sessions.values())try{session.attachViews(host);}catch(RuntimeException unavailable){
                 if(!PodVideoCodecGate.isAdmissionDenied(unavailable))throw unavailable;
                 // Keep authorized playback and its source while the UI waits

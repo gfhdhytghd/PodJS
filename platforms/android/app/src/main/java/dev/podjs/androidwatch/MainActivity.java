@@ -11,7 +11,25 @@ public final class MainActivity extends Activity {
   private float swipeStartX, swipeStartY;
   private boolean swipeActive, swipeClaimed, platformSwipeDismiss;
   @Override public void onCreate(Bundle b){long began=PodStartupTrace.now();try{splash=dev.podjs.runtime.PodSplash.install(this);platformSwipeDismiss=PodRuntimeView.requestPlatformSwipeDismiss(this);super.onCreate(b);pendingState=b;if(dev.podjs.runtime.PodTakeover.showRecoveryIfNeeded(this,this::startRuntime))return;startRuntime();}finally{PodStartupTrace.stage("activityOnCreate",began);}}
-  private void startRuntime(){if(pod!=null||isFinishing()||isDestroyed())return;long began=PodStartupTrace.now();Bundle b=pendingState;pendingState=null;pod=new PodRuntimeView(this,"android-watch");pod.restoreActivityState(b==null?null:b.getString(POD_SAVED_STATE),getLastNonConfigurationInstance() instanceof String[]&&((String[])getLastNonConfigurationInstance()).length==2?((String[])getLastNonConfigurationInstance())[0]:getLastNonConfigurationInstance() instanceof String?(String)getLastNonConfigurationInstance():null);pod.restoreModalState(b==null?null:b.getString("dev.podjs.modal-state"),getLastNonConfigurationInstance() instanceof String[]&&((String[])getLastNonConfigurationInstance()).length==2?((String[])getLastNonConfigurationInstance())[1]:null);pod.captureNotificationIntent(getIntent());setContentView(pod);if(resumed)pod.setLifecycle(0);if(PodRuntimeView.ACTION_COMPANION_SETTINGS.equals(getIntent().getAction()))pod.post(pod::showCompanionSettings);PodStartupTrace.stage("activityStartRuntime",began);}
+  private void startRuntime(){if(pod!=null||isFinishing()||isDestroyed())return;long began=PodStartupTrace.now();Bundle b=pendingState;pendingState=null;pod=new PodRuntimeView(this,"android-watch");pod.restoreActivityState(b==null?null:b.getString(POD_SAVED_STATE),getLastNonConfigurationInstance() instanceof String[]&&((String[])getLastNonConfigurationInstance()).length==2?((String[])getLastNonConfigurationInstance())[0]:getLastNonConfigurationInstance() instanceof String?(String)getLastNonConfigurationInstance():null);pod.restoreModalState(b==null?null:b.getString("dev.podjs.modal-state"),getLastNonConfigurationInstance() instanceof String[]&&((String[])getLastNonConfigurationInstance()).length==2?((String[])getLastNonConfigurationInstance())[1]:null);pod.captureNotificationIntent(getIntent());installRuntimeView();if(resumed)pod.setLifecycle(0);if(PodRuntimeView.ACTION_COMPANION_SETTINGS.equals(getIntent().getAction()))pod.post(pod::showCompanionSettings);PodStartupTrace.stage("activityStartRuntime",began);}
+  private void installRuntimeView() {
+    if (getResources().getConfiguration().isScreenRound()) {
+      setContentView(pod);
+      return;
+    }
+    // Keep the rectangular guest and its native overlays inside system chrome.
+    android.widget.FrameLayout window = new android.widget.FrameLayout(this);
+    android.widget.FrameLayout viewport = new android.widget.FrameLayout(this);
+    window.addView(viewport, new android.widget.FrameLayout.LayoutParams(-1, -1));
+    viewport.addView(pod, new android.widget.FrameLayout.LayoutParams(-1, -1));
+    window.setOnApplyWindowInsetsListener((view, insets) -> {
+      android.graphics.Insets safe = insets.getInsets(
+          android.view.WindowInsets.Type.systemBars() | android.view.WindowInsets.Type.displayCutout());
+      view.setPadding(safe.left, safe.top, safe.right, safe.bottom);
+      return insets;
+    });
+    setContentView(window);
+  }
   @Override protected void onDestroy(){if(splash!=null)splash.close(this);super.onDestroy();}
   @Override protected void onSaveInstanceState(Bundle out){if(pod!=null){out.putString(POD_SAVED_STATE,pod.savedActivityState());out.putString("dev.podjs.modal-state",pod.savedModalState());}else if(pendingState!=null){out.putString(POD_SAVED_STATE,pendingState.getString(POD_SAVED_STATE));out.putString("dev.podjs.modal-state",pendingState.getString("dev.podjs.modal-state"));}super.onSaveInstanceState(out);}
   @Override public Object onRetainNonConfigurationInstance(){return pod==null?getLastNonConfigurationInstance():new String[]{pod.retainedActivityState(),pod.retainedModalState()};}

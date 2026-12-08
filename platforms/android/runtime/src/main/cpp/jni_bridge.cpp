@@ -424,7 +424,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodSyncFileReceiver_nat
 }
 
 extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeCreate(
-    JNIEnv* env, jclass, jobject surface, jstring target, jint width, jint height, jfloat density, jint touchSlop, jint minFling, jint maxFling, jstring dataDir) {
+    JNIEnv* env, jclass, jobject surface, jstring target, jint width, jint height, jfloat density, jboolean round, jint touchSlop, jint minFling, jint maxFling, jstring dataDir) {
   const double began = monoMs();
   Dl_info library{};const char* abi="unknown";
 #if defined(__aarch64__)
@@ -444,13 +444,12 @@ extern "C" JNIEXPORT jlong JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeC
   if (std::string(t) != "android-watch" && std::string(t) != "wearos-watch") { fail(env, "PodJS target mismatch"); return 0; }
   ANativeWindow* window = ANativeWindow_fromSurface(env, surface);
 const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"device.haptics\",\"host.lifecycle\",\"host.theme\",\"display.round\",\"input.back\",\"net.http\",\"data.fs\",\"data.sqlite\",\"text.layout\",\"text.raster\",\"text.environment\",\"input.text\",\"input.text.state\",\"input.time\",\"device.location\",\"device.battery\",\"device.info\",\"data.secure\",\"crypto.basic\",\"data.files.chunks\",\"data.files.resumable\",\"data.uri\",\"media.audio\",\"debug.acoustic\",\"media.tts\",\"media.tts.spectrum\",\"media.video\",\"media.video.sessions\",\"runtime.timer\",\"display.power\",\"system.toast\",\"data.images\",\"system.browser.challenge\",\"system.browser.auth\",\"system.browser.auth.status\",\"net.download\",\"net.rfcomm\",\"net.tcp\",\"net.stream\",\"net.websocket\",\"net.discovery\",\"net.ble.provision\",\"system.browser\",\"system.browser.siteData\",\"system.browser.availability\",\"system.browser.inApp\",\"system.browser.inApp.state\",\"system.browser.inApp.theme\",\"system.share\",\"background.scheduled\",\"notification.local\",\"companion.sync.state\",\"companion.sync.message\",\"companion.sync.file\",\"host.takeover\"]";
-  // Positional fields: struct_size, target_id, host_abi, raster_density, ... raster_density must
-  // match the CLI build density (packages/cli/src/cli.ts); host ABI lives in the macro, not here.
-  constexpr uint32_t kRasterDensity = 2;
+  // Keep font and frame rasterization at 2x independently of the display viewport.
+  constexpr uint32_t kRasterDensity = VulkanRenderer::kRasterScale;
   PodRuntimeConfig config{sizeof(config), t, PODJS_RUNTIME_ABI_VERSION, kRasterDensity, (uint32_t)width, (uint32_t)height,
-      density, POD_DISPLAY_ROUND, 0, 0, 0, 0, d, capabilities};
+      density, round ? POD_DISPLAY_ROUND : POD_DISPLAY_RECT, 0, 0, 0, 0, d, capabilities};
   const double runtimeBegan = monoMs();
-  auto host = std::make_unique<Host>(); host->runtime = pod_runtime_create(&config);
+  auto host = std::make_unique<Host>(); host->runtime = pod_runtime_create_with_display_density(&config);
   if(host->runtime)pod_runtime_bytes_enable(host->runtime);
   const double runtimeCreated = monoMs();
   if (!host->runtime) {

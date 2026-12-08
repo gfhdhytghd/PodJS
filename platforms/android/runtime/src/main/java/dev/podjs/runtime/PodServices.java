@@ -309,7 +309,24 @@ final class PodServices implements Closeable {
         PodBenchmark.attach(view,seq->{PodServices current=owner.get();if(current!=null&&!current.closed)current.mediaPrefixCache.logFirstCardStats(seq);});
     }
     void videoPagerInput(android.view.MotionEvent event) { videoSessions.pagerInput(event); }
-    void attachVideo(android.view.ViewGroup parent) { video.attachToParent(parent); videoSessions.attachToParent(parent);mediaPrefixCache.startupPreview=new PodMediaStartupPreview(context,main,mediaPrefixCache);mediaPrefixCache.startupPreview.attach(parent); }
+    private float viewportDensity = Float.NaN;
+
+    void setViewportDensity(float density) {
+        viewportDensity = density;
+        video.setViewportDensity(density);
+        videoSessions.setViewportDensity(density);
+        inlineText.setViewportDensity(density);
+        if (mediaPrefixCache.startupPreview != null) mediaPrefixCache.startupPreview.setViewportDensity(density);
+    }
+
+    void attachVideo(android.view.ViewGroup parent) {
+        video.attachToParent(parent);
+        videoSessions.attachToParent(parent);
+        PodMediaStartupPreview preview = new PodMediaStartupPreview(context, main, mediaPrefixCache);
+        preview.attach(parent);
+        if (Float.isFinite(viewportDensity)) preview.setViewportDensity(viewportDensity);
+        mediaPrefixCache.startupPreview = preview;
+    }
     void attachMediaSurfaces(android.view.ViewGroup parent,PodMediaSurfaceServices.TextureSink sink){mediaSurfaces.attach(parent,sink);}
     void attachInlineText(android.view.ViewGroup parent){inlineText.attach(parent);}
     boolean handleInlineCrownScroll(android.view.MotionEvent event){return inlineText.handleCrownScroll(event);}
@@ -438,7 +455,7 @@ final class PodServices implements Closeable {
             main.post(() -> {
                 if (closed || !requests.containsKey(id)) return;
                 try {
-                    JSONObject value = PodTextEnvironmentServices.read(context, args);
+                    JSONObject value = PodTextEnvironmentServices.read(context, args, viewportDensity);
                     if (requests.remove(id, request)) reply(id, true, value, null, null);
                 } catch (Exception error) {
                     if (requests.remove(id, request)) failure(id,

@@ -843,6 +843,18 @@ pub extern "C" fn pod_runtime_last_error() -> *const c_char {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut PodRuntime {
+    create_runtime(config, false)
+}
+
+/// Create a viewport in display-density units while keeping the asset density fixed.
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_runtime_create_with_display_density(
+    config: *const PodRuntimeConfig,
+) -> *mut PodRuntime {
+    create_runtime(config, true)
+}
+
+fn create_runtime(config: *const PodRuntimeConfig, use_display_density: bool) -> *mut PodRuntime {
     if config.is_null() {
         set_error("null PodRuntimeConfig");
         return std::ptr::null_mut();
@@ -853,6 +865,7 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
         || config.raster_density == 0
         || config.physical_width == 0
         || config.physical_height == 0
+        || (use_display_density && (!config.display_density.is_finite() || config.display_density <= 0.0))
     {
         set_error("invalid runtime config or host ABI");
         return std::ptr::null_mut();
@@ -887,8 +900,16 @@ pub extern "C" fn pod_runtime_create(config: *const PodRuntimeConfig) -> *mut Po
             return std::ptr::null_mut();
         }
     };
-    let logical_width = config.physical_width.div_ceil(config.raster_density);
-    let logical_height = config.physical_height.div_ceil(config.raster_density);
+    let logical_extent = |physical: u32| {
+        if !use_display_density {
+            return physical.div_ceil(config.raster_density);
+        }
+        let units = f64::from(physical) / f64::from(config.display_density);
+        let rounded = if config.display_shape == 0 { units.ceil() } else { units.round() };
+        rounded.clamp(1.0, f64::from(u32::MAX / config.raster_density)) as u32
+    };
+    let logical_width = logical_extent(config.physical_width);
+    let logical_height = logical_extent(config.physical_height);
     let surface = UiSurface::new_with_density(
         (logical_width as f32, logical_height as f32),
         config.raster_density,
@@ -2610,6 +2631,42 @@ mod tests {
         let mut value = config(target);
         value.capabilities_json = capabilities.as_ptr();
         value
+    }
+
+    #[test]
+    fn display_density_changes_viewport_without_changing_pak_contract() {
+        let target = CString::new("android-watch").unwrap();
+        let caps = CString::new("[]").unwrap();
+        for (width, height, density, shape, logical_width, logical_height) in [
+            (466, 466, 2.0, 0, 233, 233),
+            (530, 530, 2.0, 0, 265, 265),
+            (240, 240, 1.0, 0, 240, 240),
+            (251, 251, 2.0, 0, 126, 126),
+            (466, 466, 0.75, 1, 621, 621),
+            (1080, 2400, 3.0, 1, 360, 800),
+            (1080, 2400, 2.75, 1, 393, 873),
+        ] {
+            let mut config = valid_config(&target, &caps);
+            config.physical_width = width;
+            config.physical_height = height;
+            config.display_density = density;
+            config.display_shape = shape;
+            config.raster_density = 2;
+
+            let runtime = pod_runtime_create_with_display_density(&config);
+            assert!(!runtime.is_null());
+            assert_eq!(pod_runtime_logical_width(runtime), logical_width);
+            assert_eq!(pod_runtime_logical_height(runtime), logical_height);
+            let metrics: Value = serde_json::from_str(&unsafe { &*runtime }.bridge.borrow().metrics).unwrap();
+            assert_eq!(metrics["logicalWidth"], logical_width);
+            assert_eq!(metrics["logicalHeight"], logical_height);
+            assert_eq!(metrics["physicalWidth"], width);
+            assert_eq!(metrics["physicalHeight"], height);
+            assert_eq!(metrics["density"], density);
+            assert_eq!(metrics["shape"], if shape == 0 { "round" } else { "rect" });
+            validate(runtime, "android-watch", b"pak", b"globalThis.frame = () => {};", &[]);
+            pod_runtime_destroy(runtime);
+        }
     }
 
     fn put_u16(bytes: &mut [u8], offset: usize, value: u16) {

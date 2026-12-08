@@ -20,6 +20,8 @@ final class PodMediaStartupPreview {
     ViewGroup parent;ImageView image;Bitmap bitmap;String uri;long generation;
     Runnable cancelPaint=()->{};boolean handingOff;Consumer<JSONObject> pending;
     PodMediaStartupPreview(Context context,Handler main,PodMediaPrefixCache cache){this.context=context;this.main=main;this.cache=cache;}
+    private float viewportDensity = Float.NaN;
+    void setViewportDensity(float density) { viewportDensity = density; }
     void attach(ViewGroup parent){this.parent=parent;}
     static void mark(String stage){android.util.Log.i("PodJSPerf","startup stage="+stage+" atMs="+android.os.SystemClock.elapsedRealtime()+" epochMs="+System.currentTimeMillis());}
     // Called on the stream worker. Only a verified complete-store path is accepted.
@@ -38,7 +40,7 @@ final class PodMediaStartupPreview {
         main.post(()->{
             if(!active.getAsBoolean()||parent==null){pixels.recycle();reply(done,false,0);return;}
             hide(0);long own=++generation;uri=source;bitmap=pixels;pending=done;
-            float density=context.getResources().getDisplayMetrics().density;
+            float density=Float.isFinite(viewportDensity) ? viewportDensity : PodDisplay.density(context.getResources());
             int width=Math.max(1,Math.round((float)bounds.optDouble("width")*density)),height=Math.max(1,Math.round((float)bounds.optDouble("height")*density));
             image=new ImageView(context);image.setClickable(false);image.setFocusable(false);image.setBackgroundColor(android.graphics.Color.BLACK);image.setScaleType(ImageView.ScaleType.MATRIX);image.setImageBitmap(pixels);
             // Overlay bounds are native pixels. No guest commit or parent measure

@@ -3,7 +3,6 @@ package dev.podjs.runtime;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
-import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -217,9 +216,8 @@ public final class PodBrowserAuthServices implements AutoCloseable {
                 }
             });
 
-            float density = context.getResources().getDisplayMetrics().density;
-            boolean round = (context.getResources().getConfiguration().screenLayout
-                    & Configuration.SCREENLAYOUT_ROUND_MASK) == Configuration.SCREENLAYOUT_ROUND_YES;
+            float density = PodDisplay.density(context.getResources());
+            boolean round = context.getResources().getConfiguration().isScreenRound();
             LayoutSpec layout = layoutSpec(
                     context.getResources().getDisplayMetrics().widthPixels,
                     context.getResources().getDisplayMetrics().heightPixels,

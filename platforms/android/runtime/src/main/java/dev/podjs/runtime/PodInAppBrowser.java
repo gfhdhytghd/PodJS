@@ -267,7 +267,7 @@ final class PodInAppBrowser extends Dialog implements Application.ActivityLifecy
         return new int[]{(int)Math.round(w * factor), (int)Math.round(h * factor)};
     }
     private int verticalPadding() { return dp(owner.getResources().getConfiguration().isScreenRound() ? 18 : 8); }
-    private int dp(float value) { return Math.round(value * owner.getResources().getDisplayMetrics().density); }
+    private int dp(float value) { return Math.round(value * PodDisplay.density(owner.getResources())); }
     private void updateViewport() {
         if (disposed || web == null || root.getWidth() == 0) return;
         int[] size = viewport(root.getWidth(), root.getHeight(), dp(18), verticalPadding(), scale);

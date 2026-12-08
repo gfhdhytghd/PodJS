@@ -549,7 +549,13 @@ final class PodInlineTextInput {
     }
     private void closeFields(){for(int id:new ArrayList<>(fields.keySet()))close(id);}
     void closeAll(){closeFields();parent=null;}
-    private int dp(double value){return Math.round((float)value*context.getResources().getDisplayMetrics().density);}
+    private float viewportDensity = Float.NaN;
+    void setViewportDensity(float density) { viewportDensity = density; }
+
+    private int dp(double value) {
+        float density = Float.isFinite(viewportDensity) ? viewportDensity : PodDisplay.density(context.getResources());
+        return Math.round((float) value * density);
+    }
     private void emit(String type,int id,String value){
         try{events.send(new JSONObject().put("t",type).put("session",id).put("value",value).toString());}
         catch(Exception error){android.util.Log.e("PodJS","Inline input event failed",error);}

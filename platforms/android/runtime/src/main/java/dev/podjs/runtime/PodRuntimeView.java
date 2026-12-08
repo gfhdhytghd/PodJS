@@ -666,8 +666,17 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         final Surface bootSurface = new Surface(texture);
         final int generation = ++bootGeneration;
         final AssetManager assets = getContext().getAssets();
-        final float density = getResources().getDisplayMetrics().density;
-        final android.view.ViewConfiguration inputConfig = android.view.ViewConfiguration.get(getContext());
+        final boolean round = getResources().getConfiguration().isScreenRound();
+        final float systemDensity = getResources().getDisplayMetrics().density;
+        final float density = PodDisplay.density(round, width, systemDensity);
+        services.setViewportDensity(density);
+        Context inputContext = getContext();
+        if (density != systemDensity) {
+            Configuration override = new Configuration();
+            override.densityDpi = Math.round(density * 160);
+            inputContext = inputContext.createConfigurationContext(override);
+        }
+        final android.view.ViewConfiguration inputConfig = android.view.ViewConfiguration.get(inputContext);
         final int touchSlop = inputConfig.getScaledTouchSlop();
         final int minFling = inputConfig.getScaledMinimumFlingVelocity();
         final int maxFling = inputConfig.getScaledMaximumFlingVelocity();
@@ -682,7 +691,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                     // Font XML/mapping and Vulkan/runtime creation do not share
                     // resources. Join before any package can install font slots.
                     long createBegan = PodStartupTrace.now();
-                    candidate = nativeCreate(bootSurface, targetId, width, height, density, touchSlop, minFling, maxFling, dataPath);
+                    candidate = nativeCreate(bootSurface, targetId, width, height, density, round, touchSlop, minFling, maxFling, dataPath);
                     if (candidate == 0) throw new IllegalStateException("PodJS native host creation failed");
                     PodStartupTrace.stage("nativeCreate", createBegan);
                     try {fontPreparation.get();}
@@ -726,11 +735,19 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             android.util.Log.e("PodJS", "Background boot failed", failure);
             throw new IllegalStateException("PodJS boot failed", failure);
         }
+        SurfaceTexture texture = getSurfaceTexture();
+        int width = getWidth(), height = getHeight();
+        // Insets can change the first layout while the guest is booting.
+        if (texture != null && width > 0 && height > 0
+                && (width != bootWidth || height != bootHeight)) {
+            nativeDestroy(candidate);
+            onSurfaceTextureAvailable(texture, width, height);
+            return;
+        }
         setHost(candidate);
         startMemoryTrace(hostLifetime);
         services.resumeModalState();
         accessibilityEnabled = false;
-        SurfaceTexture texture = getSurfaceTexture();
         long resizeBegan = PodStartupTrace.now();
         boolean resize = texture != null && getWidth() > 0 && getHeight() > 0
             && BootSurface.needsResize(bootTexture, bootWidth, bootHeight,
@@ -844,9 +861,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
     @Override protected void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
-        if (host != 0) nativeTheme(host, currentTheme());
+        if (host != 0) {
+            nativeTheme(host, currentTheme());
             nativeLifecycle(host, lifecycleState);
             pumpServicesWhileSuspended();
+        }
     }
 
     private long pointerDownTime;
@@ -1100,7 +1119,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native void nativeNavigationState(long host, boolean canGoBack);
     private static native boolean nativeCanGoBack(long host);
     private static native void nativeBootAssets(long host, AssetManager assets);
-    private static native long nativeCreate(Surface surface, String target, int width, int height, float density, int touchSlop, int minFling, int maxFling, String dataDir);
+    private static native long nativeCreate(Surface surface, String target, int width, int height, float density, boolean round, int touchSlop, int minFling, int maxFling, String dataDir);
     private static native String nativeProbeGlyphCache(long host,byte[] text,int slot);
     // Called only by an explicit host diagnostic on the service handler.
     void probeGlyphCache(String text,int slot,java.util.function.Consumer<String> result) {
