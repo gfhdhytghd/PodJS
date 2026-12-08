@@ -58,15 +58,34 @@ final class PodCloudWork implements Closeable {
     });}
     static String pendingToken(Context c){synchronized(QUEUE){return pending(c).getString("token",null);}}
     static void enqueue(Context c,String token)throws Exception {enqueue(c,token,false);}
-    static void enqueue(Context c,String token,boolean standby)throws Exception {if(token==null||!token.matches("[a-zA-Z0-9_-]{1,96}"))throw new IllegalArgumentException("invalid_manual_token");boolean paused=held(c);synchronized(QUEUE){if(!java.util.Objects.equals(token,pendingToken(c)))chargeCpu(c,0,true);queue(c).enqueue(token,standby,paused);}}
-    static void deferHeld(Context c,String token)throws Exception{synchronized(QUEUE){queue(c).defer(token);}}
-    static void resumeHeld(Context c)throws Exception {boolean paused=held(c);synchronized(QUEUE){queue(c).resume(paused);}}
+    // The last lease release resumes the queue under the same lock order.
+    // Keep the lease check and any persisted held flag in one critical section.
+    static void enqueue(Context c,String token,boolean standby)throws Exception {
+        if(token==null||!token.matches("[a-zA-Z0-9_-]{1,96}"))throw new IllegalArgumentException("invalid_manual_token");
+        synchronized(HOLDERS){synchronized(QUEUE){
+            if(!java.util.Objects.equals(token,pendingToken(c)))chargeCpu(c,0,true);
+            queue(c).enqueue(token,standby,held(c));
+        }}
+    }
+    static boolean deferIfHeld(Context c,String token)throws Exception {
+        synchronized(HOLDERS){synchronized(QUEUE){
+            if(!held(c))return false;
+            WindowedWorkQueue queue=queue(c);
+            queue.defer(token);
+            // A file lease owned by another process can release independently.
+            if(!held(c))queue.resume(false);
+            return true;
+        }}
+    }
+    static void resumeHeld(Context c)throws Exception {
+        synchronized(HOLDERS){synchronized(QUEUE){queue(c).resume(held(c));}}
+    }
     static boolean manualRunning(Context c)throws Exception{synchronized(QUEUE){return queue(c).active();}}
     static boolean yielded(Context c,String token,String id)throws Exception{synchronized(QUEUE){return queue(c).yielded(token,id);}}
     static boolean start(Context c,String token,String id)throws Exception{synchronized(QUEUE){return queue(c).start(token,id);}}
     static boolean next(Context c,String token,String id,boolean progress,boolean periodic)throws Exception{synchronized(QUEUE){return queue(c).next(token,id,progress,periodic);}}
     static boolean next(Context c,String token,String id,boolean progress,boolean periodic,boolean bounded)throws Exception{synchronized(QUEUE){return queue(c).next(token,id,progress,periodic,bounded);}}
-    static void progressed(Context c,String token)throws Exception{boolean paused=held(c);synchronized(QUEUE){if(java.util.Objects.equals(token,pendingToken(c)))chargeCpu(c,0,true);queue(c).progress(token,paused);}}
+    static void progressed(Context c,String token)throws Exception{synchronized(HOLDERS){synchronized(QUEUE){if(java.util.Objects.equals(token,pendingToken(c)))chargeCpu(c,0,true);queue(c).progress(token,held(c));}}}
     static void finished(Context c,String token,String id)throws Exception{synchronized(QUEUE){queue(c).finished(token,id);}}
     synchronized Object execute(String method,JSONObject args)throws Exception{
         if("cloud.cancel".equals(method)){synchronized(QUEUE){WorkManager.getInstance(context).cancelUniqueWork(NAME).getResult().get(10,TimeUnit.SECONDS);WorkManager.getInstance(context).cancelUniqueWork(MANUAL_NAME).getResult().get(10,TimeUnit.SECONDS);pending(context).edit().clear().commit();return JSONObject.NULL;}}

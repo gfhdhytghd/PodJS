@@ -78,7 +78,7 @@ public final class PodCloudWorker extends Worker {
             if(HostWorkPriority.DEVICE.mediaActive()||!PodProcessMemoryBudget.admitBackground()||System.currentTimeMillis()<PodCloudWork.cpuNotBefore(context)){status="backoff";outcomeCode="admission_deferred";return Result.retry();}
             if(manualToken!=null&&!manualToken.matches("[a-zA-Z0-9_-]{1,96}")){outcomeCode="invalid_manual_token";return Result.failure();}
             queuedToken=manualToken!=null?manualToken:PodCloudWork.pendingToken(context);
-            if(PodCloudWork.held(context)){PodCloudWork.deferHeld(context,queuedToken);status="yielded";outcomeCode="local_transfer_held";return Result.success();}
+            if(PodCloudWork.deferIfHeld(context,queuedToken)){status="yielded";outcomeCode="local_transfer_held";return Result.success();}
             if(manualToken==null&&PodCloudWork.manualRunning(context)){status="yielded";outcomeCode="active_writer";return Result.success();}
             if(manualToken!=null&&!PodCloudWork.start(context,manualToken,requestId)){status="yielded";outcomeCode="stale_request";return Result.success();}
             if(!PodTakeover.ready(context)){outcomeCode="takeover_pending";if(queuedToken!=null){PodCloudWork.next(context,queuedToken,requestId,false,manualToken==null);status="backoff";return Result.success();}return getRunAttemptCount()<3?Result.retry():Result.failure();}
@@ -100,7 +100,7 @@ public final class PodCloudWorker extends Worker {
                     host.headlessWork();services=host;if(isStopped())run.cancel();
                     Future<JSONObject> result=executor.submit(run::run);
                     while(!result.isDone()){
-                        if(PodCloudWork.held(context)){PodCloudWork.deferHeld(context,queuedToken);run.cancel();result.get(10,TimeUnit.SECONDS);status="yielded";outcomeCode="local_transfer_held";return Result.success();}
+                        if(PodCloudWork.deferIfHeld(context,queuedToken)){run.cancel();result.get(10,TimeUnit.SECONDS);status="yielded";outcomeCode="local_transfer_held";return Result.success();}
                         if(isStopped()){run.cancel();break;}
                         if(HostWorkPriority.DEVICE.mediaActive()){Thread.sleep(250);continue;}
                         JSONObject request=run.waitRequest(50);

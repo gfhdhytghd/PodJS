@@ -23,7 +23,35 @@ public class PodCloudHandoffTest {
   PodCloudWork.finished(context,"opaque_3","00000000-0000-0000-0000-000000000099");assertEquals("opaque_3",PodCloudWork.pending(context).getString("token",null));
   PodCloudWork.finished(context,"opaque_3","00000000-0000-0000-0000-000000000003");PodCloudWork.resumeHeld(context);assertNull(PodCloudWork.pending(context).getString("token",null));assertTrue(work.getWorkInfosForUniqueWork(PodCloudWork.MANUAL_NAME).get().isEmpty());
  }
- @Test public void midWorkerLocalHoldRetainsOnlyMatchingContinuation()throws Exception {PodCloudWork.pending(context).edit().putString("token","opaque_4").putString("workId","00000000-0000-0000-0000-000000000004").putBoolean("held",false).commit();PodCloudWork.deferHeld(context,"old");assertFalse(PodCloudWork.pending(context).getBoolean("held",true));PodCloudWork.deferHeld(context,"opaque_4");PodCloudWork.finished(context,"opaque_4","00000000-0000-0000-0000-000000000004");assertEquals("opaque_4",PodCloudWork.pending(context).getString("token",null));}
+ @Test public void midWorkerLocalHoldRetainsOnlyMatchingContinuation() throws Exception {
+  PodCloudWork.enqueue(context,"opaque_4");
+  String id=PodCloudWork.pending(context).getString("workId",null);
+  try(PodCloudWork owner=new PodCloudWork(context)){
+   hold(owner,true);
+   assertTrue(PodCloudWork.deferIfHeld(context,"old"));
+   assertFalse(PodCloudWork.pending(context).getBoolean("held",true));
+   assertTrue(PodCloudWork.deferIfHeld(context,"opaque_4"));
+   PodCloudWork.finished(context,"opaque_4",id);
+   assertEquals("opaque_4",PodCloudWork.pending(context).getString("token",null));
+  }
+  assertFalse(PodCloudWork.pending(context).getBoolean("held",true));
+  assertEquals(1,work.getWorkInfosForUniqueWork(PodCloudWork.MANUAL_NAME).get().stream()
+      .filter(info->!info.getState().isFinished()).count());
+ }
+ @Test public void workerCannotPersistHeldAfterLeaseRelease() throws Exception {
+  PodCloudWork.enqueue(context,"opaque_race");
+  String id=PodCloudWork.pending(context).getString("workId",null);
+  try(PodCloudWork owner=new PodCloudWork(context)){
+   hold(owner,true);
+   assertTrue(PodCloudWork.held(context));
+   // Release after the old worker's observation and before its queue update.
+   hold(owner,false);
+   assertFalse(PodCloudWork.deferIfHeld(context,"opaque_race"));
+  }
+  assertFalse(PodCloudWork.pending(context).getBoolean("held",true));
+  assertEquals(id,PodCloudWork.pending(context).getString("workId",null));
+  assertEquals(WorkInfo.State.ENQUEUED,work.getWorkInfoById(java.util.UUID.fromString(id)).get().getState());
+ }
  @Test public void standbyIsDurableBeforeForegroundAndHomeExpeditesSameOpaqueGrant()throws Exception {
   PodCloudWork.enqueue(context,"opaque_restart",true);assertEquals("opaque_restart",PodCloudWork.pending(context).getString("token",null));assertTrue(PodCloudWork.pending(context).getBoolean("standby",false));long delay=PodCloudWork.manualWork("opaque_restart",true).getWorkSpec().initialDelay;assertTrue(delay>0&&delay<=WindowedWorkQueue.STANDBY_MS);
   PodCloudWork.enqueue(context,"opaque_restart",false);java.util.List<WorkInfo> next=work.getWorkInfosForUniqueWork(PodCloudWork.MANUAL_NAME).get();

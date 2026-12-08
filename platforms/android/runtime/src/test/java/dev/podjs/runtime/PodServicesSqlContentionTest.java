@@ -51,12 +51,16 @@ public class PodServicesSqlContentionTest {
             CancellationSignal signal = new CancellationSignal();
             CountDownLatch cancelled = new CountDownLatch(1);
             signal.setOnCancelListener(cancelled::countDown);
-            FutureTask<Object> schemaWrite = new FutureTask<>(() ->
-                    ReflectionHelpers.callInstanceMethod(host, "sql",
+            FutureTask<Long> schemaWrite = new FutureTask<>(() -> {
+                long started = System.nanoTime();
+                Object result = ReflectionHelpers.callInstanceMethod(host, "sql",
                             ReflectionHelpers.ClassParameter.from(String.class, "sql.execute"),
                             ReflectionHelpers.ClassParameter.from(JSONObject.class, new JSONObject()
                                     .put("sql", "CREATE TABLE IF NOT EXISTS contention_probe (id INTEGER)")),
-                            ReflectionHelpers.ClassParameter.from(CancellationSignal.class, new CancellationSignal())));
+                            ReflectionHelpers.ClassParameter.from(CancellationSignal.class, new CancellationSignal()));
+                assertSame(JSONObject.NULL, result);
+                return System.nanoTime() - started;
+            });
             Thread foreground = new Thread(schemaWrite, "foreground-schema-write");
             try {
                 try (PodActiveValidation.Workload.Reader validation = workload.read(signal::cancel);
@@ -69,7 +73,9 @@ public class PodServicesSqlContentionTest {
                         assertTrue(cancelled.await(5, TimeUnit.SECONDS));
                         assertTrue(signal.isCanceled());
                         assertThrows(PodActiveValidation.Yield.class, validation::check);
-                        assertSame(JSONObject.NULL, schemaWrite.get(5, TimeUnit.SECONDS));
+                        long elapsed = schemaWrite.get(5, TimeUnit.SECONDS);
+                        assertTrue("Foreground SQL took " + TimeUnit.NANOSECONDS.toMillis(elapsed) + " ms",
+                                elapsed < TimeUnit.MILLISECONDS.toNanos(200));
                         assertEquals("0", scalar(reader,
                                 "SELECT count(*) FROM sqlite_master WHERE name='contention_probe'"));
                     } finally {
@@ -111,6 +117,51 @@ public class PodServicesSqlContentionTest {
             assertFalse(new JSONObject(reply).getBoolean("ok"));
             assertTrue(ShadowLog.getLogsForTag("PodJSService").stream()
                     .anyMatch(log -> log.msg.equals("sqlFailure lane=foreground site=30 type=SQLiteException message=SQLite operation failed")));
+        }
+    }
+
+    @Test public void oversizedUtf8ReplyCompletesWithAnExplicitError() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();
+        try (PodServices host = new PodServices(context, replies::add)) {
+            String multibyte = "界".repeat(350_000);
+            ReflectionHelpers.callInstanceMethod(host, "reply",
+                    ReflectionHelpers.ClassParameter.from(int.class, 17),
+                    ReflectionHelpers.ClassParameter.from(boolean.class, true),
+                    ReflectionHelpers.ClassParameter.from(Object.class, multibyte),
+                    ReflectionHelpers.ClassParameter.from(String.class, null),
+                    ReflectionHelpers.ClassParameter.from(String.class, null));
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            String reply = replies.poll();
+            assertNotNull(reply);
+            assertTrue(reply.getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 1024);
+            JSONObject result = new JSONObject(reply);
+            assertEquals("service.result", result.getString("t"));
+            assertEquals(17, result.getInt("id"));
+            assertFalse(result.getBoolean("ok"));
+            assertEquals("service_reply_too_large", result.getString("code"));
+            assertTrue(replies.isEmpty());
+        }
+    }
+
+    @Test public void queryBudgetCountsUtf8Bytes() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();
+        try (PodServices host = new PodServices(context, replies::add)) {
+            host.dispatch(new JSONObject().put("t", "service.request").put("version", 1)
+                    .put("id", 18).put("method", "sql.query").put("args", new JSONObject()
+                            .put("sql", "SELECT replace(hex(zeroblob(100000)), '0', '界') AS text")));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            String reply = null;
+            while (reply == null && System.nanoTime() < deadline) {
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                reply = replies.poll(10, TimeUnit.MILLISECONDS);
+            }
+            assertNotNull(reply);
+            JSONObject result = new JSONObject(reply);
+            assertEquals(18, result.getInt("id"));
+            assertFalse(result.getBoolean("ok"));
+            assertEquals("result_too_large", result.getString("code"));
         }
     }
 

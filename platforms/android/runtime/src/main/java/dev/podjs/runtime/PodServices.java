@@ -868,6 +868,7 @@ final class PodServices implements Closeable {
             } catch (Exception error) {
                 if (guestSql) logSqlFailure(error, args.optInt("diagnosticSite", 0));
                 if (requests.remove(id, request)) failure(id,
+                    error instanceof SqlResultTooLarge ? "result_too_large" :
                     error instanceof SqlBeginBusy ? "sql_begin_busy" :
                     "sql.query".equals(method) && error instanceof SQLiteException && isSqlBusy((SQLiteException)error) ? "SQLITE_BUSY" :
                     error instanceof SecureStoreLimits.Failure ? ((SecureStoreLimits.Failure)error).code : error instanceof SecurityException ? "permission_denied" : error instanceof ProvisioningSession.Failure ? "provision_"+((ProvisioningSession.Failure)error).reason : error instanceof UnsupportedOperationException ? "unsupported" : error instanceof IllegalArgumentException ? "invalid_argument" : "host_error",
@@ -990,6 +991,10 @@ final class PodServices implements Closeable {
         } catch (RuntimeException unavailable) {
             android.util.Log.w("PodJSSQL", "SQLite memory trim unavailable");
         }
+    }
+
+    private static final class SqlResultTooLarge extends IllegalArgumentException {
+        SqlResultTooLarge() { super("Query result too large; use paging"); }
     }
 
     private static final class SqlBeginBusy extends IOException {
@@ -1152,7 +1157,7 @@ final class PodServices implements Closeable {
         String sql = args.getString("sql");
         JSONArray params = args.optJSONArray("params");
         JSONArray rows = new JSONArray();
-        int total = 0;
+        int total = 2; // Array brackets.
         // rawQuery(String[]) coerces numeric parameters to TEXT. Aggregate
         // comparisons such as HAVING MIN(seq)>? then have different semantics
         // from typed writes. Bind the original JSON scalar types to the query.
@@ -1181,8 +1186,8 @@ final class PodServices implements Closeable {
                     }
                     row.put(cursor.getColumnName(c), value);
                 }
-                total += row.toString().length();
-                if(total > 512*1024) throw new IllegalArgumentException("Query result too large; use paging");
+                total += utf8Length(row.toString()) + (rows.length() == 0 ? 0 : 1);
+                if(total > 512*1024) throw new SqlResultTooLarge();
                 rows.put(row);
             }
         }
@@ -1235,6 +1240,23 @@ final class PodServices implements Closeable {
             }
         };
     }
+    // Keep in sync with the event limit in pod_runtime_post_event.
+    private static final int MAX_SERVICE_REPLY_BYTES = 1024 * 1024;
+
+    private static int utf8Length(String value) {
+        return value.getBytes(java.nio.charset.StandardCharsets.UTF_8).length;
+    }
+
+    private static boolean replyTooLarge(String json) {
+        return json.length() > MAX_SERVICE_REPLY_BYTES / 3 && utf8Length(json) > MAX_SERVICE_REPLY_BYTES;
+    }
+
+    private static String oversizedReply(int id) {
+        return "{\"t\":\"service.result\",\"id\":" + id
+                + ",\"ok\":false,\"code\":\"service_reply_too_large\","
+                + "\"message\":\"Service reply exceeds 1 MiB\"}";
+    }
+
     private void reply(int id,boolean ok,Object value,String code,String message) {
         reply(id,ok,value,code,message,-1);
     }
@@ -1255,11 +1277,20 @@ final class PodServices implements Closeable {
             // finished string to the guest so large replies cannot stall frames.
             final byte[] payload=value instanceof JSONObject&&((JSONObject)value).opt("_podBytes") instanceof byte[]?(byte[])((JSONObject)value).remove("_podBytes"):null;
             final String json = event.toString();
+            if(replyTooLarge(json)){
+                main.post(() -> { if(!closed) sink.complete(oversizedReply(id)); });
+                return;
+            }
             if(payload!=null){
                 main.post(()->{if(closed)return;int handle=0;try{
                     handle=byteBridge.put(payload);
                     if(handle==0){failure(id,"busy","Byte bridge full");return;}
-                    sink.complete(new JSONObject(json).put("byteHandle",handle).toString());
+                    String binaryReply = new JSONObject(json).put("byteHandle",handle).toString();
+                    if(replyTooLarge(binaryReply)){
+                        byteBridge.drop(handle);
+                        handle=0;
+                        sink.complete(oversizedReply(id));
+                    }else sink.complete(binaryReply);
                 }catch(Exception error){if(handle!=0)byteBridge.drop(handle);failure(id,"host_error","Byte completion failed");}});
                 return;
             }

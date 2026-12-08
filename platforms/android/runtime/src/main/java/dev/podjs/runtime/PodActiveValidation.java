@@ -2,8 +2,6 @@ package dev.podjs.runtime;
 
 import java.io.*;
 import java.util.Properties;
-import java.util.concurrent.CountDownLatch;
-import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /** Receipt-bound history. No guest data is read here; only a bounded record is durable.
@@ -80,9 +78,8 @@ final class PodActiveValidation {
         Yield(){this(null);}
         Yield(Exception cause){super("active_validation_yield",cause);}
     }
-    /** Keep new validation readers out while foreground SQL waits or runs. */
+    /** Keep new validation readers out while foreground SQL runs. */
     static final class Workload {
-        private static final long RELEASE_WAIT_MS = 200;
         private int foreground;
         private Reader reader;
 
@@ -92,7 +89,7 @@ final class PodActiveValidation {
             return reader;
         }
 
-        AutoCloseable foreground() throws InterruptedException {
+        AutoCloseable foreground() {
             Reader active;
             boolean requestCancellation;
             synchronized (this) {
@@ -102,11 +99,10 @@ final class PodActiveValidation {
                 if (requestCancellation) active.cancelled = true;
             }
             try {
-                // Cancellation and cleanup may both call into SQLite.
+                // Cancel validation to save CPU. Its WAL snapshot can close independently.
                 if (requestCancellation) active.cancel.run();
-                if (active != null) active.released.await(RELEASE_WAIT_MS, TimeUnit.MILLISECONDS);
                 return this::leaveForeground;
-            } catch (InterruptedException | RuntimeException | Error failure) {
+            } catch (RuntimeException | Error failure) {
                 leaveForeground();
                 throw failure;
             }
@@ -119,7 +115,6 @@ final class PodActiveValidation {
         static final class Reader implements AutoCloseable {
             private final Workload owner;
             private final Runnable cancel;
-            private final CountDownLatch released = new CountDownLatch(1);
             private volatile boolean cancelled;
 
             Reader(Workload owner, Runnable cancel) {
@@ -135,7 +130,6 @@ final class PodActiveValidation {
                 synchronized (owner) {
                     if (owner.reader == this) owner.reader = null;
                 }
-                released.countDown();
             }
         }
     }
