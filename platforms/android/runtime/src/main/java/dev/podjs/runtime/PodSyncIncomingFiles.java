@@ -44,7 +44,7 @@ public final class PodSyncIncomingFiles implements Closeable {
         if (!directory.mkdirs() && !directory.isDirectory()) throw new IOException("File journal unavailable");
         lockPath=new File(directory,storageApp+".lock");
         PodRoomV18Converter.checkDatabaseFamily(new File(directory,storageApp+".sqlite"));
-        db = SQLiteDatabase.openOrCreateDatabase(new File(directory,storageApp+".sqlite"),null);
+        db = SQLiteDatabase.openOrCreateDatabase(new File(directory,storageApp+".sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
             db.execSQL("PRAGMA synchronous=FULL");
             db.execSQL("CREATE TABLE IF NOT EXISTS offers (peer TEXT NOT NULL, id TEXT NOT NULL, phase TEXT NOT NULL, manifest TEXT NOT NULL, PRIMARY KEY(peer,id))");

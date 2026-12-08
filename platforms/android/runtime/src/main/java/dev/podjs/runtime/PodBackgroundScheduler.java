@@ -36,7 +36,7 @@ public final class PodBackgroundScheduler implements Closeable {
         File root = new File(PodTakeover.sandbox(context),"no_backup/podjs-background");
         if (!root.mkdirs() && !root.isDirectory()) throw new IOException("Background storage unavailable");
         PodRoomV18Converter.checkDatabaseFamily(new File(root,"jobs.sqlite"));
-        db = SQLiteDatabase.openOrCreateDatabase(new File(root,"jobs.sqlite"),null);
+        db = SQLiteDatabase.openOrCreateDatabase(new File(root,"jobs.sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
             db.execSQL("PRAGMA synchronous=FULL");
             db.execSQL("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, app TEXT NOT NULL, task TEXT NOT NULL, source TEXT NOT NULL, hash TEXT NOT NULL, budget INTEGER NOT NULL, state TEXT NOT NULL, result TEXT, attempt INTEGER NOT NULL DEFAULT 0)");

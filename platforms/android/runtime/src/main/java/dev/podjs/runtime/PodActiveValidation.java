@@ -53,12 +53,33 @@ final class PodActiveValidation {
     }
     boolean deep(File g,String receipt,Check check)throws Exception {
         if(!due(g,receipt))return false;
-        try{check.run();}catch(Yield busy){throw busy;}
-        catch(Exception failed){completed(g,receipt,false);throw failed;}
-        completed(g,receipt,true);return true;
+        validate(g,receipt,check);
+        return true;
     }
-    /** Cancellation/busy is contention, never evidence of corrupt data. */
-    static final class Yield extends IOException {Yield(){super("active_validation_yield");}}
+
+    void validate(File g,String receipt,Check check)throws Exception {
+        try {
+            check.run();
+        } catch (Corruption failure) {
+            completed(g,receipt,false);
+            throw failure;
+        } catch (Yield retry) {
+            throw retry;
+        } catch (Exception unavailable) {
+            throw new Yield(unavailable);
+        }
+        completed(g,receipt,true);
+    }
+
+    /** Only explicit integrity check results can establish a durable failure. */
+    static final class Corruption extends IOException {
+        Corruption(String reason){super(reason);}
+    }
+
+    static final class Yield extends IOException {
+        Yield(){this(null);}
+        Yield(Exception cause){super("active_validation_yield",cause);}
+    }
     /** Keep new validation readers out while foreground SQL waits or runs. */
     static final class Workload {
         private static final long RELEASE_WAIT_MS = 200;

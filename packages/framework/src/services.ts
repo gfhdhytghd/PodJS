@@ -243,6 +243,28 @@ export const silencePlayback={
   lease:(owner:string,active:boolean)=>hostOperation<SilenceState>("audio.silenceLease",{owner,active}).result,
 };
 
+const sqlBusyBackoff = [50, 150, 300] as const;
+
+async function retrySqlBusy<T>(operation: () => Promise<T>, isBusy: (error: HostServiceError) => boolean): Promise<T> {
+  for (const backoff of sqlBusyBackoff) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (!(error instanceof HostServiceError) || !isBusy(error)) throw error;
+      if (hasCapability("runtime.timer")) await delay(backoff).result;
+      else await new Promise<void>(resolve => setTimeout(resolve, backoff));
+    }
+  }
+  return operation();
+}
+
+function sqlTransaction<T>(method: "sql.transaction" | "sql.transactionGuarded" | "sql.transactionFull",
+                           args: Record<string, unknown>): Promise<T> {
+  // Only the host can confirm that a write transaction never began.
+  return retrySqlBusy(() => hostOperation<T>(method, { ...args, mode: "immediate" }).result,
+    error => error.code === "sql_begin_busy");
+}
+
 /** traceLabel is a code-authored diagnostic call-site name, never user input.
  * Hosts may ignore it; default operation/result semantics are unchanged. */
 export const sqlite = {
@@ -252,31 +274,36 @@ export const sqlite = {
     return hostOperation<{key:string;oversized?:boolean;sha256:string;size:number;chunkSize:number;chunkHashes:string[]}[]>('sql.gzipJson',{...args,format:'android-json-gzip-v1'}).result;
   },
   query(sql: string, params: readonly SqlValue[] = [], traceLabel?:string): Promise<Record<string, unknown>[]> {
-    return hostOperation<Record<string, unknown>[]>("sql.query", { sql, params, ...(traceLabel?{traceLabel}:{}) }).result;
+    const read = () => hostOperation<Record<string, unknown>[]>("sql.query", { sql, params, ...(traceLabel?{traceLabel}:{}) }).result;
+    // query() can also carry mutating SQL (e.g. INSERT … RETURNING).
+    if (!/^\s*SELECT\b/i.test(sql)) return read();
+    return retrySqlBusy(read, error => error.code === "SQLITE_BUSY" ||
+      (error.code === "host_error" && /\b(?:database is locked|SQLITE_BUSY(?:_[A-Z]+)?)\b/i.test(error.message)));
   },
   async execute(sql: string, params: readonly SqlValue[] = [], traceLabel?:string): Promise<void> {
     await hostOperation("sql.execute", { sql, params, ...(traceLabel?{traceLabel}:{}) }).result;
   },
   /** Committed changes() receipt for one transactional statement. */
   async executeChanges(sql:string,params:readonly SqlValue[]=[],traceLabel?:string):Promise<number> {
-    const counts=await hostOperation<number[]>("sql.transaction",{statements:[{sql,params}],reportChanges:true,...(traceLabel?{traceLabel}:{})}).result;
+    const counts=await sqlTransaction<number[]>("sql.transaction",{statements:[{sql,params}],reportChanges:true,...(traceLabel?{traceLabel}:{})});
     if(counts.length!==1||!Number.isSafeInteger(counts[0])||counts[0]!<0)throw Error('Invalid SQL change receipt');
     return counts[0]!;
   },
   async transaction(statements: readonly SqlStatement[]): Promise<void> {
-    await hostOperation("sql.transaction", { statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements }).result;
+    await sqlTransaction("sql.transaction", { statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements });
   },
   /** SQLite changes() after each statement, returned only after commit. */
   async transactionChangesGuarded(channel:string,epoch:number,statements:readonly SqlStatement[]):Promise<number[]> {
-    return hostOperation<number[]>("sql.transactionGuarded",{channel,epoch,reportChanges:true,
-      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements}).result;
+    return sqlTransaction<number[]>("sql.transactionGuarded",{channel,epoch,reportChanges:true,
+      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements});
   },
   async transactionChangesFull(statements:readonly SqlStatement[]):Promise<number[]> {
-    return hostOperation<number[]>("sql.transactionFull",{reportChanges:true,
-      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements}).result;
+    return sqlTransaction<number[]>("sql.transactionFull",{reportChanges:true,
+      statements:statements.some(s=>(s as any).program)?await materializeSqlPrograms(statements):statements});
   },
   transactionChanges(statements: readonly SqlStatement[]): Promise<number[]> {
-    if(!statements.some(s=>(s as any).program))return hostOperation<number[]>("sql.transaction", {statements,reportChanges:true}).result;return materializeSqlPrograms(statements).then(values=>hostOperation<number[]>("sql.transaction", { statements:values, reportChanges: true }).result);
+    if(!statements.some(s=>(s as any).program))return sqlTransaction<number[]>("sql.transaction", {statements,reportChanges:true});
+    return materializeSqlPrograms(statements).then(values=>sqlTransaction<number[]>("sql.transaction", { statements:values, reportChanges: true }));
   },
 };
 export const textInput = {

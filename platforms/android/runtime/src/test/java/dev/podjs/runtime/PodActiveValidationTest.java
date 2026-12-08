@@ -4,6 +4,8 @@ import java.nio.file.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.*;
+import android.database.sqlite.SQLiteDiskIOException;
+import android.database.sqlite.SQLiteTableLockedException;
 import android.os.CancellationSignal;
 import org.json.JSONArray;
 import org.junit.*;
@@ -26,6 +28,43 @@ public class PodActiveValidationTest {
   }
  }
  @After public void cleanup()throws Exception{try(java.util.stream.Stream<Path> paths=Files.walk(root.toPath())){for(Path p:(Iterable<Path>)paths.sorted(Comparator.reverseOrder())::iterator)Files.delete(p);}}
+ @Test public void unavailableChecksYieldAndKeepThePreviousPass() throws Exception {
+  AtomicLong clock = new AtomicLong(100);
+  PodActiveValidation policy = new PodActiveValidation(1, clock::get);
+  policy.completed(g, "receipt", true);
+  Path history = g.toPath().resolve("active-validation.properties");
+  byte[] previous = Files.readAllBytes(history);
+  clock.addAndGet(PodActiveValidation.INTERVAL);
+  for (Exception transientFailure : Arrays.asList(
+       new SQLiteTableLockedException(), new SQLiteDiskIOException(),
+       new android.os.OperationCanceledException(), new java.security.KeyStoreException("unavailable"))) {
+   PodActiveValidation.Yield retry = assertThrows(PodActiveValidation.Yield.class,
+       () -> policy.deep(g, "receipt", () -> { throw transientFailure; }));
+   assertSame(transientFailure, retry.getCause());
+   assertArrayEquals(previous, Files.readAllBytes(history));
+   assertTrue(policy.due(g, "receipt"));
+  }
+  assertTrue(policy.deep(g, "receipt", () -> {}));
+  assertFalse(policy.due(g, "receipt"));
+ }
+
+ @Test public void quickCheckFailurePersistsFailAndBlocksAdmission() throws Exception {
+  PodRoomV18Converter room = new PodRoomV18Converter(null, file -> new PodRoomV18Converter.Db() {
+   public void exec(String sql, Object... args) { throw new AssertionError(sql); }
+   public List<Map<String,Object>> query(String sql, Object... args) {
+    assertEquals("PRAGMA quick_check", sql);
+    return Collections.singletonList(Collections.singletonMap("quick_check", "malformed page"));
+   }
+   public void close() {}
+  }, "fixture");
+  PodActiveValidation policy = new PodActiveValidation(1, () -> 100);
+  assertEquals("quick_check_failed", assertThrows(PodActiveValidation.Corruption.class,
+      () -> policy.deep(g, "receipt", () -> room.active(g))).getMessage());
+  assertFalse(policy.due(g, "receipt"));
+  assertEquals("active_deep_validation_failed", assertThrows(IOException.class,
+      () -> policy.require(g, "receipt", () -> fail("admitted corrupt database"))).getMessage());
+ }
+
  @Test public void fastReadsVersionAndIdentityWithoutScanning()throws Exception {
   List<String> queries=new ArrayList<>();
   PodRoomV18Converter.Factory ro=f->{PodRoomAndroidDb db=new PodRoomAndroidDb(f,true,null);return new PodRoomV18Converter.Db(){

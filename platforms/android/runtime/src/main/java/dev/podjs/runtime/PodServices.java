@@ -5,7 +5,10 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
+import android.database.sqlite.SQLiteDatabaseLockedException;
+import android.database.sqlite.SQLiteException;
 import android.database.sqlite.SQLiteStatement;
+import android.database.sqlite.SQLiteTableLockedException;
 import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
@@ -96,7 +99,7 @@ final class PodServices implements Closeable {
         if(closed)return;
         if (level >= 2 && PodProcessMemoryBudget.systemUnderPressure()) mediaPrefixCache.cancelBackgroundPrefetch();
         if (level == 0) mediaPrefixCache.resumePrefetch();
-        if(level>0){imageWorkers.execute(()->{try{images.execute("image.release",new JSONObject());}catch(Exception ignored){}});textWorker.execute(paragraphLayouts::clear);textLayerWorker.execute(layerParagraphs::clear);sqlWorker.execute(()->{if(database!=null&&!database.inTransaction())database.execSQL("PRAGMA shrink_memory");});}
+        if(level>0){imageWorkers.execute(()->{try{images.execute("image.release",new JSONObject());}catch(Exception ignored){}});textWorker.execute(paragraphLayouts::clear);textLayerWorker.execute(layerParagraphs::clear);sqlWorker.execute(()->shrinkSqlMemory(database));}
         PodMediaMemoryAccounting.trim(level);
         try{sink.complete(new JSONObject().put("t","memory.pressure").put("level",level).toString());}catch(Exception ignored){}
     }
@@ -856,6 +859,8 @@ final class PodServices implements Closeable {
                 else if ("content.http".equals(method) && value instanceof JSONObject) contentHttp.discard((JSONObject)value);
             } catch (Exception error) {
                 if (requests.remove(id, request)) failure(id,
+                    error instanceof SqlBeginBusy ? "sql_begin_busy" :
+                    "sql.query".equals(method) && error instanceof SQLiteException && isSqlBusy((SQLiteException)error) ? "SQLITE_BUSY" :
                     error instanceof SecureStoreLimits.Failure ? ((SecureStoreLimits.Failure)error).code : error instanceof SecurityException ? "permission_denied" : error instanceof ProvisioningSession.Failure ? "provision_"+((ProvisioningSession.Failure)error).reason : error instanceof UnsupportedOperationException ? "unsupported" : error instanceof IllegalArgumentException ? "invalid_argument" : "host_error",
                     error.getMessage() == null ? error.getClass().getSimpleName() : error.getMessage(),
                     error instanceof SocketTimeoutException || error instanceof SocketException || error instanceof UnknownHostException);
@@ -969,6 +974,25 @@ final class PodServices implements Closeable {
         return resumableObjects;
     }
 
+    static void shrinkSqlMemory(SQLiteDatabase database) {
+        try {
+            if (database != null && !database.inTransaction()) database.execSQL("PRAGMA shrink_memory");
+        } catch (RuntimeException unavailable) {
+            android.util.Log.w("PodJSSQL", "SQLite memory trim unavailable");
+        }
+    }
+
+    private static final class SqlBeginBusy extends IOException {
+        SqlBeginBusy(RuntimeException cause) { super("SQLite transaction start is busy", cause); }
+    }
+
+    private static boolean isSqlBusy(RuntimeException error) {
+        if (error instanceof SQLiteDatabaseLockedException || error instanceof SQLiteTableLockedException) return true;
+        if (!(error instanceof SQLiteException) || error.getMessage() == null) return false;
+        String message = error.getMessage().toLowerCase(java.util.Locale.ROOT);
+        return message.contains("sqlite_busy") || message.contains("database is locked");
+    }
+
     private SQLiteDatabase db() {
         if (database == null) {
             java.io.File path = PodTakeover.database(context);
@@ -977,6 +1001,7 @@ final class PodServices implements Closeable {
             // changes to synchronous while a connection is in a transaction.
             SQLiteDatabase.OpenParams options = new SQLiteDatabase.OpenParams.Builder()
                     .addOpenFlags(SQLiteDatabase.CREATE_IF_NECESSARY)
+                    .setErrorHandler(PodDatabaseErrorHandler.INSTANCE)
                     .setSynchronousMode("FULL") // Also supported before the API 33 constant.
                     .build();
             SQLiteDatabase opened = SQLiteDatabase.openDatabase(context.getDatabasePath(path.getPath()), options);
@@ -1010,12 +1035,12 @@ final class PodServices implements Closeable {
         }
         return false;
     }
-    private SQLiteDatabase beginSqlTransaction(String mode) {
+    private SQLiteDatabase beginSqlTransaction(String mode) throws SqlBeginBusy {
         if (!"immediate".equals(mode) && !"exclusive".equals(mode))
             throw new IllegalArgumentException("Invalid SQL transaction mode");
         for (int attempt = 0; attempt < 2; attempt++) {
-            SQLiteDatabase current = db();
             try {
+                SQLiteDatabase current = db();
                 if ("immediate".equals(mode)) current.beginTransactionNonExclusive();
                 else current.beginTransaction();
                 return current;
@@ -1024,6 +1049,7 @@ final class PodServices implements Closeable {
                     resetDatabase();
                     continue;
                 }
+                if (isSqlBusy(error)) throw new SqlBeginBusy(error);
                 throw error;
             }
         }
@@ -1060,8 +1086,7 @@ final class PodServices implements Closeable {
             boolean reportChanges = args.optBoolean("reportChanges", false);
             JSONArray changes = new JSONArray();
             // Android's non-exclusive transaction maps to BEGIN IMMEDIATE.
-            // Existing callers retain their original exclusive mode.
-            String mode = args.optString("mode", "exclusive");
+            String mode = args.optString("mode", "immediate");
             SQLiteDatabase txDb = beginSqlTransaction(mode);
             Throwable bodyFailure = null;
             try {

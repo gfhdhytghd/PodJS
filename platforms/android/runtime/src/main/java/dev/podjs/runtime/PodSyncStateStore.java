@@ -33,7 +33,7 @@ public final class PodSyncStateStore implements Closeable {
         File root = new File(PodTakeover.sandbox(context),"no_backup/podjs-state");
         if (!root.mkdirs() && !root.isDirectory()) throw new IOException("State storage unavailable");
         PodRoomV18Converter.checkDatabaseFamily(new File(root, appId + ".sqlite"));
-        db = SQLiteDatabase.openOrCreateDatabase(new File(root, appId + ".sqlite"),null);
+        db = SQLiteDatabase.openOrCreateDatabase(new File(root, appId + ".sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
             db.execSQL("PRAGMA synchronous=FULL");
             db.execSQL("CREATE TABLE IF NOT EXISTS snapshot (slot INTEGER PRIMARY KEY CHECK(slot=1), device TEXT NOT NULL, data TEXT NOT NULL)");

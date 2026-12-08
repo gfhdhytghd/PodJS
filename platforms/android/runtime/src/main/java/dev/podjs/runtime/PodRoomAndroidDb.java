@@ -25,7 +25,7 @@ final class PodRoomAndroidDb implements PodRoomV18Converter.Db {
     PodRoomAndroidDb(File file,boolean readOnly,android.os.CancellationSignal cancellation) {
         this.cancellation=cancellation;
         try {PodRoomV18Converter.checkDatabaseFamily(file);}catch(java.io.IOException unsafe){throw new IllegalStateException("migration_storage_invalid",unsafe);}
-        db=SQLiteDatabase.openDatabase(file.getAbsolutePath(),null,(readOnly?SQLiteDatabase.OPEN_READONLY:SQLiteDatabase.CREATE_IF_NECESSARY) | SQLiteDatabase.NO_LOCALIZED_COLLATORS);
+        db=SQLiteDatabase.openDatabase(file.getAbsolutePath(),null,(readOnly?SQLiteDatabase.OPEN_READONLY:SQLiteDatabase.CREATE_IF_NECESSARY) | SQLiteDatabase.NO_LOCALIZED_COLLATORS, PodDatabaseErrorHandler.INSTANCE);
     }
     public void exec(String sql,Object... args)throws Exception {
         // Rollback must remain usable after a deadline or interrupted statement.

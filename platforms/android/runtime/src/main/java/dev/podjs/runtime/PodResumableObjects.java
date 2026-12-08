@@ -93,7 +93,7 @@ final class PodResumableObjects {
         String scope=id(a,"scope",64);
         try(RandomAccessFile lf=new RandomAccessFile(lock,"rw")){
             FileLock held;try{held=lf.getChannel().tryLock();}catch(OverlappingFileLockException e){throw new IOException("BUSY");}if(held==null)throw new IOException("BUSY");
-            try(FileLock ignored=held;SQLiteDatabase db=SQLiteDatabase.openOrCreateDatabase(journal,null)){
+            try(FileLock ignored=held;SQLiteDatabase db=SQLiteDatabase.openOrCreateDatabase(journal.getPath(), null, PodDatabaseErrorHandler.INSTANCE)){
                 db.execSQL("PRAGMA synchronous=FULL");try(Cursor quota=db.rawQuery("PRAGMA max_page_count=2048",null)){if(!quota.moveToFirst()||quota.getLong(0)>2048)throw new IOException("LOCAL_IO");}
                 db.execSQL("CREATE TABLE IF NOT EXISTS scopes(scope TEXT PRIMARY KEY,connection TEXT NOT NULL,epoch INTEGER NOT NULL,owner TEXT NOT NULL,deadline INTEGER NOT NULL,retain_until INTEGER NOT NULL,read_only INTEGER NOT NULL DEFAULT 0,retain_elapsed INTEGER NOT NULL,max_window INTEGER NOT NULL,max_staging INTEGER NOT NULL)");
                 db.execSQL("CREATE TABLE IF NOT EXISTS requests(scope TEXT NOT NULL,id TEXT NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(scope,id))");

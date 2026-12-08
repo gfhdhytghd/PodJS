@@ -42,8 +42,8 @@ final class PodActiveValidationAndroid {
                 CancellationSignal signal=new CancellationSignal();
                 try(PodActiveValidation.Workload.Reader reader=workload(c).read(signal::cancel)) {
                     PodRoomV18Converter room=new PodRoomV18Converter(null,f->new PodRoomAndroidDb(f,true,signal),"unused").withTimings(PodTakeoverDiagnostics::timed);
-                    try {room.active(g);reader.check();}
-                    catch(android.os.OperationCanceledException|android.database.sqlite.SQLiteDatabaseLockedException busy){throw new PodActiveValidation.Yield();}
+                    room.active(g);
+                    reader.check();
                 }
                 // The reader lease ends after room.active closes its SQLite resources.
                 new PodStoreConverter(PodTakeover.sandbox(c),new PodStoreAndroidCrypto(c),
@@ -55,7 +55,7 @@ final class PodActiveValidationAndroid {
             PodTakeoverDiagnostics.timed("activeDeepYield",0);
             executor.schedule(()->run(c),30,TimeUnit.SECONDS);
         } catch(Exception failed) {
-            // Deep() persists FAIL first. Never log exception messages or guest paths.
+            // Never log exception messages or guest paths.
             PodTakeoverDiagnostics.timed("activeDeepFail",0);
             PodTakeoverDiagnostics.warn("ACTIVE_DEEP",failed);
         }

@@ -23,7 +23,7 @@ public final class ActiveValidationTest {
    v2.require(g,RECEIPT,()->{});check(v2.due(g,RECEIPT));
    check(v2.deep(g,RECEIPT,deep::incrementAndGet));check(!v2.due(g,RECEIPT));
    clock.set(0);check(!v2.due(g,RECEIPT));clock.set(1000+2*PodActiveValidation.INTERVAL);
-   expect("broken_fixture",()->v2.deep(g,RECEIPT,()->{throw new IOException("broken_fixture");}));
+   expect("quick_check_failed",()->v2.deep(g,RECEIPT,()->{throw new PodActiveValidation.Corruption("quick_check_failed");}));
    expect("active_deep_validation_failed",()->new PodActiveValidation(3,clock::get).require(g,RECEIPT,()->{throw new AssertionError("fast ran after fail");}));
    expect("active_validation_record_invalid",()->v2.require(g,"b".repeat(64),()->{}));
    // Real coordinator publication still calls full admission, then fast only across startups.
@@ -55,8 +55,15 @@ public final class ActiveValidationTest {
    Properties healthy=missing.run();File missingGeneration=missing.activeGeneration(healthy);Files.delete(new File(missingGeneration,"podjs/podjs-kv.json").toPath());
    expect("active_store_missing",missing::run);
    // Initial full admission failure cannot become a legacy fast-path bootstrap.
-   File failedRoot=new File(parent,"failed-publication");PodTakeoverCoordinator failed=new PodTakeoverCoordinator(failedRoot,TakeoverTest.source,new TakeoverTest.Converter(){public void active(File dir)throws IOException{throw new IOException("initial_full_failed");}}).withActiveValidation(v2);
-   expect("initial_full_failed",failed::run);check("BLOCKED".equals(failed.run().getProperty("phase")));
+   File failedRoot=new File(parent,"failed-publication");
+   AtomicBoolean unavailable=new AtomicBoolean(true);
+   PodTakeoverCoordinator failed=new PodTakeoverCoordinator(failedRoot,TakeoverTest.source,new TakeoverTest.Converter(){
+    public void active(File dir)throws IOException{if(unavailable.get())throw new IOException("initial_full_unavailable");}
+   }).withActiveValidation(v2);
+   expect("active_validation_yield",failed::run);
+   expect("active_validation_yield",failed::run);
+   unavailable.set(false);
+   check("ACTIVE".equals(failed.run().getProperty("phase")));
    // Reader cancellation allows the foreground to progress; contention never records FAIL.
    PodActiveValidation.Workload load=new PodActiveValidation.Workload();AtomicBoolean cancel=new AtomicBoolean();
    try(PodActiveValidation.Workload.Reader reader=load.read(()->cancel.set(true))) {

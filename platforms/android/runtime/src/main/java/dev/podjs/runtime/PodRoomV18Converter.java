@@ -113,8 +113,8 @@ public class PodRoomV18Converter implements PodTakeoverCoordinator.Converter {
     }
     private static void schemaIdentity(Db db)throws Exception {
         for(String table:new String[]{"articles","channels","memo_notes","sync_local_identity"})
-            if(scalar(db,"SELECT name FROM sqlite_master WHERE type='table' AND name=?",table)==null)throw new IOException("active_schema_missing");
-        if(!nonempty(scalar(db,"SELECT device_id FROM sync_local_identity WHERE id=1")))throw new IOException("active_identity_missing");
+            if(scalar(db,"SELECT name FROM sqlite_master WHERE type='table' AND name=?",table)==null)throw new PodActiveValidation.Corruption("active_schema_missing");
+        if(!nonempty(scalar(db,"SELECT device_id FROM sync_local_identity WHERE id=1")))throw new PodActiveValidation.Corruption("active_identity_missing");
     }
     public void active(File g)throws Exception {
         File file=new File(g,"podjs.sqlite");if(file.length()<100)throw new IOException("active_database_invalid");
@@ -122,10 +122,10 @@ public class PodRoomV18Converter implements PodTakeoverCoordinator.Converter {
         try(Db db=activeDb(file)) {
             timings.accept("activeRoomOpen",System.nanoTime()-began);
             began=System.nanoTime();
-            if(!"ok".equals(scalar(db,"PRAGMA quick_check")))throw new IOException("quick_check_failed");
+            if(!"ok".equals(scalar(db,"PRAGMA quick_check")))throw new PodActiveValidation.Corruption("quick_check_failed");
             timings.accept("activeQuickCheck",System.nanoTime()-began);
             began=System.nanoTime();
-            if(!db.query("PRAGMA foreign_key_check").isEmpty())throw new IOException("foreign_key_check_failed");
+            if(!db.query("PRAGMA foreign_key_check").isEmpty())throw new PodActiveValidation.Corruption("foreign_key_check_failed");
             timings.accept("activeForeignKeys",System.nanoTime()-began);
             began=System.nanoTime();
             schemaIdentity(db);

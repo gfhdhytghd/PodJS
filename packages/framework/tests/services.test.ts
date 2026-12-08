@@ -927,3 +927,52 @@ test('native playback transitions and compact progress use separate session-scop
  remove();removeProgress();events.push({t:'video.progress',value:tick},{t:'video.stateChanged',value});api.__pumpPodEvents();
  expect(states).toHaveLength(1);expect(progress).toHaveLength(1);
 });
+
+function settleSqlRequest(result: Record<string, unknown>) {
+  events.push({ t: "service.result", id: emitted.at(-1)!.id, ...result });
+  api.__pumpPodEvents();
+}
+
+test("SELECT retries database lock errors with bounded backoff", async () => {
+  host.capabilities = () => JSON.stringify(["data.sqlite", "runtime.timer"]);
+  const rows = sqlite.query("SELECT ?", [1]);
+  for (const milliseconds of [50, 150, 300]) {
+    expect(emitted.at(-1)).toMatchObject({ method: "sql.query", args: { sql: "SELECT ?", params: [1] } });
+    settleSqlRequest({ ok: false, code: "host_error", message: "database is locked (code 5 SQLITE_BUSY)" });
+    await Promise.resolve();
+    expect(emitted.at(-1)).toMatchObject({ method: "runtime.delay", args: { milliseconds } });
+    settleSqlRequest({ ok: true, value: null });
+    await Promise.resolve();
+  }
+  settleSqlRequest({ ok: false, code: "SQLITE_BUSY" });
+  await expect(rows).rejects.toMatchObject({ code: "SQLITE_BUSY" });
+  expect(emitted.filter(request => request.method === "sql.query")).toHaveLength(4);
+});
+
+test("transactions default to immediate and retry only when the host confirms no writes ran", async () => {
+  host.capabilities = () => JSON.stringify(["data.sqlite", "runtime.timer"]);
+  const statements = [{ sql: "INSERT INTO fixture VALUES (1)" }];
+  const completed = sqlite.transaction(statements);
+  const begin = { method: "sql.transaction", args: { statements, mode: "immediate" } };
+  expect(emitted.at(-1)).toMatchObject(begin);
+  settleSqlRequest({ ok: false, code: "sql_begin_busy" });
+  await Promise.resolve();
+  expect(emitted.at(-1)).toMatchObject({ method: "runtime.delay", args: { milliseconds: 50 } });
+  settleSqlRequest({ ok: true, value: null });
+  await Promise.resolve();
+  expect(emitted.at(-1)).toMatchObject(begin);
+  settleSqlRequest({ ok: true, value: null });
+  await completed;
+
+  const commitFailed = sqlite.transaction(statements);
+  settleSqlRequest({ ok: false, code: "host_error", message: "database is locked" });
+  await expect(commitFailed).rejects.toThrow("database is locked");
+  expect(emitted.filter(request => request.method === "sql.transaction")).toHaveLength(3);
+});
+
+test("query does not replay a mutating RETURNING statement", async () => {
+  const result = sqlite.query("INSERT INTO fixture VALUES (1) RETURNING *");
+  settleSqlRequest({ ok: false, code: "host_error", message: "database is locked" });
+  await expect(result).rejects.toThrow("database is locked");
+  expect(emitted).toHaveLength(1);
+});

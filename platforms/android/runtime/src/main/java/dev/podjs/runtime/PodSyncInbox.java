@@ -39,7 +39,7 @@ public final class PodSyncInbox implements Closeable {
         id(appId); File root = new File(PodTakeover.sandbox(context),"no_backup/podjs-inbox");
         if (!root.mkdirs() && !root.isDirectory()) throw new IOException("Inbox unavailable");
         PodRoomV18Converter.checkDatabaseFamily(new File(root,appId + ".sqlite"));
-        db = SQLiteDatabase.openOrCreateDatabase(new File(root,appId + ".sqlite"),null);
+        db = SQLiteDatabase.openOrCreateDatabase(new File(root,appId + ".sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
             db.execSQL("PRAGMA synchronous=FULL");
             db.execSQL("CREATE TABLE IF NOT EXISTS inbox (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL, id TEXT NOT NULL, payload BLOB NOT NULL, expires INTEGER NOT NULL, priority INTEGER NOT NULL, cost INTEGER NOT NULL, applied INTEGER NOT NULL DEFAULT 0, UNIQUE(peer,id))");

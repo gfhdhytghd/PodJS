@@ -41,7 +41,7 @@ public final class PodSyncFileRequests implements Closeable {
         File root=new File(PodTakeover.sandbox(context),"no_backup/podjs-file-requests");
         if(!root.mkdirs() && !root.isDirectory()) throw new IOException("File request storage unavailable");
         PodRoomV18Converter.checkDatabaseFamily(new File(root,appId+".sqlite"));
-        db = SQLiteDatabase.openOrCreateDatabase(new File(root,appId+".sqlite"),null);
+        db = SQLiteDatabase.openOrCreateDatabase(new File(root,appId+".sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
             db.execSQL("PRAGMA synchronous=FULL");
             db.execSQL("CREATE TABLE IF NOT EXISTS requests (ordinal INTEGER PRIMARY KEY AUTOINCREMENT, peer TEXT NOT NULL, id TEXT NOT NULL UNIQUE, payload BLOB NOT NULL, reply TEXT, cost INTEGER NOT NULL)");

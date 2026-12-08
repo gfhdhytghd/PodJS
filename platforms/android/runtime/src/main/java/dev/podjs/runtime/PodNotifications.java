@@ -27,7 +27,7 @@ public final class PodNotifications implements Closeable {
         java.io.File root=new java.io.File(PodTakeover.sandbox(context),"no_backup/podjs-notifications");
         if (!root.mkdirs()&&!root.isDirectory()) throw new java.io.IOException("Notification storage unavailable");
         PodRoomV18Converter.checkDatabaseFamily(new java.io.File(root,"inbox.sqlite"));
-        db=SQLiteDatabase.openOrCreateDatabase(new java.io.File(root,"inbox.sqlite"),null);
+        db=SQLiteDatabase.openOrCreateDatabase(new java.io.File(root,"inbox.sqlite").getPath(), null, PodDatabaseErrorHandler.INSTANCE);
         try {
         db.execSQL("PRAGMA synchronous=FULL");
         db.execSQL("CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, token TEXT UNIQUE NOT NULL, descriptor TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0)");

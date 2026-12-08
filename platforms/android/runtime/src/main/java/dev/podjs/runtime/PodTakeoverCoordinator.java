@@ -154,7 +154,11 @@ public final class PodTakeoverCoordinator {
                     began=System.nanoTime();
                     try {
                         if(activeValidation==null)converter.active(g);
-                        else activeValidation.require(g,p.getProperty("receipt"),()->converter.activeFast(g));
+                        else if("1".equals(p.getProperty("activeValidationPending"))) {
+                            activeValidation.require(g,p.getProperty("receipt"),()->validateNewActive(p,g));
+                        } else activeValidation.require(g,p.getProperty("receipt"),()->converter.activeFast(g));
+                    } catch(PodActiveValidation.Yield retry) {
+                        throw retry;
                     } catch(Exception error) {
                         if(activeValidation==null)throw error;
                         checkpoint.failed(Phase.ACTIVE,error);
@@ -270,12 +274,11 @@ public final class PodTakeoverCoordinator {
                                 atomic(new File(root,"active"),pointer);
                                 checkpoint.published();
                                 validatePointer(p);
+                                if(activeValidation!=null)p.setProperty("activeValidationPending","1");
                                 phase=Phase.ACTIVE; break;
                             case ACTIVE:
                                 validatePointer(p);
-                                try{converter.active(generation);} // READY->ACTIVE still full.
-                                catch(Exception error){if(activeValidation!=null)activeValidation.completed(generation,p.getProperty("receipt"),false);throw error;}
-                                if(activeValidation!=null)activeValidation.completed(generation,p.getProperty("receipt"),true);
+                                validateNewActive(p,generation);
                                 publisher.afterActive(generation);return p;
                             default: throw new IOException("phase_invalid");
                         }
@@ -302,6 +305,17 @@ public final class PodTakeoverCoordinator {
             }
         }
     }
+    private void validateNewActive(Properties journal,File generation)throws Exception {
+        if(activeValidation==null) {
+            converter.active(generation);
+            return;
+        }
+        // A retry after publication must still complete the first full readback.
+        activeValidation.validate(generation,journal.getProperty("receipt"),()->converter.active(generation));
+        journal.remove("activeValidationPending");
+        save(journal,Phase.ACTIVE);
+    }
+
     /** Explicit host idle/startup policy; never runs migration or changes admission. */
     public PodInactiveGenerationCollector.Result collectInactiveGenerations(java.util.Collection<String> approved,int maxEntries)throws Exception {
         synchronized(PROCESS_LOCK) {
