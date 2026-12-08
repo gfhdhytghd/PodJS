@@ -44,12 +44,11 @@ final class PodActiveValidationAndroid {
                     PodRoomV18Converter room=new PodRoomV18Converter(null,f->new PodRoomAndroidDb(f,true,signal),"unused").withTimings(PodTakeoverDiagnostics::timed);
                     try {room.active(g);reader.check();}
                     catch(android.os.OperationCanceledException|android.database.sqlite.SQLiteDatabaseLockedException busy){throw new PodActiveValidation.Yield();}
-                    reader.check();
-                    new PodStoreConverter(PodTakeover.sandbox(c),new PodStoreAndroidCrypto(c),
-                        "com.lightningstudio.watchrss.podjs.rehearsal".equals(c.getPackageName())&&
-                        (c.getApplicationInfo().flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0).withTimings(PodTakeoverDiagnostics::timed).active(g);
-                    reader.check();
                 }
+                // The reader lease ends after room.active closes its SQLite resources.
+                new PodStoreConverter(PodTakeover.sandbox(c),new PodStoreAndroidCrypto(c),
+                    "com.lightningstudio.watchrss.podjs.rehearsal".equals(c.getPackageName())&&
+                    (c.getApplicationInfo().flags&android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE)!=0).withTimings(PodTakeoverDiagnostics::timed).active(g);
             });
             PodTakeoverDiagnostics.timed("activeDeepPass",System.nanoTime()-began);
         } catch(PodActiveValidation.Yield busy) {

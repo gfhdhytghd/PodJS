@@ -2,6 +2,8 @@ package dev.podjs.runtime;
 
 import java.io.*;
 import java.util.Properties;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.function.LongSupplier;
 
 /** Receipt-bound history. No guest data is read here; only a bounded record is durable.
@@ -57,26 +59,63 @@ final class PodActiveValidation {
     }
     /** Cancellation/busy is contention, never evidence of corrupt data. */
     static final class Yield extends IOException {Yield(){super("active_validation_yield");}}
-    /** Foreground SQL cancels the optional reader before attempting a write.
-     * No writer waits on this monitor for a scan to finish. SQLite releases its
-     * read lock when cancellation closes the cursor/connection. */
+    /** Keep new validation readers out while foreground SQL waits or runs. */
     static final class Workload {
+        private static final long RELEASE_WAIT_MS = 200;
         private int foreground;
         private Reader reader;
-        synchronized Reader read(Runnable cancel)throws Yield {
-            if(foreground!=0||reader!=null)throw new Yield();
-            reader=new Reader(this,cancel);return reader;
+
+        synchronized Reader read(Runnable cancel) throws Yield {
+            if (foreground != 0 || reader != null) throw new Yield();
+            reader = new Reader(this, cancel);
+            return reader;
         }
-        synchronized AutoCloseable foreground() {
-            foreground++;
-            if(reader!=null){reader.cancelled=true;reader.cancel.run();}
-            return ()->{synchronized(this){foreground--;}};
+
+        AutoCloseable foreground() throws InterruptedException {
+            Reader active;
+            boolean requestCancellation;
+            synchronized (this) {
+                foreground++;
+                active = reader;
+                requestCancellation = active != null && !active.cancelled;
+                if (requestCancellation) active.cancelled = true;
+            }
+            try {
+                // Cancellation and cleanup may both call into SQLite.
+                if (requestCancellation) active.cancel.run();
+                if (active != null) active.released.await(RELEASE_WAIT_MS, TimeUnit.MILLISECONDS);
+                return this::leaveForeground;
+            } catch (InterruptedException | RuntimeException | Error failure) {
+                leaveForeground();
+                throw failure;
+            }
         }
+
+        private synchronized void leaveForeground() {
+            foreground--;
+        }
+
         static final class Reader implements AutoCloseable {
-            final Workload owner;final Runnable cancel;volatile boolean cancelled;
-            Reader(Workload owner,Runnable cancel){this.owner=owner;this.cancel=cancel;}
-            void check()throws Yield{if(cancelled)throw new Yield();}
-            public void close(){synchronized(owner){if(owner.reader==this)owner.reader=null;}}
+            private final Workload owner;
+            private final Runnable cancel;
+            private final CountDownLatch released = new CountDownLatch(1);
+            private volatile boolean cancelled;
+
+            Reader(Workload owner, Runnable cancel) {
+                this.owner = owner;
+                this.cancel = cancel;
+            }
+
+            void check() throws Yield {
+                if (cancelled) throw new Yield();
+            }
+
+            @Override public void close() {
+                synchronized (owner) {
+                    if (owner.reader == this) owner.reader = null;
+                }
+                released.countDown();
+            }
         }
     }
 }

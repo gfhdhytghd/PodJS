@@ -982,6 +982,11 @@ final class PodServices implements Closeable {
             SQLiteDatabase opened = SQLiteDatabase.openDatabase(context.getDatabasePath(path.getPath()), options);
             try {
             opened.setForeignKeyConstraintsEnabled(true);
+            // This pool has one connection (no ENABLE_WRITE_AHEAD_LOGGING).
+            // The assignment returns a row, which older Android executes only as a query.
+            try (SQLiteStatement timeout = opened.compileStatement("PRAGMA busy_timeout = 3000")) {
+                timeout.simpleQueryForLong();
+            }
             // Sync transactions touch more than the default 25 distinct SQL
             // shapes. Keep SQLite's bounded per-connection prepared cache warm.
             opened.setMaxSqlCacheSize(PodProcessMemoryBudget.limit()>0?24:100);
@@ -1026,6 +1031,7 @@ final class PodServices implements Closeable {
     }
     private Object sql(String method, JSONObject args, CancellationSignal cancellation) throws Exception {
         try(AutoCloseable foreground=PodActiveValidationAndroid.workload(context).foreground()) {
+            cancellation.throwIfCanceled();
             return sqlForeground(method,args,cancellation);
         }
     }
