@@ -232,3 +232,25 @@ test('deferred KV preserves rollback, read-your-writes and mixed transactions',(
   host.kvSetDeferred=()=>2;api.kv.setDeferred('counter',9);expect(api.kv.get('counter')).toBe(9);
  }finally{host.kvApply=oldApply;host.kvSetDeferred=oldDeferred;}
 });
+
+test("round video crown ownership is scoped and ignores old visibility events", () => {
+  const host = (globalThis as any).pod, prior = host.capabilities;
+  const seen: boolean[] = [];
+  const unsupported = api.bindRoundVideoVolume(false, shown => seen.push(shown));
+  unsupported();
+  expect(effects).toHaveLength(0);
+  host.capabilities = () => JSON.stringify(["input.rotary", "media.video"]);
+  try {
+    const release = api.bindRoundVideoVolume(false, shown => seen.push(shown));
+    const binding = JSON.parse(effects[0]!);
+    expect(binding).toMatchObject({ t: "video.crown", enabled: true, guard: false });
+    const show = { t: "video.crownVisible", owner: binding.owner, visible: true };
+    events.push({ ...show, owner: binding.owner - 1 }, show);
+    api.__pumpPodEvents();
+    release();
+    events.push(show);
+    api.__pumpPodEvents();
+    expect(seen).toEqual([true]);
+    expect(JSON.parse(effects[1]!)).toEqual({ t: "video.crown", enabled: false, owner: binding.owner });
+  } finally { host.capabilities = prior; }
+});

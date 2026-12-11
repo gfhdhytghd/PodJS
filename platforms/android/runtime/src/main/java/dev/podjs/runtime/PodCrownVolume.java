@@ -47,7 +47,7 @@ final class PodCrownVolume implements AutoCloseable {
     private final PodMediaAudioPolicy policy;
     private final PodCrownOverlay overlay = new PodCrownOverlay();
     private final Consumer<Boolean> visibility;
-    private final boolean guard;
+    private final boolean guard, fixed;
     private final Runnable hide = this::hideOverlay;
     final int owner;
     private boolean showing, muted;
@@ -59,14 +59,17 @@ final class PodCrownVolume implements AutoCloseable {
         this.guard = guard;
         this.visibility = visibility;
         audio = PodVideoSystemAudio.audio(parent.getContext());
+        fixed = audio.isVolumeFixed();
         policy = new PodMediaAudioPolicy(parent.getContext(), ignored -> {});
+        policy.respectSilentMode(true);
         policy.observeVolume(this::observe);
+        observe();
     }
 
     private void observe() {
         PodVideoSystemAudio.State state = policy.currentVolume();
-        if (state == null || writing) return;
-        muted = state.muted;
+        if (state == null || pending != null) return;
+        muted = policy.silenced();
         if (position.max != state.max || position.index() != state.index) {
             position.reset(state.index, state.max);
             if (showing) overlay.level(state.index, state.max, 0);
@@ -74,8 +77,11 @@ final class PodCrownVolume implements AutoCloseable {
     }
 
     boolean scroll(MotionEvent event, float degrees) {
-        if (closed || position.max <= 0) return false;
+        if (closed || fixed || position.max <= 0) return false;
         int before = position.index();
+        if (Log.isLoggable("PodCrown", Log.DEBUG))
+            Log.d("PodCrown", "input event=" + event.getEventTime() + " degrees=" + degrees + " guard=" + guard
+                    + " elapsed=" + (SystemClock.uptimeMillis() - event.getEventTime()));
         long time = event.getEventTime();
         int target = position.move(degrees, time, guard);
         if (target != before || (degrees > 0 && muted && target > 0)) {
@@ -86,7 +92,7 @@ final class PodCrownVolume implements AutoCloseable {
             showing = true;
             overlay.setBounds(0, 0, parent.getWidth(), parent.getHeight());
             parent.getOverlay().add(overlay);
-            visibility.accept(true);
+            parent.post(() -> { if (showing && !closed) visibility.accept(true); });
         }
         overlay.level(target, position.max, time);
         main.removeCallbacks(hide);
@@ -95,58 +101,66 @@ final class PodCrownVolume implements AutoCloseable {
     }
 
     // Exactly one writer. Overwrite an unsent target, never enqueue one task per notch.
-    private boolean writing;
-    private int target, direction;
-    private long eventTime, revision;
+    private static final class Target {
+        final int index, direction;
+        final long time;
+        Target(int index, int direction, long time) {
+            this.index = index;
+            this.direction = direction;
+            this.time = time;
+        }
+    }
+
+    private volatile Target pending;
+    private boolean running;
+
     private synchronized void submit(int index, int sign, long time) {
-        target = index;
-        direction = sign;
-        eventTime = time;
-        revision++;
-        if (writing) return;
-        writing = true;
+        pending = new Target(index, sign, time);
+        if (running) return;
+        running = true;
         AUDIO.execute(this::write);
     }
 
     private void write() {
-        final int index, sign;
-        final long version, time;
-        synchronized (this) {
-            if (closed) return;
-            index = target;
-            sign = direction;
-            version = revision;
-            time = eventTime;
-        }
-        PodVideoSystemAudio.State result = null;
-        try {
-            audio.setStreamVolume(AudioManager.STREAM_MUSIC, index, 0);
-            if (Log.isLoggable("PodCrown", Log.DEBUG))
-                Log.d("PodCrown", "set index=" + index + " event=" + time + " elapsed=" + (SystemClock.uptimeMillis()-time));
-            result = new PodVideoSystemAudio.State(audio);
-            if (sign > 0 && result.index > 0 && result.muted) {
-                audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+        // Recheck immediately after each blocking call. In particular, never wait
+        // for a main-loop round trip to pick up a reversal during a slow setter.
+        while (!closed) {
+            Target target = pending;
+            PodVideoSystemAudio.State result = null;
+            try {
+                audio.setStreamVolume(AudioManager.STREAM_MUSIC, target.index, 0);
+                if (Log.isLoggable("PodCrown", Log.DEBUG))
+                    Log.d("PodCrown", "set index=" + target.index + " event=" + target.time
+                            + " elapsed=" + (SystemClock.uptimeMillis()-target.time));
+                if (target != pending || closed) continue;
                 result = new PodVideoSystemAudio.State(audio);
+                if (target == pending && !closed && target.direction > 0 && result.index > 0 && result.muted) {
+                    audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+                    result = new PodVideoSystemAudio.State(audio);
+                }
+            } catch (RuntimeException error) {
+                Log.w("PodCrown", "Cannot change media volume", error);
             }
-        } catch (RuntimeException error) {
-            Log.w("PodCrown", "Cannot change media volume", error);
+            synchronized (this) {
+                if (target != pending) continue;
+                running = false;
+            }
+            PodVideoSystemAudio.State state = result;
+            main.post(() -> finish(target, state));
+            return;
         }
-        PodVideoSystemAudio.State state = result;
-        main.post(() -> {
-            if (closed) return;
-            if (version != revision) {
-                AUDIO.execute(this::write);
-                return;
-            }
-            writing = false;
-            if (state == null) policy.refresh();
-            else {
-                PodVideoSystemAudio.State latest = policy.currentVolume();
-                PodMediaAudioPolicy.volumeUpdated(parent.getContext(), sign,
-                        latest != null && latest.sequence > state.sequence ? latest : state);
-            }
-            observe();
-        });
+    }
+
+    private void finish(Target target, PodVideoSystemAudio.State state) {
+        if (closed || target != pending) return;
+        pending = null;
+        if (state == null) policy.refresh();
+        else {
+            PodVideoSystemAudio.State latest = policy.currentVolume();
+            PodMediaAudioPolicy.volumeUpdated(parent.getContext(), target.direction,
+                    latest != null && latest.sequence > state.sequence ? latest : state);
+        }
+        observe();
     }
 
     private void hideOverlay() {
