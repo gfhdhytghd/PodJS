@@ -579,3 +579,11 @@ test('NOPLAY only the closed expired-prewarm acknowledgement permits a cold fore
   await warm;await pool.releaseAll();
  }
 });
+
+test('active session preserves ordering and silence metadata on volume replies',async()=>{
+ const model=new Model();
+ const audio={audioSequence:72,silenced:true,ringerMode:'silent' as const};
+ model.port.setVolume=async id=>({...model.value(id),...audio});
+ const pool=new VideoSessionPool(model.port);
+ expect(await pool.setVolume(.25,-1)).toMatchObject(audio);
+});

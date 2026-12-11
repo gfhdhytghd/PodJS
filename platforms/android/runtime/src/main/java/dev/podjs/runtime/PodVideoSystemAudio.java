@@ -4,6 +4,7 @@ import android.app.NotificationManager;
 import android.content.Context;
 import android.media.AudioManager;
 import android.os.SystemClock;
+import java.util.concurrent.atomic.AtomicLong;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -12,6 +13,10 @@ final class PodVideoSystemAudio {
     static AudioManager audio(Context context) { return (AudioManager)context.getSystemService(Context.AUDIO_SERVICE); }
     /** One routed readback per main-thread wave, including at most one zen lookup. */
     static final class State {
+        // A service result can overtake a frame event. Stamp each actual read,
+        // including distinct observations within the same uptime millisecond.
+        private static final AtomicLong nextSequence = new AtomicLong();
+        final long sequence = nextSequence.incrementAndGet();
         final long observedAt = SystemClock.uptimeMillis();
         final int index, max;
         final boolean muted;
@@ -42,7 +47,7 @@ final class PodVideoSystemAudio {
         }
 
         JSONObject write(JSONObject state, boolean silenced) throws JSONException {
-            return state.put("ringerMode", ringer).put("silenced", silenced)
+            return state.put("audioSequence", sequence).put("ringerMode", ringer).put("silenced", silenced)
                     .put("volume", index / (double)Math.max(1, max)).put("volumeIndex", index)
                     .put("volumeMax", max).put("muted", muted);
         }

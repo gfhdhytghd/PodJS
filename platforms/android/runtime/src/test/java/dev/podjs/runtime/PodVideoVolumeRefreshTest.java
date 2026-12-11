@@ -107,4 +107,16 @@ public class PodVideoVolumeRefreshTest {
             PodVideoSystemAudio.update(context, new JSONObject().put("volume", 0).put("crownDirection", -1));
         }
     }
+
+    @Test public void sequenceIdentifiesTheReadbackNotTheDeliveryTime() throws Exception {
+        Context context = ApplicationProvider.getApplicationContext();
+        try (Output active = new Output(context, false); Output standby = new Output(context, true)) {
+            PodVideoSystemAudio.update(context, new JSONObject().put("volume", .1));
+            long first = active.policy.writeVolume(new JSONObject()).getLong("audioSequence");
+            assertEquals(first, standby.policy.writeVolume(new JSONObject()).getLong("audioSequence"));
+            assertEquals(first, active.policy.writeVolume(new JSONObject()).getLong("audioSequence"));
+            PodVideoSystemAudio.update(context, new JSONObject().put("volume", .2));
+            assertTrue(active.policy.writeVolume(new JSONObject()).getLong("audioSequence") > first);
+        }
+    }
 }
