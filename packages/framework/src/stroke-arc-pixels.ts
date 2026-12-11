@@ -8,6 +8,12 @@ export interface StrokeArcShape {
   color: number;
 }
 
+// Use the exact inputs: a system volume step repeats the same geometry, and
+// rounding tiny sweeps or density could reuse a different crop.
+export function strokeArcKey(shape: StrokeArcShape, density: number) {
+  return [shape.radius, shape.strokeWidth, shape.start, shape.sweep, shape.color, density].join(",");
+}
+
 /** Small, round-capped arcs for retained controls. Rasterize only the occupied
  * sector, at presentation density. The palette keeps a full byte of coverage
  * per pixel, including the fill color in transparent texels for filtering. */

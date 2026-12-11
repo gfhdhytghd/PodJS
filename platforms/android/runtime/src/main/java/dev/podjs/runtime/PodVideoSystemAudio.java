@@ -1,23 +1,59 @@
 package dev.podjs.runtime;
 
+import android.app.NotificationManager;
 import android.content.Context;
 import android.media.AudioManager;
+import android.os.SystemClock;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /** STREAM_MUSIC on its currently routed output. No persisted or player-local volume. */
 final class PodVideoSystemAudio {
     static AudioManager audio(Context context) { return (AudioManager)context.getSystemService(Context.AUDIO_SERVICE); }
-    static JSONObject snapshot(Context context, PodMediaAudioPolicy policy,JSONObject state) throws Exception {
-        if(policy!=null&&policy.writeVolume(state))return state;
-        return snapshot(context,state.put("silenced",policy!=null&&policy.silenced()));
+    /** One routed readback per main-thread wave, including at most one zen lookup. */
+    static final class State {
+        final long observedAt = SystemClock.uptimeMillis();
+        final int index, max;
+        final boolean muted;
+        final String ringer;
+        private Boolean zenSilent;
+
+        State(AudioManager audio) {
+            index = audio.getStreamVolume(AudioManager.STREAM_MUSIC);
+            max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC);
+            muted = audio.isStreamMute(AudioManager.STREAM_MUSIC) || index == 0;
+            int mode = audio.getRingerMode();
+            ringer = mode == 0 ? "silent" : mode == 1 ? "vibrate" : mode == 2 ? "normal" : "unknown";
+        }
+
+        boolean silenced(Context context, boolean crownOverride) {
+            if (muted) return true;
+            if (crownOverride) return false;
+            if (!ringer.equals("normal")) return true;
+            if (zenSilent == null) {
+                NotificationManager notifications = context.getSystemService(NotificationManager.class);
+                int filter = notifications == null ? NotificationManager.INTERRUPTION_FILTER_ALL
+                        : notifications.getCurrentInterruptionFilter();
+                NotificationManager.Policy policy = filter == NotificationManager.INTERRUPTION_FILTER_PRIORITY
+                        ? notifications.getConsolidatedNotificationPolicy() : null;
+                zenSilent = PodMediaAudioPolicy.zenSilencesMedia(filter, policy == null ? 0 : policy.priorityCategories);
+            }
+            return zenSilent;
+        }
+
+        JSONObject write(JSONObject state, boolean silenced) throws JSONException {
+            return state.put("ringerMode", ringer).put("silenced", silenced)
+                    .put("volume", index / (double)Math.max(1, max)).put("volumeIndex", index)
+                    .put("volumeMax", max).put("muted", muted);
+        }
+    }
+
+    static JSONObject snapshot(Context context, PodMediaAudioPolicy policy, JSONObject state) throws Exception {
+        if (policy == null) return snapshot(context, state);
+        return policy.writeVolume(state);
     }
     static JSONObject snapshot(Context context, JSONObject state) throws Exception {
-        AudioManager audio=audio(context);
-        int max=audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC),index=audio.getStreamVolume(AudioManager.STREAM_MUSIC);
-        int mode=audio.getRingerMode();
-        state.put("ringerMode",mode==0?"silent":mode==1?"vibrate":mode==2?"normal":"unknown").put("silenced",state.optBoolean("silenced",false));
-        return state.put("volume",index/(double)Math.max(1,max)).put("volumeIndex",index).put("volumeMax",max)
-                .put("muted",audio.isStreamMute(AudioManager.STREAM_MUSIC)||index==0);
+        return new State(audio(context)).write(state, state.optBoolean("silenced", false));
     }
     static void update(Context context, JSONObject args) throws Exception {
         AudioManager audio=audio(context);
@@ -40,8 +76,11 @@ final class PodVideoSystemAudio {
         }
         // Explicit user volume-up also unmutes at a capped/unchanged index.
         // Automatic ringer/zen observations never reach this write path.
-        if(crown>0 && audio.getStreamVolume(AudioManager.STREAM_MUSIC)>0 && audio.isStreamMute(AudioManager.STREAM_MUSIC))
-            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC,AudioManager.ADJUST_UNMUTE,0);
-        if(crown!=0)PodMediaAudioPolicy.crownIntent(crown,audio.getStreamVolume(AudioManager.STREAM_MUSIC));
+        State state = new State(audio);
+        if (crown > 0 && state.index > 0 && state.muted) {
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0);
+            state = new State(audio);
+        }
+        PodMediaAudioPolicy.volumeUpdated(context, crown, state);
     }
 }

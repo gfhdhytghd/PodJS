@@ -2,31 +2,62 @@ import {createEffect, createSignal, onCleanup, Show} from "solid-js";
 import {Image, View, type NodeMirror} from "@pocketjs/framework/components";
 import {platform} from "@pocketjs/framework/platform";
 import {getOps} from "@pocketjs/framework/host";
-import {strokeArcPixels, type StrokeArcShape} from "./stroke-arc-pixels.ts";
+import {strokeArcKey, strokeArcPixels, type StrokeArcShape} from "./stroke-arc-pixels.ts";
 
 type StrokeArcProps = StrokeArcShape & {cx: number; cy: number; scale?: number};
+
+type Bounds = {left: number; top: number; width: number; height: number; imageWidth: number; imageHeight: number};
+const MAX_TEXTURES = 24;
+const MAX_RGBA_BYTES = 1024 * 1024;
 
 /** A retained arc for changing levels. Transforms use the existing image path
  * on every host. A host without sampled textures can still draw the stroke. */
 export function StrokeArc(props: StrokeArcProps) {
   let node: NodeMirror | undefined;
-  const [bounds, setBounds] = createSignal<{left: number; top: number; width: number; height: number; imageWidth: number; imageHeight: number}>();
+  const [bounds, setBounds] = createSignal<Bounds>();
+  // Each mounted arc owns its handles. Effect cleanup detaches the old image
+  // before eviction; component cleanup releases all remaining textures.
+  const cache = new Map<string, {handle: number; layout: Bounds; size: number}>();
+  let retained = 0;
+  const ops = getOps();
+  onCleanup(() => {
+    for (const entry of cache.values()) ops.freeTexture?.(entry.handle);
+    cache.clear();
+  });
   createEffect(() => {
     const {radius, strokeWidth, start, sweep, color} = props;
     const density = platform.pixelRatio * (props.scale ?? 1);
-    const ops = getOps();
     if (!node || !ops.uploadTextureSampled || !ops.freeTexture) return;
-    const pixels = strokeArcPixels({radius, strokeWidth, start, sweep, color}, density);
-    if (!pixels) return;
-    const {bytes, ...layout} = pixels;
-    const handle = ops.uploadTextureSampled(bytes, layout.textureWidth, layout.textureHeight, 5, 1);
-    if (handle < 0) return;
+    const shape = {radius, strokeWidth, start, sweep, color};
+    const key = strokeArcKey(shape, density);
+    let entry = cache.get(key);
+    if (entry) {
+      cache.delete(key);
+    } else {
+      const pixels = strokeArcPixels(shape, density);
+      if (!pixels) return;
+      const {bytes, textureWidth, textureHeight, ...crop} = pixels;
+      const size = textureWidth * textureHeight * 4;
+      while (cache.size >= MAX_TEXTURES || retained + size > MAX_RGBA_BYTES) {
+        const oldest = cache.entries().next().value;
+        if (!oldest) break;
+        cache.delete(oldest[0]);
+        retained -= oldest[1].size;
+        ops.freeTexture(oldest[1].handle);
+      }
+      const handle = ops.uploadTextureSampled(bytes, textureWidth, textureHeight, 5, 1);
+      if (handle < 0) return;
+      entry = {handle, size, layout: {...crop, imageWidth: textureWidth / density, imageHeight: textureHeight / density}};
+      retained += size;
+    }
+    cache.set(key, entry);
     const id = node.id;
     onCleanup(() => {
-      try { ops.setImage(id, -1); } finally { ops.freeTexture?.(handle); setBounds(undefined); }
+      ops.setImage(id, -1);
+      setBounds(undefined);
     });
-    ops.setImage(id, handle);
-    setBounds({...layout, imageWidth: layout.textureWidth / density, imageHeight: layout.textureHeight / density});
+    ops.setImage(id, entry.handle);
+    setBounds(entry.layout);
   });
   const outer = () => props.radius + props.strokeWidth / 2;
   return <>

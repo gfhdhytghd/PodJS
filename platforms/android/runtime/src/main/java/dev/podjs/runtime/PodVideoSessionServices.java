@@ -859,7 +859,6 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
     private void setVolume(JSONObject args, Callback callback) throws Exception {
         Session session = require(args);
         PodVideoSystemAudio.update(context,args);
-        if (session.audioPolicy != null) session.audioPolicy.refresh();
         callback.complete(session.snapshot());
     }
 
