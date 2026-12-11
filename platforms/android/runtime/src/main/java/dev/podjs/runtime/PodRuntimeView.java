@@ -80,6 +80,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
     private final String targetId;
     private float rotaryRemainder;
+    private PodCrownVolume crownVolume;
+    private void releaseCrownVolume() {
+        if (crownVolume != null) crownVolume.close();
+        crownVolume = null;
+    }
     private boolean active = true;
     private boolean warmedDisplay;
     private Integer previousDisplayPriority;
@@ -283,6 +288,20 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                         nativeWarmTextures(host,handles);
                     }
                 }
+                else if ("video.crown".equals(command.optString("t"))) {
+                    int owner = command.getInt("owner");
+                    if (command.getBoolean("enabled")) {
+                        releaseCrownVolume();
+                        if (lifecycleState == 0 && getParent() instanceof android.view.ViewGroup)
+                            crownVolume = new PodCrownVolume((android.view.ViewGroup)getParent(), owner,
+                                    command.optBoolean("guard"), shown -> {
+                                if (host == 0) return;
+                                String event = "{\"t\":\"video.crownVisible\",\"owner\":" + owner + ",\"visible\":" + shown + "}";
+                                nativePostEvent(host, event.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                                requestFrame();
+                            });
+                    } else if (crownVolume != null && crownVolume.owner == owner) releaseCrownVolume();
+                }
                 else if ("navigation".equals(command.optString("t"))) {
                     nativeNavigationState(host, command.optBoolean("canGoBack", false));
                     rootSwipeEnabled = command.optBoolean("rootSwipeEnabled", true);
@@ -331,6 +350,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     private void setHost(long handle) {
+        releaseCrownVolume();
         completionQueue.clear();
         effectPump.reset();
         queuedJobTurn=null;queuedServiceTurn=null;serviceRetry=null;effectsPending=false;
@@ -1037,6 +1057,8 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         }
         float degrees = scrollDegrees(event);
         if (Float.isNaN(degrees)) return false;
+        if (crownVolume != null && lifecycleState == 0 && hasWindowFocus()
+                && crownVolume.scroll(event, degrees)) return true;
         // Retain unscaled Android motion for applications matching physical device policies.
         // The existing normalized axis is still delivered for scrolling/navigation.
         if (host != 0) {
@@ -1121,7 +1143,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(!focused&&rasterPager!=null){rasterPager.cancel();setWarmInput(false);}updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
 
     public void setLifecycle(int state) {
-        if(state!=0)touchReleasePolicy.reset();
+        if(state!=0){touchReleasePolicy.reset();releaseCrownVolume();}
         lifecycleState=state;
         hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
         try {

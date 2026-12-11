@@ -105,6 +105,23 @@ export function onAxisDelta(axis: RelativeAxisId, handler: AxisHandler): () => v
   return () => handlers?.delete(handler);
 }
 
+let volumeOwner = 0;
+/** Opt into Android's round media overlay while a video owns the crown.
+ * Hosts without the control keep delivering ordinary axis events. */
+export function bindRoundVideoVolume(guard: boolean, visible: (shown: boolean) => void): () => void {
+  const pod = host();
+  if (!pod || !hasCapability("input.rotary") || !hasCapability("media.video")) return () => {};
+  const owner = ++volumeOwner;
+  const remove = __onHostEvent(event => {
+    if (event.t === "video.crownVisible" && event.owner === owner) visible(event.visible === true);
+  });
+  pod.emit(JSON.stringify({ t: "video.crown", owner, guard, enabled: true }));
+  return () => {
+    remove();
+    pod.emit(JSON.stringify({ t: "video.crown", owner, enabled: false }));
+  };
+}
+
 /** Reduce normalized relative motion to a finite direction step. */
 export function normalizedRelativeAxisStep(delta: number): RelativeAxisStep {
   if (!Number.isFinite(delta) || delta === 0) return 0;

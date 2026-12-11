@@ -153,6 +153,8 @@ final class PodMediaAudioPolicy implements AutoCloseable {
     void respectSilentMode(boolean enabled) { respectSilentMode = enabled; refresh(); }
     void observeVolume(Runnable changed) { volumeChanged = changed; refresh(); }
 
+    State currentVolume() { return last; }
+
     JSONObject writeVolume(JSONObject state) throws JSONException {
         if (last != null) return last.write(state, lastSilenced);
         State current = new State(PodVideoSystemAudio.audio(context));
