@@ -111,7 +111,19 @@ public:
                 bool& firstOnPage, std::string *error);
 
 private:
-  struct Page {GpuImage image; uint64_t epoch{},last{},pinned{}; uint32_t cellW{},cellH{};std::vector<uint16_t> glyphs;std::vector<bool> colors;};
+  struct Cell {
+    uint16_t glyph;
+    bool color;
+    uint32_t origin, size;
+  };
+  struct Shelf { uint32_t y, height, used; };
+  struct Page {
+    GpuImage image;
+    uint64_t epoch{}, last{}, pinned{};
+    std::vector<Cell> cells;
+    std::vector<Shelf> shelves;
+    bool locate(uint32_t width, uint32_t height, size_t& row) const;
+  };
   std::array<std::unordered_set<uint64_t>, kFramesInFlight> inFlightPages_;
   std::vector<Page> pages_;
   // Hints only. Page compaction and epoch changes can invalidate either index.

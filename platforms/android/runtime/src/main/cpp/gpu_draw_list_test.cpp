@@ -1,6 +1,7 @@
 #include "unused_snapshot_stubs.h"
 #include "gpu_draw_list.h"
 #include "vulkan_gpu.h"
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cassert>
@@ -323,11 +324,66 @@ int main() {
   assert(decode({13,(1u<<16)|2,0x80332211,f32(1),f32(0),f32(0),f32(1),f32(0),f32(0),3}));
   for(const auto& primitive:frame.primitives)assert(primitive.vertex[0].color==0x80ffffff);
   mockColorGlyph=false;
+  // System fonts can return different image sizes within the same epoch.
+  // Emulate that with the host's glyph stub, then read both cached cells.
+  ++mockEpoch;mockCellW=6;mockCellH=8;
+  assert(decode({3,(1u<<16)|2,0xffffffff,xy(0,0),0}));
+  const auto wide=frame.images.front();
+  mockCellW=2;mockCellH=3;
+  assert(decode({3,(1u<<16)|2,0xffffffff,xy(0,0),1}));
+  assert(frame.images.front().stableKey==wide.stableKey);
+  assert(frame.images.front().rgba!=wide.rgba);
+  assert(decode({3,(2u<<16)|2,0xffffffff,xy(0,0),1,xy(4,0),0}));
+  assert(frame.images.size()==1);
+  assert(frame.primitives[0].glyphSize==(4u|(6u<<16)));
+  assert(frame.primitives[1].glyphSize==(12u|(16u<<16)));
+  assert(frame.primitives[0].width==4 && frame.primitives[1].width==12);
+  for(const auto& g:frame.primitives) {
+    const int x=g.glyphOrigin&65535,y=g.glyphOrigin>>16;
+    const int w=g.glyphSize&65535,h=g.glyphSize>>16;
+    for(int j=y-1;j<=y+h;j++)for(int i=x-1;i<=x+w;i++) {
+      const size_t at=(j*wide.width+i)*4+3;
+      assert((*frame.images[0].rgba)[at]==(w==4?2:1));
+      assert((*wide.rgba)[at]==(w==4?0:1));
+    }
+  }
   mockCellW=mockCellH=32;mockGlyphCount=4096;++mockEpoch;
   auto glyphRun=[](uint32_t first,uint32_t count) {
     std::vector<uint32_t> run={3,(count<<16)|2,0xffffffff};
     for(uint32_t i=0;i<count;++i) {run.push_back(xy(int(i%10),int(i%10)));run.push_back(first+i);}return run;
   };
+  {
+    // Interleave color and alpha cells, small punctuation, tall ascenders
+    // and wide clusters. Check the final pages, including every border
+    // texel, after later cells have been inserted into the free space.
+    constexpr uint32_t count=250;
+    mockColorGlyph=true;
+    auto width=[](uint32_t i) {return i==0?32u:i==3?1u:2+(i*37)%9;};
+    auto height=[](uint32_t i) {return i==0?32u:i==3?1u:2+(i*73)%12;};
+    for(uint32_t i=0;i<count;++i) {
+      mockCellW=width(i);mockCellH=height(i);
+      assert(decode(glyphRun(i,1)));
+    }
+    assert(decode(glyphRun(0,count)));
+    assert(frame.primitives.size()==count && frame.images.size()>1);
+    for(uint32_t i=0;i<count;++i) {
+      const auto& g=frame.primitives[i];
+      auto page=std::find_if(frame.images.begin(),frame.images.end(),
+          [&](const GpuImage& image){return g.textureKey==image.stableKey;});
+      assert(page!=frame.images.end());
+      const uint32_t x=g.glyphOrigin&65535,y=g.glyphOrigin>>16;
+      const uint32_t w=g.glyphSize&65535,h=g.glyphSize>>16;
+      assert(w==2*width(i) && h==2*height(i));
+      assert(x>0 && y>0 && x+w<page->width && y+h<page->height);
+      assert(g.type==(i==3?GpuPrimitiveType::TexQuad:GpuPrimitiveType::GlyphRun));
+      for(uint32_t r=y-1;r<=y+h;++r)for(uint32_t c=x-1;c<=x+w;++c) {
+        const auto* p=page->rgba->data()+(size_t(r)*page->width+c)*4;
+        if(i==3)assert(p[0]==217 && p[1]==23 && p[2]==91 && p[3]==255);
+        else assert(p[0]==255 && p[1]==255 && p[2]==255 && p[3]==i+1);
+      }
+    }
+    mockColorGlyph=false;mockCellW=mockCellH=32;++mockEpoch;
+  }
   for(uint32_t batch=0;batch<10;++batch) {
     assert(decode(glyphRun(batch*200,200)));assert(cache.glyphPageBytes()<=16*1024*1024);
     assert(frame.images[0].stableKey!=oldKey&&frame.images.size()<=14);

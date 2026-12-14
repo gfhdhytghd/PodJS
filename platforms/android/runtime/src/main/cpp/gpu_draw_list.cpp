@@ -248,6 +248,23 @@ bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out
   *out = std::move(fresh);
   return true;
 }
+// Keep UVs and padding local to each bitmap. The shelf layout allows narrow
+// punctuation and full-width glyphs from one font to share the same texture.
+bool GpuDecodeCache::Page::locate(uint32_t width, uint32_t height, size_t& row) const {
+  if (width>image.width || height>image.height || cells.size()>=128) return false;
+  size_t best=shelves.size();
+  for (size_t i=0; i<shelves.size(); ++i) {
+    const auto& shelf=shelves[i];
+    if (shelf.height<height || image.width-shelf.used<width) continue;
+    if (best==shelves.size() || shelf.height<shelves[best].height) best=i;
+    if (shelf.height==height) break;
+  }
+  if (best==shelves.size() && !shelves.empty() &&
+      shelves.back().y+shelves.back().height+height>image.height) return false;
+  row=best;
+  return true;
+}
+
 bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
                               uint32_t glyph, const PodFontView& f, uint64_t epoch,
                               GpuImage *out, bool& firstOnPage, std::string *error) {
@@ -262,29 +279,38 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
       hint={static_cast<uint16_t>(&p-pages_.data()),static_cast<uint16_t>(cell)};
       firstOnPage=p.pinned!=frame_;
       p.last=++clock_;p.pinned=frame_;*out=p.image;
-      const uint32_t x=uint32_t(cell%4)*(p.cellW+2)+1,y=uint32_t(cell/4)*(p.cellH+2)+1;
-      out->glyphOrigin=x|(y<<16);out->glyphSize=p.cellW|(p.cellH<<16);
-      out->colorGlyph=p.colors[cell];
+      out->glyphOrigin=p.cells[cell].origin;
+      out->glyphSize=p.cells[cell].size;
+      out->colorGlyph=p.cells[cell].color;
     };
     if(hint.page<pages_.size()) {
       auto& known=pages_[hint.page];
-      if(known.image.slot==slot && known.epoch==epoch && hint.cell<known.glyphs.size() &&
-          known.glyphs[hint.cell]==glyph) {
+      if(known.image.slot==slot && known.epoch==epoch && known.image.rasterDensity==density &&
+          hint.cell<known.cells.size() &&
+          known.cells[hint.cell].glyph==glyph) {
         output(known,hint.cell);
         return true;
       }
     }
     Page *page=nullptr;
-    for(auto &p:pages_) if(p.image.slot==slot&&p.epoch==epoch) {
-      auto known=std::find(p.glyphs.begin(),p.glyphs.end(),uint16_t(glyph));
-      if(known!=p.glyphs.end()) {output(p,size_t(known-p.glyphs.begin()));return true;}
+    for(auto &p:pages_) if(p.image.slot==slot && p.epoch==epoch && p.image.rasterDensity==density) {
+      auto known=std::find_if(p.cells.begin(),p.cells.end(),
+          [glyph](const Cell& c){return c.glyph==glyph;});
+      if(known!=p.cells.end()) {output(p,size_t(known-p.cells.begin()));return true;}
     }
     PodGlyphImageView image{};
     if(runtime.glyph(slot,glyph,&image)!=0||!image.data.coverage||!image.width||!image.height||image.width>1020||image.height>1020) return bad(nullptr,error,"runtime glyph unavailable");
     width=image.width;height=image.height;const auto& cell=image.data;
     if(cell.byte_length!=size_t(width)*height&&cell.byte_length!=size_t(width)*height*4) return bad(nullptr,error,"runtime glyph unavailable");
     const bool colorGlyph=cell.byte_length==size_t(width)*height*4;
-    for(auto &p:pages_)if(p.image.slot==slot&&p.epoch==epoch&&p.cellW==width&&p.cellH==height&&p.glyphs.size()<16)page=&p;
+    size_t shelfIndex=0;
+    for(auto p=pages_.rbegin();p!=pages_.rend();++p) {
+      if(p->image.slot==slot && p->epoch==epoch && p->image.rasterDensity==density &&
+          p->locate(width+2,height+2,shelfIndex)) {
+        page=&*p;
+        break;
+      }
+    }
     if(!page) {
       const size_t bytes=size_t(width+2)*4*(height+2)*4*4;
       const size_t budget=podjs_memory::process.limit()>0?2000000:16*1024*1024;
@@ -298,7 +324,7 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
         if(victim==pages_.end()) return bad(nullptr,error,"active glyph pages exceed cache budget");
         pages_.erase(victim);
       }
-      Page fresh{};fresh.epoch=epoch;fresh.cellW=width;fresh.cellH=height;
+      Page fresh{};fresh.epoch=epoch;
       fresh.image.slot=slot;fresh.image.width=(width+2)*4;fresh.image.height=(height+2)*4;
       fresh.image.rasterDensity=density;fresh.image.coverage=true;fresh.image.stableKey=(1ull<<62)|nextPage_++;
       fresh.image.rgba=pixelsWithBudget(bytes);
@@ -312,14 +338,26 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
         : pixelsWithBudget(page->image.rgba->size());
     if(!pixels)return bad(nullptr,error,"memory_budget_deferred");
     if(pixels.get()!=page->image.rgba.get())std::copy(page->image.rgba->begin(),page->image.rgba->end(),pixels->begin());
-    const size_t index=page->glyphs.size();const uint32_t x=uint32_t(index%4)*(width+2),y=uint32_t(index/4)*(height+2);
+    if (shelfIndex==page->shelves.size()) {
+      const uint32_t top=page->shelves.empty()?0:
+          page->shelves.back().y+page->shelves.back().height;
+      page->shelves.push_back({top,height+2,0});
+    }
+    auto& shelf=page->shelves[shelfIndex];
+    const size_t index=page->cells.size();
+    const uint32_t x=shelf.used, y=shelf.y;
     for(uint32_t row=0;row<height+2;++row) for(uint32_t col=0;col<width+2;++col) {
       const uint32_t sx=std::min(width-1,col?col-1:0),sy=std::min(height-1,row?row-1:0);
       const size_t at=(size_t(y+row)*page->image.width+x+col)*4;
       if(colorGlyph)std::memcpy(pixels->data()+at,cell.coverage+(size_t(sy)*width+sx)*4,4);
       else {(*pixels)[at]=(*pixels)[at+1]=(*pixels)[at+2]=255;(*pixels)[at+3]=cell.coverage[size_t(sy)*width+sx];}
     }
-    page->image.rgba=pixels;++page->image.revision;page->glyphs.push_back(uint16_t(glyph));page->colors.push_back(colorGlyph);output(*page,index);return true;
+    shelf.used+=width+2;
+    page->image.rgba=pixels;
+    ++page->image.revision;
+    page->cells.push_back({uint16_t(glyph),colorGlyph,(x+1)|((y+1)<<16),width|(height<<16)});
+    output(*page,index);
+    return true;
   }
   size_t stride = size_t(width), offset = size_t(glyph) * height * stride;
   if (offset + size_t(height) * stride > f.bitmap_length)
@@ -407,7 +445,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
   auto appendImage=[&](GpuImage image) {
     // A page is finalized after every cell in this frame is known. Retaining
     // intermediate snapshots here would copy the whole page per glyph and
-    // keep up to sixteen obsolete RGBA buffers alive until the frame ends.
+    // keep obsolete RGBA buffers alive until the frame ends.
     if(image.glyphSize) image.rgba.reset();
     out->images.push_back(std::move(image));
   };
