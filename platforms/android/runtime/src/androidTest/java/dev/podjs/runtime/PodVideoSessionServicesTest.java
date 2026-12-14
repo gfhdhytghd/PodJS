@@ -44,10 +44,12 @@ public final class PodVideoSessionServicesTest {
                 JSONObject bounds = new JSONObject().put("x", 0).put("y", 0).put("width", 80).put("height", 80);
                 Result hidden = call(services, "video.session.prepare", new JSONObject()
                         .put("sessionId", "initial").put("url", fixture.getName()).put("bounds", bounds.put("visible",false))
+                        .put("transform", new JSONObject().put("scaleMode","standard"))
                         .put("autoplay", false).put("loop", false));
                 ok(hidden);
                 assertFalse(hidden.value.getBoolean("presented"));
                 assertTrue(hidden.value.optBoolean("canPresentInitial"));
+                assertTrue(hidden.value.optBoolean("transformApplied"));
                 TextureView texture = textures(activity).get(0);
                 long generation = hidden.value.getLong("sourceGeneration");
                 JSONObject presentation = new JSONObject().put("sourceGeneration", generation + 1)
@@ -184,9 +186,11 @@ public final class PodVideoSessionServicesTest {
             TextureView retainedNext = nextTexture;
             Result promoted = call(services, "video.session.promote", new JSONObject()
                     .put("sessionId", "next").put("replaceSessionId", "current")
+                    .put("transform",new JSONObject().put("scaleMode","standard").put("rotationDeg",0))
                     .put("bounds", bounds).put("autoplay", false));
             ok(promoted); assertEquals("paused", promoted.value.getString("state"));
             assertTrue(promoted.value.getBoolean("presented"));
+            assertTrue(promoted.value.optBoolean("transformApplied"));
             assertSame(retainedNext, textures(activity).get(1));
             assertEquals(1f, retainedNext.getAlpha(), .001f);
             assertSame(currentTexture, textures(activity).get(0));

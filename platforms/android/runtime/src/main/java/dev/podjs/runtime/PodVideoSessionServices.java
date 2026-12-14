@@ -922,7 +922,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             JSONObject live=new JSONObject(target.frameSource.toString()).put("sessionId",target.id).put("prewarm",false).put("keyframeOnly",false)
                 .put("backgroundPlayback",args.optBoolean("backgroundPlayback",false)).put("bounds",args.optJSONObject("bounds")).put("autoplay",args.optBoolean("autoplay",true)).put("benchmark",args.optJSONObject("benchmark"));
             if(args.has("loop"))live.put("loop",args.optBoolean("loop"));
-            Callback result=new Callback(){public void complete(JSONObject value){try{callback.complete(value.put("replacedHasRenderedFirstFrame",rendered).put("replacedHasCachedFirstFrame",cached));}catch(Exception ignored){}}
+            Callback result=new Callback(){public void complete(JSONObject value){try{callback.complete(value.put("replacedHasRenderedFirstFrame",rendered).put("replacedHasCachedFirstFrame",cached).put("transformApplied",transform!=null));}catch(Exception ignored){}}
                 public void fail(String code,String message){callback.fail(code,message);}public void fail(String code,String message,int mirrorIndex){callback.fail(code,message,mirrorIndex);}public void firstFrame(JSONObject value){callback.firstFrame(value);}public void stateChanged(JSONObject value){callback.stateChanged(value);}public void progress(JSONObject value){callback.progress(value);}};
             if(!target.hasCachedFrame()){prepare(live,result);return;}
             // Reveal the retained decoded pixels before releasing a standby or
@@ -1014,7 +1014,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 ()->target.generation==own&&target.hasCachedFrame()&&!target.prewarming&&target.presented&&target.keyframeView.getTranslationY()==requested.translateYPx,true);
         }
         if(target.hasCachedFrame()&&target.hasRenderedFirstFrame&&target.hasUpdatedFrame)target.finishDecodedFrame();
-        callback.complete(target.snapshot().put("replacedHasRenderedFirstFrame",replacedReady).put("replacedHasCachedFirstFrame",replacedCached));
+        callback.complete(target.snapshot().put("replacedHasRenderedFirstFrame",replacedReady).put("replacedHasCachedFirstFrame",replacedCached)
+                .put("transformApplied",transform!=null));
     }
 
     // Only the two pager pages may contribute pixels during a drag. Other
@@ -1478,6 +1479,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 JSONObject result=snapshot();
                 canPresentInitial = !prewarming && !autoplay && !presented && player != null && bounds != null && !bounds.visible;
                 if (canPresentInitial) result.put("canPresentInitial",true);
+                if (!keyframeOnly && frameSource != null && frameSource.optJSONObject("transform") != null)
+                    result.put("transformApplied",true);
                 if(keyframeOnly){sessions.remove(id);close();}
                 callback.complete(result);
             }

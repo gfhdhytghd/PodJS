@@ -113,6 +113,79 @@ test('hidden adoption requires host support and the matching native generation',
  }
 });
 
+for(const acknowledged of [false,true])test(`reuse initial transform only on confirmed surfaces (ack=${acknowledged})`,async()=>{
+ const m=new Model(),value=m.value.bind(m),writes:string[]=[];
+ const transform={scaleMode:'standard' as const,rotationDeg:0,scaleRotationDeg:0,panX:0,panY:0};
+ m.value=(id,prewarm)=>({...value(id,prewarm),loop:false,transformApplied:acknowledged||undefined});
+ m.port.setTransform=async id=>{writes.push(id);return m.value(id);};
+ m.port.promote=async id=>({...m.value(id),replacedHasRenderedFirstFrame:true});
+ const pool=new VideoSessionPool(m.port);
+ const first=pool.prepare(source(1),{...options(1),transform});
+ await m.advance(400);await first.result;
+ const next=pool.prewarm(source(2),options(2));await m.advance(400);await next;
+ const second=await pool.prepare(source(2),{...options(2),transform}).result;
+ expect(second.hasRenderedFirstFrame).toBe(true);
+ expect(writes).toHaveLength(acknowledged?0:1);
+ await pool.applyPreparedTransform({...transform});
+ expect(writes).toHaveLength(acknowledged?0:3);
+ // A manual refresh is still delivered to every attached view, even at rest.
+ await pool.setTransform(transform);
+ expect(writes).toHaveLength(acknowledged?2:5);
+ await pool.releaseAll();
+});
+
+test('each matrix field and intervening explicit updates invalidate initial placement',async()=>{
+ const transform={scaleMode:'standard' as const,rotationDeg:0,scaleRotationDeg:0,panX:0,panY:0};
+ for(const delta of [{panX:1},{panY:2},{scaleMode:'expanded' as const},{rotationDeg:90},{scaleRotationDeg:90}]){
+  const m=new Model(),value=m.value.bind(m),writes:any[]=[];
+  m.value=(id,prewarm)=>({...value(id,prewarm),loop:false,transformApplied:true});
+  m.port.setTransform=async(id,t)=>{writes.push(t);return m.value(id);};
+  const pool=new VideoSessionPool(m.port),first=pool.prepare(source(1),{...options(1),transform});
+  await m.advance(400);await first.result;
+  const moved={...transform,...delta};
+  await pool.applyPreparedTransform(moved);
+  await pool.applyPreparedTransform(transform);
+  expect(writes).toEqual([moved,transform]);
+  await pool.releaseAll();
+ }
+});
+
+test('an unconfirmed neighbour only refreshes its own matrix',async()=>{
+ const m=new Model(),value=m.value.bind(m),writes:string[]=[];
+ const transform={scaleMode:'standard' as const,rotationDeg:0,panX:0,panY:0};
+ m.value=(id,prewarm)=>({...value(id,prewarm),loop:false,transformApplied:!prewarm});
+ m.port.setTransform=async id=>{writes.push(id);return m.value(id);};
+ const pool=new VideoSessionPool(m.port),first=pool.prepare(source(1),{...options(1),transform});
+ await m.advance(400);await first.result;
+ const next=pool.prewarm(source(2),options(2));await m.advance(400);await next;
+ await pool.applyPreparedTransform({...transform});
+ expect(writes).toEqual([...m.states.keys()].filter(id=>!pool.ownsActiveSession(id)));
+ await pool.applyPreparedTransform({...transform,panX:10});
+ expect(writes).toHaveLength(3);
+ await pool.releaseAll();
+});
+
+for(const mode of ['cached','live','previous','selected','cancelled'] as const)test(`retired ${mode} page respects decoder ownership on a reversal`,async()=>{
+ const m=new Model(),caps=m.port.capabilities;
+ m.port.capabilities=async()=>({...await caps(),keyframeCache:true,independentKeyframes:true});
+ const pool=new VideoSessionPool(m.port);await pool.supportsPrewarm();
+ const first=pool.prepare(source(2),options(2));await m.advance(400);await first.result;
+ const old=[...m.states.keys()][0];
+ const prev=pool.prewarm(source(1),options(1),'prev');await m.advance(400);await prev;
+ m.port.promote=async id=>{
+  m.states.set(old,{...m.value(old,true),hasCachedFirstFrame:true,hasRenderedFirstFrame:mode==='live'});
+  return {...m.value(id),replacedHasRenderedFirstFrame:true};
+ };
+ await pool.prepare(source(1),options(1)).result;
+ const warm=pool.prewarm(source(2),options(2),mode==='previous'?'prev':'next').catch(e=>e);
+ if(mode==='selected')expect(pool.selectStandby('2')).toBe(true);
+ if(mode==='cancelled')await pool.releaseAll();
+ await m.advance(400);await warm;
+ expect(m.prepareCount).toBe(mode==='cached'?3:2);
+ if(mode==='cached')expect(m.states.get(old)?.hasRenderedFirstFrame).toBe(true);
+ await pool.releaseAll();expect(m.states.size).toBe(0);
+});
+
 test('one cold foreground prepare waits for memory sampling before retrying the same source',async()=>{
  const model=new Model(),prepare=model.port.prepare;
  const requests:unknown[]=[];

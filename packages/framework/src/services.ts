@@ -540,6 +540,8 @@ export interface VideoSessionState { canPresentInitial?:boolean;isBuffering?:boo
   hasCachedFirstFrame?:boolean; keyframeAvailable?:boolean;
   presented:boolean; hasRenderedFirstFrame:boolean; targetBufferBytes:number;
   /** Atomic promotion receipt; absent on older hosts. */
+  /** The host consumed the supplied transform during this prepare or promotion. */
+  transformApplied?:boolean;
   replacedHasRenderedFirstFrame?:boolean; replacedHasCachedFirstFrame?:boolean;
 }
 export interface VideoSessionTransition {
