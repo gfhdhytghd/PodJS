@@ -124,6 +124,18 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private boolean previousFrameOom;
     private int activeTouchCount;
     private long touchGeneration;
+    // HWUI can latch a TextureView buffer one traversal behind the producer.
+    // Keep one final traversal after interactive updates stop, without a timer,
+    // a guest frame or an extra texture upload. The next traversal during an
+    // animation already provides this, so let scheduled frames run first.
+    private boolean layerNeedsRefresh;
+    private void refreshSettledLayer() {
+        if (!layerNeedsRefresh || frameScheduled) return;
+        layerNeedsRefresh = false;
+        if (host == 0 || detached || !canScheduleFrameWork() || rasterContact || activeTouchCount != 0) return;
+        if (traceFrames()) android.util.Log.i("PodFramePerf", "settleLayer");
+        postInvalidateOnAnimation();
+    }
     private void requestFrame() {
         if(Looper.myLooper()!=Looper.getMainLooper()){serviceHandler.post(this::requestFrame);return;}
         if(host==0||!active||frameScheduled)return;
@@ -240,6 +252,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 }
             }
             if (active && host!=0 && (activeTouchCount>0||nativeNeedsFrame(host))) requestFrame();
+            refreshSettledLayer();
         }
     };
 
@@ -881,6 +894,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+        layerNeedsRefresh = false;
         bootGeneration++;
         if (host != 0) nativeDetachSurface(host);
         return true;
@@ -891,6 +905,10 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
     @Override public void onSurfaceTextureUpdated(SurfaceTexture texture) {
         final long callbackAtMs=android.os.SystemClock.elapsedRealtime();
+        if (touchGeneration != 0 && activeTouchCount == 0 && !rasterContact && lifecycleState == 0) {
+            layerNeedsRefresh = true;
+            refreshSettledLayer();
+        }
         renderCheckpoint.textureUpdated(this,texture);
         if (traceFrames()) {
             android.util.Log.i("PodFramePerf", "texture producerNs=" + texture.getTimestamp()
@@ -915,6 +933,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     @Override protected void onDetachedFromWindow() {
+        layerNeedsRefresh = false;
         updateDisplayPriority(false);
         touchReleasePolicy.reset();
         PodSystemFontFallback.cancelWarm();
@@ -1154,6 +1173,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if(state!=0 && companionSettings!=null) {companionSettings.close();companionSettings=null;}
         services.syncForeground(state==0);
         if(state!=0){setWarmInput(false);rasterPager.cancel();services.layerInput.touch(false);}
+        if (state != 0) layerNeedsRefresh = false;
         active = state != 2;
         updateDisplayPriority(state==0&&warmedDisplay&&hasWindowFocus());
         if (host != 0) nativeLifecycle(host, state);
