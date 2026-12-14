@@ -18,7 +18,7 @@ fn boundaries(text: &str) -> Option<Vec<usize>> {
     for (i, c) in text.char_indices() {
         // Match the guest's CJK boundaries and closing/opening sets. Keep
         // ideographic spaces and combining sequences on the portable path.
-        if !matches!(c, ' '..='~'|'\u{3001}'..='\u{303f}'|'\u{3041}'..='\u{3096}'|
+        if !matches!(c, ' '..='~'|'\u{3001}'..='\u{3029}'|'\u{3030}'..='\u{303f}'|'\u{3041}'..='\u{3096}'|
             '\u{309d}'..='\u{309f}'|'\u{30a0}'..='\u{30ff}'|'\u{3400}'..='\u{4dbf}'|
             '\u{4e00}'..='\u{9fff}'|'\u{ac00}'..='\u{d7a3}'|'\u{ff01}'..='\u{ffef}')
             && !"“”‘’…‥—·«»".contains(c)
@@ -412,6 +412,19 @@ mod tests {
         assert_eq!(measured("   ", 1., 2, 0., width).unwrap(), [""]);
         assert_eq!(measured("甲a", 1., 1, 2., width).unwrap(), ["…"]);
         assert_eq!(measured("abcdef", 2., 2, 0., width).unwrap(), ["ab", "c…"]);
+    }
+
+    #[test]
+    fn combining_tone_marks_keep_the_readers_grapheme_tracking() {
+        // Tracking is applied between grapheme clusters, not between scalars.
+        for mark in '\u{302a}'..='\u{302f}' {
+            let text = format!("甲{mark}乙丙丁戊己庚辛壬癸子丑寅卯辰");
+            assert!(
+                line_ends(&text, &[30.], 0, 1., 2., |_| 28.).is_none(),
+                "{mark:?}"
+            );
+        }
+        assert!(boundaries("甲\u{3029}乙\u{3030}").is_some());
     }
 
     #[test]
