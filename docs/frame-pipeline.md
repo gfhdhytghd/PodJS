@@ -106,6 +106,15 @@ the GPU path fails to the existing CPU fallback instead of evicting a live
 resource or waiting every preceding frame. Descriptor use is two sets per
 version (pool capacity remains 4096).
 
+On budgeted Android hosts, short reverse drags can reuse up to 12 recently
+clipped images (at most 1.5 MiB of actual Vulkan allocation). A draw must
+still reference an image and its resource snapshot must still own each
+retained handle with matching revision, dimensions and filtering. History
+expires after 48 draw-list submissions. Large uploads, low graphics or
+process headroom, and explicit trimming release this history as fences allow.
+These entries share the cache and process quotas above and remain eligible
+for ordinary eviction. The unbudgeted path is unchanged.
+
 The decode cache's 16 MiB page LRU pins the current decode **and all submitted
 slots**. A font epoch change does not prune an in-flight page. Slot retirement
 releases its pins; pruning then removes stale unpinned epochs. Page buffers

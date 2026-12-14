@@ -834,7 +834,7 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
 }
 
 bool VulkanRenderer::prepareImageUploads(
-    const std::vector<GpuImage>& frameImages,
+    GpuResourceSource resources, const std::vector<GpuImage>& frameImages,
     std::vector<PendingTextureUpload>* pendingUploads, bool warming) {
   if (!pendingUploads) return false;
   const auto uploadBegan = std::chrono::steady_clock::now();
@@ -907,14 +907,43 @@ bool VulkanRenderer::prepareImageUploads(
     pendingTextureBytes += expected;
   }
   collectRetiredTextures();
-  if (podjs_memory::process.limit()) {
+  if (const uint64_t limit = podjs_memory::process.limit()) {
+    // A row just outside the clip can re-enter on the next drag. Retain only
+    // textures still owned by this snapshot, never their decoded CPU pixels.
+    // These remain ordinary eviction candidates, charged to the same budget.
+    constexpr uint64_t handleBit = uint64_t{1} << 63;
+    constexpr uint64_t historyCap = 1536 * 1024;
+    const bool allowHistory = !warming && pendingTextureBytes <= 512 * 1024 &&
+        std::any_of(frameImages.begin(), frameImages.end(), [](const auto& image) {
+          return (image.stableKey & handleBit) != 0;
+        }) &&
+        podjs_memory::process.available(podjs_memory::Graphics) >= 8 * 1024 * 1024 &&
+        limit > 16000000 && podjs_memory::process.upper() <= limit - 16000000;
+    size_t kept = 0;
+    uint64_t keptBytes = 0;
     for (auto it = textureCache_.begin(); it != textureCache_.end();) {
-      if (!warming && !warmKeys_.count(it->first) && !requestedKeys.count(it->first) && !textureInFlight(it->second)) {
-        destroyTexture(&it->second);
-        it = textureCache_.erase(it);
-      } else {
+      auto& texture = it->second;
+      if (warming || warmKeys_.count(it->first) || requestedKeys.count(it->first) ||
+          textureInFlight(texture)) {
         ++it;
+        continue;
       }
+      if (allowHistory && kept < 12 && texture.budgetBytes <= historyCap - keptBytes &&
+          (it->first & handleBit) && texture.ready && !texture.speculative &&
+          frameSerial_ - texture.lastUsedFrame <= 48) {
+        const int32_t handle = static_cast<int32_t>(static_cast<uint32_t>(it->first));
+        PodTextureView view{};
+        if (resources.texture(handle, &view) == 0 && view.handle == handle &&
+            texture.revision == view.revision && texture.width == view.width &&
+            texture.height == view.height && texture.linear == (view.linear != 0)) {
+          ++kept;
+          keptBytes += texture.budgetBytes;
+          ++it;
+          continue;
+        }
+      }
+      destroyTexture(&texture);
+      it = textureCache_.erase(it);
     }
     // The slot's fence has completed. Reuse small uploads but return the
     // high-water allocation from a large image or CPU fallback frame.
@@ -1383,7 +1412,7 @@ bool VulkanRenderer::warmTextures(GpuResourceSource source,const std::vector<int
   const auto slotIndex=frameIndex_;
   OnExit cleanup{[&]{abortFrame(slotIndex);}};
   std::vector<PendingTextureUpload> uploads;
-  if(!prepareImageUploads(images,&uploads,true))return false;
+  if(!prepareImageUploads(source,images,&uploads,true))return false;
   if(uploads.empty())return true;
   auto& slot=frame();
   POD_VK(vkResetCommandBuffer(slot.command,0));
@@ -1451,7 +1480,7 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   }
   ++frameSerial_;
   std::vector<PendingTextureUpload> pendingUploads;
-  if (!prepareImageUploads(decodedFrame.images, &pendingUploads))
+  if (!prepareImageUploads(runtime, decodedFrame.images, &pendingUploads))
     return false;
   for (const auto &primitive : decodedFrame.primitives) {
     if (!textureForPrimitive(primitive)) {

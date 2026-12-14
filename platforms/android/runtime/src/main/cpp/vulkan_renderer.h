@@ -161,7 +161,7 @@ class VulkanRenderer {
   bool createSurfaceAndSwapchain();
   bool ensureStagingCapacity(VkDeviceSize required);
   bool waitForFrameFence();
-  bool prepareImageUploads(const std::vector<GpuImage>& images,
+  bool prepareImageUploads(GpuResourceSource resources, const std::vector<GpuImage>& images,
                            std::vector<PendingTextureUpload>* pendingUploads, bool warming=false);
   void recordImageUploads(VkCommandBuffer command,
                           const std::vector<PendingTextureUpload>& uploads);

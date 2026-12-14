@@ -714,12 +714,13 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
 }
 
 static uint64_t textureRevision = 1;
+static int32_t droppedTexture = -1;
 extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
                                                   PodTextureView *out) {
   assert(std::this_thread::get_id()==hostLane);
   static const uint8_t pixels[] = {0, 1};
   static const uint8_t palette[1024] = {0, 0, 255, 255, 0, 255, 0, 128};
-  if (handle < 0x10000)
+  if (handle < 0x10000 || handle == droppedTexture)
     return 1;
   *out = {handle, textureRevision, pixels,          2, 2, 1,
           5,      palette,         sizeof(palette), 0};
@@ -1156,6 +1157,54 @@ static void budgetedRendererReleasesUnusedTexturesAndLargeStagingAfterFence() {
   verifyPending();
 }
 
+static void boundedScrollingReusesOnlyLiveTextureRevisions() {
+  ANativeWindow window{};
+  VulkanRenderer renderer(&window, 466, 466, 466, 466);
+  auto next = image;
+  next[1] = 0x10008;
+  assert(draw(renderer, image, 901));
+  assert(draw(renderer, next, 902));
+  assert(draw(renderer, next, 903)); // first texture's fence has retired
+  assert(draw(renderer, image, 904));
+  assert(renderer.lastSubmitPerf().uploadBytes == 0);
+  verifyPending();
+
+  // A replaced revision under the same handle must never hit the cache.
+  assert(draw(renderer, next, 905));
+  ++textureRevision;
+  assert(draw(renderer, next, 906));
+  assert(draw(renderer, image, 907));
+  assert(renderer.lastSubmitPerf().uploadBytes == 8);
+  verifyPending();
+
+  // No idle-history reservation competes with another memory owner.
+  auto &budget = podjs_memory::process;
+  assert(draw(renderer, next, 908));
+  budget.sample(budget.limit() - 1000000, budget.sampleStart());
+  assert(draw(renderer, next, 909));
+  assert(renderer.memoryStats().liveTextures == 2);
+  budget.sample(45000000, budget.sampleStart());
+  assert(draw(renderer, image, 910));
+  assert(renderer.lastSubmitPerf().uploadBytes == 8);
+  verifyPending();
+
+  assert(draw(renderer, next, 912));
+  droppedTexture = image[1];
+  assert(draw(renderer, next, 913));
+  assert(renderer.memoryStats().liveTextures == 2);
+  droppedTexture = -1;
+  for (unsigned i = 0; i < 80; ++i) {
+    next[1] = 0x10010 + i;
+    assert(draw(renderer, next, 914+i));
+    assert(renderer.memoryStats().liveTextures <= 1+2+12);
+    verifyPending();
+  }
+  for (unsigned i = 0; i < 64; ++i) assert(draw(renderer, next, 1000+i));
+  assert(renderer.memoryStats().liveTextures == 2);
+  renderer.trimMemory();
+  assert(renderer.memoryStats().liveTextures == 0);
+}
+
 static void activeInputDefersWarmTransfers() {
   ANativeWindow window{};
   RenderThread renderer(&window,32,32,32,32);
@@ -1192,6 +1241,7 @@ int main() {
   cpuFallbackReservesBeforeAllocationAndReleasesOnPause();
   budgetedRendererGrowsOnlyTheClipBufferOfTheAvailableSlot();
   budgetedRendererReleasesUnusedTexturesAndLargeStagingAfterFence();
+  boundedScrollingReusesOnlyLiveTextureRevisions();
   std::puts("vulkan_frame_pipeline_test: all synchronization scenarios passed "
             "(host mock)");
 }
