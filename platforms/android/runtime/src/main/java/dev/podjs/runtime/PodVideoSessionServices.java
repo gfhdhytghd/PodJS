@@ -187,6 +187,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
     void lifecycle(boolean resumed) {
         main.post(() -> {
             lifecyclePaused = !resumed;
+            if(resumed)for(Session session:sessions.values())session.awaitCachedTexture();
             if(!resumed)mediaGate(false);
             if (!resumed) {
                 endDrag();
@@ -574,6 +575,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 else if (playbackState == Player.STATE_READY && !own.prewarming) {
                     own.state = player.isPlaying() ? "playing" : "ready";
                     prepareGate.ready();
+                    own.awaitCachedTexture();
                     own.completePrepare();
                 }
                 own.updateKeepScreenOn();
@@ -749,6 +751,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         session.autoplay=true;
         session.backgroundService();
         if (session.mayPlay()&&!session.hasCachedFrame()) session.player.play();
+        else session.awaitCachedTexture();
         session.updateKeepScreenOn();
         PodBenchmark.swapStage(session.benchmarkAction,"play_command",session.generation);
         session.state = session.mayPlay() ? "playing" : "paused";
@@ -1014,6 +1017,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 ()->target.generation==own&&target.hasCachedFrame()&&!target.prewarming&&target.presented&&target.keyframeView.getTranslationY()==requested.translateYPx,true);
         }
         if(target.hasCachedFrame()&&target.hasRenderedFirstFrame&&target.hasUpdatedFrame)target.finishDecodedFrame();
+        else target.awaitCachedTexture();
         callback.complete(target.snapshot().put("replacedHasRenderedFirstFrame",replacedReady).put("replacedHasCachedFirstFrame",replacedCached)
                 .put("transformApplied",transform!=null));
     }
@@ -1400,7 +1404,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 surfaceCommitted=false;
                 // A retained cached page can replace its TextureView without
                 // changing source generation. Never inherit the old paint fence.
-                cancelFrameCompletion();resetGeometryWait();hasUpdatedFrame=false;
+                cancelFrameCompletion();resetGeometryWait();hasUpdatedFrame=false;textureRetried=false;
                 videoView = new PodObservedTextureView(context, (output,texture) -> {direct.textureUpdated(texture); textureUpdated(output);}) {
                     @Override void outputChanged(){
                         if(videoView==this&&!direct.switchingOutput()){hasUpdatedFrame=false;cancelFrameCompletion();resetGeometryWait();}
@@ -1449,7 +1453,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         private void textureUpdated(PodObservedTextureView output){
             if(disposed||videoView!=output)return;
             final long revision=output.outputRevision(),own=generation;
-            hasUpdatedFrame=true;
+            hasUpdatedFrame=true;cancelTextureRetry();
             if(!surfaceCommitted){PodMediaMemoryAccounting.commitResource(surfaceCharge);surfaceCommitted=true;}
             PodMediaStartupPreview preview=mediaPrefixCache==null?null:mediaPrefixCache.startupPreview;
             boolean overlay=preview!=null&&preview.needsTexture(frameSource);
@@ -1504,7 +1508,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 // not gate the live decoder's readiness. Presentation stays gated.
                 if(!keyframeOnly)completePrepare();
                 if(hasUpdatedFrame)finishDecodedFrame();
-            }else{if(hasUpdatedFrame&&hasCachedFrame())finishDecodedFrame();completePrepare();}
+            }else{if(hasUpdatedFrame&&hasCachedFrame())finishDecodedFrame();else awaitCachedTexture();completePrepare();}
         }
 
         // Decoder eviction must preserve the authorized session identity. A
@@ -1566,7 +1570,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             } else direct.discard(false);
             PodMediaMemoryAccounting.close(bufferCharge);bufferCharge=null;
             if (decoderLease) { decoderLease = false; decoderBudget.release(); }
-            hasRenderedFirstFrame = false;hasUpdatedFrame=false;resetGeometryWait();
+            hasRenderedFirstFrame = false;hasUpdatedFrame=false;textureRetried=false;resetGeometryWait();
             if (videoView != null) videoView.setKeepScreenOn(false);
         }
 
@@ -1735,6 +1739,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             if(keyframeView!=null)keyframeView.setVisibility(View.VISIBLE);
             videoView.setVisibility(bounds.visible ? View.VISIBLE : View.GONE);
             background.setVisibility(bounds.visible ? View.VISIBLE : View.GONE);
+            awaitCachedTexture();
             updateKeepScreenOn();
         }
 
@@ -1798,7 +1803,48 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             videoView.setKeepScreenOn(false);
         }
 
+        // On API 30 a paused decoder can submit its only buffer without a
+        // TextureView update. The cached cover then waits for the live frame,
+        // while autoplay waits for the cover. Request a draw first. If the
+        // texture still has no frame, prepare the same player at its retained
+        // position once. Only textureUpdated + a commit can reveal it.
+        private Runnable textureRetry;
+        private boolean textureRetried;
+        private void cancelTextureRetry(){
+            if(textureRetry!=null){main.removeCallbacks(textureRetry);textureRetry=null;}
+        }
+        private boolean awaitingCachedTexture(){
+            return !disposed&&!lifecyclePaused&&autoplay&&!prewarming&&presented&&hasRenderedFirstFrame
+                &&!hasUpdatedFrame&&hasCachedFrame()&&videoView!=null&&player!=null&&!direct.hasLayer();
+        }
+        void awaitCachedTexture(){
+            if(textureRetry!=null||textureRetried||!awaitingCachedTexture())return;
+            final long own=generation;
+            final TextureView texture=videoView;
+            final ExoPlayer expected=player;
+            texture.postInvalidateOnAnimation();
+            textureRetry=()->{
+                textureRetry=null;
+                if(generation!=own||player!=expected||videoView!=texture||!awaitingCachedTexture()
+                    ||!texture.isShown()||!texture.isAvailable()||expected.getPlayWhenReady()
+                    ||expected.getPlaybackState()!=Player.STATE_READY)return;
+                textureRetried=true;
+                hasRenderedFirstFrame=false;
+                try{
+                    expected.stop();
+                    if(matches(expected,own))expected.prepare();
+                }catch(RuntimeException unavailable){
+                    if(!matches(expected,own))return;
+                    state="error";errorCode="prepare_failed";
+                    if(frameObserver!=null)try{frameObserver.stateChanged(snapshot());}catch(Exception ignored){}
+                    failPrepare(this,expected,own,errorCode,"Video texture recovery failed",false);
+                }
+            };
+            main.postDelayed(textureRetry,300);
+        }
+
         private void cancelFrameCompletion() {
+            cancelTextureRetry();
             frameCompletionRevision++;
             if(frameCompletionCancel!=null){frameCompletionCancel.run();frameCompletionCancel=null;}
             if(frameCompletionRetry!=null){main.removeCallbacks(frameCompletionRetry);frameCompletionRetry=null;}

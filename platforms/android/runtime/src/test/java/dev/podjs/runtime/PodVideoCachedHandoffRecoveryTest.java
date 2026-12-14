@@ -33,6 +33,76 @@ public class PodVideoCachedHandoffRecoveryTest {
   // successful receipt, rather than merely cancelling an unarmed wait.
   Shadows.shadowOf(Looper.getMainLooper()).runOneTask();
  }
+ // A paused Media3 decoder can submit its only buffer without a matching
+ // SurfaceTexture update on API 30. A cached page must keep its cover until
+ // the texture really updates and commits, even when the output is retried.
+ static final class MissingUpdate extends Fixture {
+  final Object s=slot("current",false);
+  int stops,restarts;boolean playing,failRestart;int playback=androidx.media3.common.Player.STATE_READY;
+  MissingUpdate()throws Exception{
+   cached(this,s,"missing-update");
+   ExoPlayer p=player(this,s);
+   set(s,"player",java.lang.reflect.Proxy.newProxyInstance(ExoPlayer.class.getClassLoader(),
+    new Class<?>[]{ExoPlayer.class},(self,m,args)->{
+     if(m.getName().equals("stop")){stops++;return null;}
+     if(m.getName().equals("prepare")){assertEquals(1,stops);restarts++;if(failRestart)throw new IllegalStateException();return null;}
+     if(m.getName().equals("getPlaybackState"))return playback;
+     if(m.getName().equals("getPlayWhenReady")&&playing)return true;
+     if(m.getName().equals("seekTo"))throw new AssertionError("keep the original playback position");
+     return m.invoke(p,args);
+    }));
+   set(s,"hasUpdatedFrame",false);
+   set(s,"state","ready");
+  }
+  void rendered()throws Exception{
+   Method m=type.getDeclaredMethod("renderedFrame",PodVideoSessionServices.Callback.class);
+   m.setAccessible(true);m.invoke(s,new Reply());
+  }
+ }
+ @Test public void missingTextureUpdatePreparesOnceAndStillRequiresARealCommit()throws Exception{
+  try(MissingUpdate f=new MissingUpdate()){
+   f.rendered();idle(50);assertEquals(0,f.restarts);
+   idle(700);assertEquals(1,f.stops);assertEquals(1,f.restarts);assertFalse((boolean)f.get(f.s,"hasRenderedFirstFrame"));assertEquals(0,f.texture(f.s).readbacks);
+   assertNotNull(f.get(f.s,"cachedFrame"));assertFalse(player(f,f.s).getPlayWhenReady());
+   f.rendered();idle(900);assertEquals(1,f.restarts);
+   f.set(f.s,"hasUpdatedFrame",true);f.invoke(f.s,"finishDecodedFrame");
+   assertNotNull(f.get(f.s,"cachedFrame"));assertFalse(player(f,f.s).getPlayWhenReady());
+   assertEquals(1,f.texture(f.s).commit());assertNull(f.get(f.s,"cachedFrame"));assertTrue(player(f,f.s).getPlayWhenReady());
+  }
+ }
+ @Test public void rejectedReprepareFailsTheSessionWithoutASecondRetry()throws Exception{
+  try(MissingUpdate f=new MissingUpdate()){
+   f.failRestart=true;f.rendered();idle(1100);
+   assertEquals(1,f.restarts);assertEquals("error",f.get(f.s,"state"));assertEquals("prepare_failed",f.get(f.s,"errorCode"));
+   assertNull(f.get(f.s,"player"));assertNull(f.get(f.s,"cachedFrame"));
+  }
+ }
+ @Test public void userPauseDuringRecoveryKeepsTheCommittedFramePaused()throws Exception{
+  try(MissingUpdate f=new MissingUpdate()){
+   f.rendered();idle(500);assertEquals(1,f.restarts);
+   f.set(f.s,"autoplay",false);f.set(f.s,"hasUpdatedFrame",true);f.rendered();
+   assertNotNull(f.get(f.s,"cachedFrame"));assertTrue(f.texture(f.s).commit()>0);
+   assertNull(f.get(f.s,"cachedFrame"));assertFalse(player(f,f.s).getPlayWhenReady());
+  }
+ }
+ @Test public void textureRecoveryIgnoresUpdatedReplacedRetiredAndReleasedSlots()throws Exception{
+  for(String mode:new String[]{"updated","replaced","retired","released","hidden","background","paused","playing","buffering"})try(MissingUpdate f=new MissingUpdate()){
+   f.rendered();idle(20);
+   switch(mode){
+    case "paused": f.set(f.s,"autoplay",false);break;
+    case "playing": f.playing=true;break;
+    case "buffering": f.playback=androidx.media3.common.Player.STATE_BUFFERING;break;
+    case "updated": f.set(f.s,"hasUpdatedFrame",true);break;
+    case "replaced": f.set(f.s,"generation",93L);break;
+    case "retired": f.invoke(f.s,"retire");break;
+    case "released": f.invoke(f.s,"resetPlayer");break;
+    case "hidden": f.texture(f.s).attached=false;break;
+    case "background": f.set(f.s,"backgroundPlayback",true);f.service.lifecycle(false);break;
+    default: throw new AssertionError();
+   }
+   idle(1100);assertEquals(mode,0,f.restarts);if(!mode.equals("released"))assertEquals(mode,0,f.stops);
+  }
+ }
  @Test public void detachedRetainedSessionRetriesHandoffAndResumesOnForeground()throws Exception{
   try(Fixture f=new Fixture()){
    Object s=f.slot("current",false);cached(f,s,"resume");f.set(s,"backgroundPlayback",true);
