@@ -156,6 +156,14 @@ bool VulkanRenderer::createDevice() {
         "No Vulkan graphics device supports RGBA8 color rendering and linear blit");
   }
 
+  VkFormatProperties grayProperties{};
+  vkGetPhysicalDeviceFormatProperties(physical_, VK_FORMAT_R8G8_UNORM, &grayProperties);
+  constexpr VkFormatFeatureFlags grayRequired =
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+      VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+  decodeCache_.supportsGrayAlpha =
+      (grayProperties.optimalTilingFeatures & grayRequired) == grayRequired;
+
   float priority = 1.0f;
   VkDeviceQueueCreateInfo queueCreate{
       VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -743,11 +751,12 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
   texture.height = source.height;
   texture.linear = source.linear;
   texture.coverage = source.coverage;
+  texture.grayAlpha = source.grayAlpha;
   texture.ready = false;
 
   VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   image.imageType = VK_IMAGE_TYPE_2D;
-  image.format = kRasterFormat;
+  image.format = source.grayAlpha ? VK_FORMAT_R8G8_UNORM : kRasterFormat;
   image.extent = {source.width, source.height, 1};
   image.mipLevels = 1;
   image.arrayLayers = 1;
@@ -779,7 +788,11 @@ bool VulkanRenderer::createTextureResource(const GpuImage& source, uint64_t key,
   VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
   view.image = texture.image;
   view.viewType = VK_IMAGE_VIEW_TYPE_2D;
-  view.format = kRasterFormat;
+  view.format = image.format;
+  if (source.grayAlpha) {
+    view.components = {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_R,
+                       VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G};
+  }
   view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
   if (result == VK_SUCCESS) {
     result = vkCreateImageView(device_, &view, nullptr, &texture.view);
@@ -847,7 +860,7 @@ bool VulkanRenderer::prepareImageUploads(
   white.height = 1;
   white.revision = 1;
   white.stableKey = kWhiteTextureKey;
-  white.rgba = std::make_shared<const std::vector<uint8_t>>(
+  white.texels = std::make_shared<const std::vector<uint8_t>>(
       std::vector<uint8_t>{255, 255, 255, 255});
   std::vector<const GpuImage*> requested;
   requested.reserve(frameImages.size() + 1);
@@ -874,7 +887,7 @@ bool VulkanRenderer::prepareImageUploads(
             std::numeric_limits<size_t>::max() / 4) {
       return logFailure("Decoded GPU image has invalid dimensions");
     }
-    const size_t expected = size_t{source->width} * source->height * 4;
+    const size_t expected = source->pixelBytes();
     requestedKeys.insert(key);
     auto existing = textureCache_.find(key);
     if (existing != textureCache_.end() &&
@@ -887,8 +900,8 @@ bool VulkanRenderer::prepareImageUploads(
       continue;
     }
     if (source->width == 0 || source->height == 0 ||
-        !source->rgba || source->rgba->size() != expected) {
-      return logFailure("Decoded GPU image has invalid RGBA byte length");
+        !source->texels || source->texels->size() != expected) {
+      return logFailure("Decoded GPU image has invalid texture byte length");
     }
     if (pendingKeys.find(key) != pendingKeys.end()) continue;
     if (existing != textureCache_.end()) {
@@ -955,7 +968,7 @@ bool VulkanRenderer::prepareImageUploads(
         auto upload = std::find_if(pending.begin(), pending.end(), [&](const Pending& next) {
           return next.reuseKey == kWhiteTextureKey && !next.source->coverage &&
                  texture.width == next.source->width && texture.height == next.source->height &&
-                 texture.linear == next.source->linear;
+                 texture.linear == next.source->linear && texture.grayAlpha == next.source->grayAlpha;
         });
         if (upload != pending.end()) {
           upload->reuseKey = it->first;
@@ -983,10 +996,10 @@ bool VulkanRenderer::prepareImageUploads(
   lastSubmitPerf_.uploadCount = static_cast<uint32_t>(pending.size());
   size_t cachedTextureBytes = 0;
   for (const auto &texture : retiredTextures_)
-    cachedTextureBytes += size_t{texture.width} * texture.height * 4;
+    cachedTextureBytes += texture.pixelBytes();
   for (const auto& entry : textureCache_) {
     cachedTextureBytes +=
-        size_t{entry.second.width} * entry.second.height * 4;
+        entry.second.pixelBytes();
   }
   while (textureCache_.size() + retiredTextures_.size() + pending.size() >
              kTextureCacheCapacity ||
@@ -1007,7 +1020,7 @@ bool VulkanRenderer::prepareImageUploads(
           "current frame exceeds texture cache budget (1024 entries / 32 MiB)");
     }
     cachedTextureBytes -=
-        size_t{victim->second.width} * victim->second.height * 4;
+        victim->second.pixelBytes();
     destroyTexture(&victim->second);
     textureCache_.erase(victim);
   }
@@ -1021,7 +1034,7 @@ bool VulkanRenderer::prepareImageUploads(
 
   for (const Pending& upload : pending) {
     std::memcpy(static_cast<uint8_t *>(frame().stagingMapped) + upload.offset,
-                upload.source->rgba->data(), upload.source->rgba->size());
+                upload.source->texels->data(), upload.source->texels->size());
     // Budget eviction above may already have freed the proposed image.
     // Reuse its allocation and descriptors only, never its old pixels.
     auto reusable = upload.reuseKey == kWhiteTextureKey
@@ -1032,7 +1045,8 @@ bool VulkanRenderer::prepareImageUploads(
         return texture.speculative && !warmKeys_.count(entry.first) &&
                !requestedKeys.count(entry.first) && !textureInFlight(texture) &&
                texture.width == upload.source->width && texture.height == upload.source->height &&
-               texture.linear == upload.source->linear && texture.coverage == upload.source->coverage;
+               texture.linear == upload.source->linear && texture.coverage == upload.source->coverage &&
+               texture.grayAlpha == upload.source->grayAlpha;
       });
     }
     if (reusable != textureCache_.end()) {
@@ -1747,12 +1761,12 @@ VulkanRenderer::MemoryStats VulkanRenderer::memoryStats() const {
   };
   stats.liveTextures = textureCache_.size();
   for (const auto &[key, texture] : textureCache_) {
-    stats.liveTextureBytes += uint64_t{texture.width} * texture.height * 4;
+    stats.liveTextureBytes += texture.pixelBytes();
     if (texture.memory) stats.liveTextureAllocatedBytes += imageBytes(texture.image);
   }
   stats.retiredTextures = retiredTextures_.size();
   for (const auto &texture : retiredTextures_) {
-    stats.retiredTextureBytes += uint64_t{texture.width} * texture.height * 4;
+    stats.retiredTextureBytes += texture.pixelBytes();
     if (texture.memory) stats.retiredTextureAllocatedBytes += imageBytes(texture.image);
   }
   std::unordered_set<const std::vector<uint8_t>*> images;
@@ -1767,7 +1781,7 @@ VulkanRenderer::MemoryStats VulkanRenderer::memoryStats() const {
     stats.slotImageRefs += slot.images.size();
     stats.slotSnapshotCapacityBytes += slot.images.capacity() * sizeof(GpuImage)
         + slot.uploadKeys.capacity() * sizeof(uint64_t);
-    for (const auto &image : slot.images) if (image.rgba) images.insert(image.rgba.get());
+    for (const auto &image : slot.images) if (image.texels) images.insert(image.texels.get());
   }
   stats.cpuImageBuffers = images.size();
   for (const auto *image : images) stats.cpuImageBytes += image->capacity();

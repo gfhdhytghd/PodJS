@@ -27,6 +27,8 @@ static std::condition_variable pinWake;
 namespace mock {
 uint64_t counter = 1;
 uint64_t imageAllocations = 0;
+static bool allowGrayAlpha = true, graySource = false;
+static uint64_t grayViews = 0;
 template <class T> T make() { return reinterpret_cast<T>(++counter); }
 template <class T> uint64_t id(T handle) {
   return reinterpret_cast<uint64_t>(handle);
@@ -300,13 +302,21 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
   ++imageAllocations;
   *pImage = make<VkImage>();
   sizes[id(*pImage)] =
-      uint64_t(pCreateInfo->extent.width) * pCreateInfo->extent.height * 4;
+      uint64_t(pCreateInfo->extent.width) * pCreateInfo->extent.height *
+      (pCreateInfo->format == VK_FORMAT_R8G8_UNORM ? 2 : 4);
   return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
                   const VkAllocationCallbacks *pAllocator, VkImageView *pView) {
+  if (pCreateInfo->format == VK_FORMAT_R8G8_UNORM) {
+    const auto &c = pCreateInfo->components;
+    assert(allowGrayAlpha && c.r==VK_COMPONENT_SWIZZLE_R &&
+           c.g==VK_COMPONENT_SWIZZLE_R && c.b==VK_COMPONENT_SWIZZLE_R &&
+           c.a==VK_COMPONENT_SWIZZLE_G);
+    ++grayViews;
+  }
   *pView = make<VkImageView>();
   views[*pView] = pCreateInfo->image;
   return VK_SUCCESS;
@@ -535,6 +545,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     VkPhysicalDevice physicalDevice, VkFormat format,
     VkFormatProperties *pFormatProperties) {
   *pFormatProperties = {};
+  if (format==VK_FORMAT_R8G8_UNORM && !allowGrayAlpha) return;
   pFormatProperties->optimalTilingFeatures = ~VkFormatFeatureFlags{0};
 }
 
@@ -725,6 +736,13 @@ extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
   static const uint8_t palette[1024] = {0, 0, 255, 255, 0, 255, 0, 128};
   if (handle < 0x10000 || handle == droppedTexture)
     return 1;
+  if (graySource) {
+    static const uint8_t line[1024]={0,1,0,1};
+    static const uint8_t colors[1024]={0,0,0,0, 192,192,192,77};
+    *out = {handle, textureRevision, line, sizeof(line), 32, 32, 5,
+            handle == 0x1cafe ? palette : colors, sizeof(colors), 1};
+    return 0;
+  }
   *out = {handle, textureRevision, pixels,          2, 2, 1,
           5,      palette,         sizeof(palette), 0};
   return 0;
@@ -1160,6 +1178,45 @@ static void budgetedRendererReleasesUnusedTexturesAndLargeStagingAfterFence() {
   verifyPending();
 }
 
+static void indexedGrayUsesOnlySupportedFormats() {
+  for (bool supported : {false,true}) {
+    allowGrayAlpha = supported;
+    ANativeWindow window{};
+    VulkanRenderer renderer(&window,466,466,466,466);
+    const auto prior = grayViews;
+    assert(draw(renderer,rect,881));
+    graySource = true;
+    ++textureRevision;
+    assert(draw(renderer,image,882));
+    assert(renderer.lastSubmitPerf().uploadBytes == (supported ? 2048u : 4096u));
+    assert(grayViews == prior + (supported ? 1u : 0u));
+    assert(renderer.memoryStats().liveTextureBytes == 4 + (supported ? 2048u : 4096u));
+    assert(draw(renderer,image,883));
+    assert(renderer.lastSubmitPerf().uploadBytes == 0);
+    verifyPending();
+    // Evict a same-size two-channel line just as a four-channel one enters.
+    // The older view's swizzle and allocation cannot be carried over.
+    auto next = image;
+    for (unsigned i=0; i<20; ++i) {
+      next[1] = 0x10200+i;
+      assert(draw(renderer,next,884+i));
+      assert(renderer.lastSubmitPerf().uploadBytes == (supported ? 2048u : 4096u));
+      verifyPending();
+    }
+    const auto previousAllocations = imageAllocations;
+    next[1] = 0x1cafe;
+    assert(draw(renderer,next,904));
+    assert(renderer.lastSubmitPerf().uploadBytes == 4096);
+    if (supported) assert(imageAllocations == previousAllocations+1);
+    verifyPending();
+    graySource = false;
+    ++textureRevision;
+    assert(draw(renderer,image,905));
+    assert(renderer.lastSubmitPerf().uploadBytes == 8);
+    verifyPending();
+  }
+}
+
 static void boundedScrollingReusesOnlyLiveTextureRevisions() {
   ANativeWindow window{};
   VulkanRenderer renderer(&window, 466, 466, 466, 466);
@@ -1262,6 +1319,7 @@ int main() {
   cpuFallbackReservesBeforeAllocationAndReleasesOnPause();
   budgetedRendererGrowsOnlyTheClipBufferOfTheAvailableSlot();
   budgetedRendererReleasesUnusedTexturesAndLargeStagingAfterFence();
+  indexedGrayUsesOnlySupportedFormats();
   boundedScrollingReusesOnlyLiveTextureRevisions();
   std::puts("vulkan_frame_pipeline_test: all synchronization scenarios passed "
             "(host mock)");

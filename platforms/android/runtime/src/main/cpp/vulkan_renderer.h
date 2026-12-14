@@ -101,6 +101,8 @@ class VulkanRenderer {
     uint32_t height{};
     bool linear{};
     bool coverage{};
+    bool grayAlpha{};
+    size_t pixelBytes() const { return size_t{width} * height * (grayAlpha ? 2 : 4); }
     bool ready{};
     bool speculative{};
     VkImage image{};

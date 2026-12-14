@@ -67,7 +67,11 @@ struct GpuImage {
   bool coverage{};
   bool colorGlyph{};
   uint32_t glyphOrigin{},glyphSize{};
-  std::shared_ptr<const std::vector<uint8_t>> rgba;
+  // Gray-alpha uses two channels (R,A). The image view replicates R into
+  // RGB, including fully transparent pixels, before any sampling.
+  bool grayAlpha{};
+  std::shared_ptr<const std::vector<uint8_t>> texels;
+  size_t pixelBytes() const { return size_t{width} * height * (grayAlpha ? 2 : 4); }
 };
 struct GpuFrame {
   std::vector<GpuPrimitive> primitives;
@@ -85,6 +89,8 @@ public:
   // The Vulkan consumer can use a resident revision without materializing a
   // second CPU RGBA image. Other consumers still receive complete pixels.
   std::function<bool(uint64_t,const PodTextureView&)> resident;
+  // Set once before decoding any resources, after querying device formats.
+  bool supportsGrayAlpha{};
   static constexpr uint32_t kFramesInFlight = 2;
   void pinFrame(uint32_t slot, const std::vector<GpuImage> &images);
   void releaseFrame(uint32_t slot);
@@ -92,11 +98,11 @@ public:
   void pruneStale(GpuResourceSource runtime);
   void finishFrame(GpuFrame *frame);
   void memoryImages(std::unordered_set<const std::vector<uint8_t>*> &out) const {
-    for (const auto &entry : entries_) if (entry.rgba) out.insert(entry.rgba.get());
-    for (const auto &page : pages_) if (page.image.rgba) out.insert(page.image.rgba.get());
+    for (const auto &entry : entries_) if (entry.texels) out.insert(entry.texels.get());
+    for (const auto &page : pages_) if (page.image.texels) out.insert(page.image.texels.get());
   }
   size_t textureSlots() const { return entries_.size(); }
-  size_t glyphPageBytes() const {size_t bytes=0;for(const auto &p:pages_) bytes+=p.image.rgba->size();return bytes;}
+  size_t glyphPageBytes() const {size_t bytes=0;for(const auto &p:pages_) bytes+=p.image.texels->size();return bytes;}
   size_t glyphPageCount() const {return pages_.size();}
   bool hasGlyphPage(uint64_t key, uint64_t revision) const {
     for (const auto& page : pages_) {

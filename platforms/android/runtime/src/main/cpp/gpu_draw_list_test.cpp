@@ -61,7 +61,7 @@ int main() {
   // Compare every palette entry, a zero run and a partial final group.
   // Both the index buffer and palette can start on unaligned addresses.
   {
-    constexpr size_t count = 531;
+    constexpr size_t count = 1059;
     std::vector<uint8_t> indices(count + 1), palette(1025);
     for (size_t i = 0; i < 256; ++i) {
       indices[17+i] = static_cast<uint8_t>(i);
@@ -79,8 +79,39 @@ int main() {
       assert(fresh.get(runtime, 0x10007, &image, &error));
       for (size_t i = 0; i < count; ++i)
         for (size_t c = 0; c < 4; ++c)
-          assert((*image.rgba)[i*4+c] == palette[1+indices[1+i]*4+c]);
+          assert((*image.texels)[i*4+c] == palette[1+indices[1+i]*4+c]);
     }
+    // Unaligned palette, arbitrary alpha mapping, both transparent and
+    // nonzero index zero, one colored entry, and a disabled format.
+    GpuDecodeCache grayCache;
+    grayCache.supportsGrayAlpha = true;
+    for (bool transparentZero : {false,true}) {
+      for (size_t i = 0; i < 256; ++i) {
+        auto* color = palette.data() + 1 + 4*i;
+        color[0] = color[1] = color[2] = uint8_t(i * 13 + 17);
+        color[3] = uint8_t(255-i);
+      }
+      if (transparentZero) std::fill_n(palette.data()+1,4,0);
+      ++view.revision;
+      GpuImage full, packed;
+      GpuDecodeCache portable;
+      assert(portable.get(runtime,0x10007,&full,&error));
+      assert(grayCache.get(runtime,0x10007,&packed,&error));
+      assert(!full.grayAlpha && full.texels->size()==count*4);
+      assert(packed.grayAlpha && packed.texels->size()==count*2);
+      for (size_t i = 0; i < count; ++i)
+        for (size_t c = 0; c < 4; ++c)
+          assert((*packed.texels)[2*i+(c==3)] == (*full.texels)[4*i+c]);
+      ++view.revision;
+      ++palette[1+255*4+1];
+      assert(grayCache.get(runtime,0x10007,&full,&error));
+      assert(!full.grayAlpha && full.texels->size()==count*4);
+      assert((*full.texels)[(16+255)*4+1] == palette[1+255*4+1]);
+    }
+    ++view.revision;
+    view.palette_length = 1023;
+    GpuImage invalid;
+    assert(!grayCache.get(runtime,0x10007,&invalid,&error));
     textureOverride = nullptr;
   }
 
@@ -107,8 +138,8 @@ int main() {
   assert(frame.primitives.size() == 2 && frame.images.size() == 2);
   assert(frame.primitives[0].width == 1 &&
          frame.primitives[1].vertex[0].x == 3);
-  assert(frame.images[0].width == 2 && (*frame.images[0].rgba)[3] == 64 &&
-         (*frame.images[1].rgba)[3] == 10);
+  assert(frame.images[0].width == 2 && (*frame.images[0].texels)[3] == 64 &&
+         (*frame.images[1].texels)[3] == 10);
   // Extended transformed runs carry cell basis vectors, so each glyph lowers
   // to two textured triangles with both its position and bitmap rotated.
   assert(decode({12, (2u << 16) | 2, 0x80abcdef, xy(0, 2), xy(-4, 0), xy(10, 5),
@@ -133,9 +164,9 @@ int main() {
   assert(firstGlyphA.vertex[0].color == 0x80abcdef &&
          frame.primitives[2].vertex[0].y == 8 &&
          frame.primitives[0].textureKey != frame.primitives[2].textureKey);
-  auto glyphPixels = frame.images[0].rgba;
+  auto glyphPixels = frame.images[0].texels;
   assert(decode({3, (1u << 16) | 2, 0xffffffff, xy(1, 2), 0}, 2));
-  assert(frame.primitives[0].width == 2 && frame.images[0].rgba == glyphPixels);
+  assert(frame.primitives[0].width == 2 && frame.images[0].texels == glyphPixels);
   const auto unscaled = podjs_gpu::makePrimitivePush(frame.primitives[0], 466, 466, false);
   assert(unscaled.texInfo[0] == 0 && unscaled.texInfo[3] == 0);
   // Half logical pixels must survive both decoding and Vulkan push packing.
@@ -160,13 +191,13 @@ int main() {
   assert(!frame.images[0].linear);
   const auto nearestImage = podjs_gpu::makePrimitivePush(frame.primitives[0], 466, 466, frame.images[0].linear);
   assert(nearestImage.texInfo[0] == 0 && nearestImage.texInfo[3] == 0);
-  assert((*frame.images[0].rgba)[2] == 255 &&
-         (*frame.images[0].rgba)[7] == 128);
-  auto first = frame.images[0].rgba;
-  assert(decode(tex) && frame.images[0].rgba == first);
+  assert((*frame.images[0].texels)[2] == 255 &&
+         (*frame.images[0].texels)[7] == 128);
+  auto first = frame.images[0].texels;
+  assert(decode(tex) && frame.images[0].texels == first);
   revision = 4;
   linearSampling = 1;
-  assert(decode(tex) && frame.images[0].rgba != first);
+  assert(decode(tex) && frame.images[0].texels != first);
   assert(frame.images[0].revision == 4);
   assert(frame.images[0].linear);
   const auto linearImage = podjs_gpu::makePrimitivePush(frame.primitives[0], 466, 466, frame.images[0].linear);
@@ -278,7 +309,7 @@ int main() {
   assert(decodeGpuDrawList(runtime, {tex.data(), tex.size(), 0, 0, 0}, 1,
                            &releaseFrame, &releaseCache, &error));
   std::weak_ptr<const std::vector<uint8_t>> releasedPixels =
-      releaseFrame.images[0].rgba;
+      releaseFrame.images[0].texels;
   textureAvailable = false;
   const std::vector<uint32_t> rect = {1, xy(0, 0), xy(1, 1), 0xffffffff};
   assert(decodeGpuDrawList(runtime, {rect.data(), rect.size(), 0, 0, 0}, 1,
@@ -289,28 +320,28 @@ int main() {
   assert(frame.images.size()==1&&frame.images[0].width==16&&frame.images[0].height==16);
   assert(frame.primitives[0].textureKey==frame.primitives[1].textureKey);
   assert(frame.images[0].revision==2&&frame.primitives[0].glyphOrigin==(1u|(1u<<16))&&frame.primitives[1].glyphOrigin==(5u|(1u<<16)));
-  assert((*frame.images[0].rgba)[(1*16+1)*4+3]==64&&(*frame.images[0].rgba)[(1*16+5)*4+3]==10);
-  assert((*frame.images[0].rgba)[0*4+3]==64&&(*frame.images[0].rgba)[(3*16+3)*4+3]==32);
+  assert((*frame.images[0].texels)[(1*16+1)*4+3]==64&&(*frame.images[0].texels)[(1*16+5)*4+3]==10);
+  assert((*frame.images[0].texels)[0*4+3]==64&&(*frame.images[0].texels)[(3*16+3)*4+3]==32);
   const auto pagePush=podjs_gpu::makePrimitivePush(frame.primitives[0],466,466,false);
   assert(pagePush.texInfo[3]==2&&std::bit_cast<uint32_t>(pagePush.screen[2])==(1u|(1u<<16))&&std::bit_cast<uint32_t>(pagePush.screen[3])==(2u|(2u<<16)));
-  const auto snapshot=frame.images[0].rgba;
+  const auto snapshot=frame.images[0].texels;
   // One font view per run, one final page per frame, every glyph drawn.
   std::vector<uint32_t> repeated{3, (256u << 16) | 2, 0xffffffff};
   for (uint32_t i=0; i<256; ++i) repeated.insert(repeated.end(),{xy(i%16,i/16),i%2});
   fontReads=0;
   assert(decode(repeated));
   assert(fontReads==1);
-  assert(frame.images.size()==1 && frame.images[0].rgba==snapshot);
+  assert(frame.images.size()==1 && frame.images[0].texels==snapshot);
   assert(frame.primitives.size()==256);
   for (uint32_t i=0; i<256; ++i) {
     assert(frame.primitives[i].glyphOrigin==((i%2?5u:1u)|(1u<<16)));
     assert(frame.primitives[i].textureKey==frame.images[0].stableKey);
   }
   assert(decode({13,(1u<<16)|2,0xffffffff,f32(1),f32(0),f32(0),f32(1),f32(0),f32(0),1}));
-  assert(frame.images[0].rgba==snapshot&&frame.primitives[0].vertex[0].u==0&&frame.primitives[0].glyphOrigin==(5u|(1u<<16)));
+  assert(frame.images[0].texels==snapshot&&frame.primitives[0].vertex[0].u==0&&frame.primitives[0].glyphOrigin==(5u|(1u<<16)));
   mockGlyphCount=3;
   assert(decode({3,(1u<<16)|2,0xffffffff,xy(0,0),2}));
-  assert(frame.images[0].rgba!=snapshot&&(*snapshot)[(1*16+9)*4+3]==0&&(*frame.images[0].rgba)[(1*16+9)*4+3]==3);
+  assert(frame.images[0].texels!=snapshot&&(*snapshot)[(1*16+9)*4+3]==0&&(*frame.images[0].texels)[(1*16+9)*4+3]==3);
   const auto oldKey=frame.images[0].stableKey;
   mockColorGlyph=true;mockGlyphCount=4;
   assert(decode({3,(2u<<16)|2,0x80332211,xy(0,0),0,xy(1,0),3}));
@@ -320,7 +351,7 @@ int main() {
   assert(frame.primitives[1].vertex[0].color==0x80ffffff);
   const auto colored=podjs_gpu::makePrimitivePush(frame.primitives[1],466,466,false);
   assert(colored.xy2Mode[2]==4&&colored.texInfo[3]==2);
-  assert((*frame.images[0].rgba)[(1*16+13)*4]==217);
+  assert((*frame.images[0].texels)[(1*16+13)*4]==217);
   assert(decode({13,(1u<<16)|2,0x80332211,f32(1),f32(0),f32(0),f32(1),f32(0),f32(0),3}));
   for(const auto& primitive:frame.primitives)assert(primitive.vertex[0].color==0x80ffffff);
   mockColorGlyph=false;
@@ -332,7 +363,7 @@ int main() {
   mockCellW=2;mockCellH=3;
   assert(decode({3,(1u<<16)|2,0xffffffff,xy(0,0),1}));
   assert(frame.images.front().stableKey==wide.stableKey);
-  assert(frame.images.front().rgba!=wide.rgba);
+  assert(frame.images.front().texels!=wide.texels);
   assert(decode({3,(2u<<16)|2,0xffffffff,xy(0,0),1,xy(4,0),0}));
   assert(frame.images.size()==1);
   assert(frame.primitives[0].glyphSize==(4u|(6u<<16)));
@@ -343,8 +374,8 @@ int main() {
     const int w=g.glyphSize&65535,h=g.glyphSize>>16;
     for(int j=y-1;j<=y+h;j++)for(int i=x-1;i<=x+w;i++) {
       const size_t at=(j*wide.width+i)*4+3;
-      assert((*frame.images[0].rgba)[at]==(w==4?2:1));
-      assert((*wide.rgba)[at]==(w==4?0:1));
+      assert((*frame.images[0].texels)[at]==(w==4?2:1));
+      assert((*wide.texels)[at]==(w==4?0:1));
     }
   }
   mockCellW=mockCellH=32;mockGlyphCount=4096;++mockEpoch;
@@ -377,7 +408,7 @@ int main() {
       assert(x>0 && y>0 && x+w<page->width && y+h<page->height);
       assert(g.type==(i==3?GpuPrimitiveType::TexQuad:GpuPrimitiveType::GlyphRun));
       for(uint32_t r=y-1;r<=y+h;++r)for(uint32_t c=x-1;c<=x+w;++c) {
-        const auto* p=page->rgba->data()+(size_t(r)*page->width+c)*4;
+        const auto* p=page->texels->data()+(size_t(r)*page->width+c)*4;
         if(i==3)assert(p[0]==217 && p[1]==23 && p[2]==91 && p[3]==255);
         else assert(p[0]==255 && p[1]==255 && p[2]==255 && p[3]==i+1);
       }
@@ -404,7 +435,7 @@ int main() {
   assert(flightDecode(0, 200, &flightA));
   flightCache.pinFrame(0, flightA.images);
   const auto pinnedA = flightA.images[0].stableKey;
-  const auto snapshotA = flightA.images[0].rgba;
+  const auto snapshotA = flightA.images[0].texels;
   assert(flightDecode(200, 200, &flightB));
   flightCache.pinFrame(1, flightB.images);
   const auto pinnedB = flightB.images[0].stableKey;
@@ -415,7 +446,7 @@ int main() {
   }
   assert(flightDecode(0, 1, &pressure));
   assert(pressure.images[0].stableKey == pinnedA &&
-         pressure.images[0].rgba == snapshotA);
+         pressure.images[0].texels == snapshotA);
   ++mockEpoch;
   flightCache.pruneStale(runtime);
   // Old epoch is retained until BOTH frames release it.

@@ -59,8 +59,37 @@ bool bad(GpuFrame *o, std::string *e, const char *m) {
   }
   return false;
 }
+// Keep fully transparent RGB as well as alpha. Some palettes use a nonzero
+// gray value at index zero or even an arbitrary index-to-alpha mapping.
+bool grayPalette(const uint8_t* rgba, uint8_t* gray) {
+  for (size_t i = 0; i < 256; ++i) {
+    const auto* c = rgba + i * 4;
+    if (c[0] != c[1] || c[0] != c[2]) return false;
+    gray[2*i] = c[0];
+    gray[2*i + 1] = c[3];
+  }
+  return true;
+}
+template <size_t Channels>
+void expandIndexed(const uint8_t* indices, size_t count, const uint8_t* palette,
+                   uint8_t* dst) {
+  // Text has long runs of padding. The destination is already zero-filled.
+  size_t i = 0;
+  if (std::all_of(palette, palette + Channels, [](uint8_t c) { return c == 0; })) {
+    for (; count - i >= 8; i += 8) {
+      uint64_t group;
+      std::memcpy(&group, indices + i, sizeof(group));
+      if (!group) continue;
+      for (size_t n = i; n < i + 8; ++n)
+        std::memcpy(dst + n * Channels, palette + indices[n] * Channels, Channels);
+    }
+  }
+  for (; i < count; ++i)
+    std::memcpy(dst + i * Channels, palette + indices[i] * Channels, Channels);
+}
+
 bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
-               std::string *error) {
+               std::string *error, bool supportsGrayAlpha) {
   PodTextureView v{};
   if (runtime.texture( int32_t(slot), &v) != 0 ||
       !v.pixels)
@@ -83,32 +112,20 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
   if (v.pixel_format == 5 &&
       (v.byte_length < count || !v.palette || v.palette_length < 1024))
     return bad(nullptr, error, "truncated indexed texture");
-  auto pixels = pixelsWithBudget(count * 4);
+  uint8_t gray[512];
+  out->grayAlpha = supportsGrayAlpha && v.pixel_format == 5 && count >= 1024 &&
+                   grayPalette(v.palette, gray);
+  auto pixels = pixelsWithBudget(out->pixelBytes());
   if(!pixels)return bad(nullptr,error,"memory_budget_deferred");
   if (v.pixel_format == 3) {
     std::memcpy(pixels->data(), v.pixels, count * 4);
-    out->rgba = std::move(pixels);
+    out->texels = std::move(pixels);
     return true;
   }
   if (v.pixel_format == 5) {
-    // Text pages have long runs of transparent padding. The destination
-    // vector is already zero-filled. Skip those runs only if entry 0 is RGBA 0.
-    uint32_t firstColor;
-    std::memcpy(&firstColor, v.palette, sizeof(firstColor));
-    uint8_t *dst = pixels->data();
-    size_t i = 0;
-    if (!firstColor) {
-      for (; count - i >= 8; i += 8) {
-        uint64_t indices;
-        std::memcpy(&indices, v.pixels + i, sizeof(indices));
-        if (!indices) continue;
-        for (size_t n = i; n < i + 8; ++n)
-          std::memcpy(dst + n * 4, v.palette + v.pixels[n] * 4, 4);
-      }
-    }
-    for (; i < count; ++i)
-      std::memcpy(dst + i * 4, v.palette + v.pixels[i] * 4, 4);
-    out->rgba = std::move(pixels);
+    if (out->grayAlpha) expandIndexed<2>(v.pixels, count, gray, pixels->data());
+    else expandIndexed<4>(v.pixels, count, v.palette, pixels->data());
+    out->texels = std::move(pixels);
     return true;
   }
   for (size_t n = 0; n < count; n++) {
@@ -131,7 +148,7 @@ bool copyImage(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
     (*pixels)[n * 4 + 2] = b;
     (*pixels)[n * 4 + 3] = a;
   }
-  out->rgba = pixels;
+  out->texels = pixels;
   return true;
 }
 } // namespace
@@ -183,7 +200,7 @@ void GpuDecodeCache::pruneStale(GpuResourceSource runtime) {
     PodTextureView current{};
     const auto handle = static_cast<int32_t>(static_cast<uint32_t>(entry.stableKey));
     return runtime.texture( handle, &current) != 0 ||
-           current.revision != entry.revision || (podjs_memory::process.limit()>0&&entry.rgba.use_count()==1);
+           current.revision != entry.revision || (podjs_memory::process.limit()>0&&entry.texels.use_count()==1);
   }), entries_.end());
 }
 
@@ -196,7 +213,7 @@ void GpuDecodeCache::finishFrame(GpuFrame *frame) {
     if(image.glyphSize) {
       // Paged glyphs are recorded once, on their first use during decoding.
       for(const auto& page:pages_) if(image.stableKey==page.image.stableKey) {
-        image.rgba=page.image.rgba;
+        image.texels=page.image.texels;
         image.revision=page.image.revision;
         break;
       }
@@ -227,7 +244,7 @@ bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out
       return true;
     }
   GpuImage fresh;
-  if (!copyImage(runtime, slot, &fresh, error))
+  if (!copyImage(runtime, slot, &fresh, error, supportsGrayAlpha))
     return false;
   fresh.stableKey = key;
   for (auto &e : entries_)
@@ -240,7 +257,7 @@ bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out
   if (entries_.size() >= 1024) {
     auto unused = std::find_if(
         entries_.begin(), entries_.end(),
-        [](const GpuImage &entry) { return entry.rgba.use_count() == 1; });
+        [](const GpuImage &entry) { return entry.texels.use_count() == 1; });
     if (unused != entries_.end())
       entries_.erase(unused);
   }
@@ -314,7 +331,7 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
     if(!page) {
       const size_t bytes=size_t(width+2)*4*(height+2)*4*4;
       const size_t budget=podjs_memory::process.limit()>0?2000000:16*1024*1024;
-      auto used=[&](){size_t n=0;for(const auto &p:pages_) n+=p.image.rgba->size();return n;};
+      auto used=[&](){size_t n=0;for(const auto &p:pages_) n+=p.image.texels->size();return n;};
       while(used()+bytes>budget) {
         auto victim = pages_.end();
         for (auto it = pages_.begin(); it != pages_.end(); ++it)
@@ -327,17 +344,17 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
       Page fresh{};fresh.epoch=epoch;
       fresh.image.slot=slot;fresh.image.width=(width+2)*4;fresh.image.height=(height+2)*4;
       fresh.image.rasterDensity=density;fresh.image.coverage=true;fresh.image.stableKey=(1ull<<62)|nextPage_++;
-      fresh.image.rgba=pixelsWithBudget(bytes);
-      if(!fresh.image.rgba)return bad(nullptr,error,"memory_budget_deferred");
+      fresh.image.texels=pixelsWithBudget(bytes);
+      if(!fresh.image.texels)return bad(nullptr,error,"memory_budget_deferred");
       pages_.push_back(std::move(fresh));page=&pages_.back();
     }
     // Copy-on-write keeps the previous submitted frame immutable. Replicated
     // edge texels preserve single-cell clamp/bilinear sampling at UV 0 and 1.
-    auto pixels=page->image.rgba.use_count()==1
-        ? std::const_pointer_cast<std::vector<uint8_t>>(page->image.rgba)
-        : pixelsWithBudget(page->image.rgba->size());
+    auto pixels=page->image.texels.use_count()==1
+        ? std::const_pointer_cast<std::vector<uint8_t>>(page->image.texels)
+        : pixelsWithBudget(page->image.texels->size());
     if(!pixels)return bad(nullptr,error,"memory_budget_deferred");
-    if(pixels.get()!=page->image.rgba.get())std::copy(page->image.rgba->begin(),page->image.rgba->end(),pixels->begin());
+    if(pixels.get()!=page->image.texels.get())std::copy(page->image.texels->begin(),page->image.texels->end(),pixels->begin());
     if (shelfIndex==page->shelves.size()) {
       const uint32_t top=page->shelves.empty()?0:
           page->shelves.back().y+page->shelves.back().height;
@@ -353,7 +370,7 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
       else {(*pixels)[at]=(*pixels)[at+1]=(*pixels)[at+2]=255;(*pixels)[at+3]=cell.coverage[size_t(sy)*width+sx];}
     }
     shelf.used+=width+2;
-    page->image.rgba=pixels;
+    page->image.texels=pixels;
     ++page->image.revision;
     page->cells.push_back({uint16_t(glyph),colorGlyph,(x+1)|((y+1)<<16),width|(height<<16)});
     output(*page,index);
@@ -385,12 +402,12 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
     (*pixels)[n * 4 + 2] = 255;
     (*pixels)[n * 4 + 3] = f.bitmap[offset + n];
   }
-  fresh.rgba = pixels;
+  fresh.texels = pixels;
   // Bound CPU-side converted resources; active frame references remain alive.
   if (entries_.size() >= 1024) {
     auto unused = std::find_if(
         entries_.begin(), entries_.end(),
-        [](const GpuImage &entry) { return entry.rgba.use_count() == 1; });
+        [](const GpuImage &entry) { return entry.texels.use_count() == 1; });
     if (unused != entries_.end())
       entries_.erase(unused);
   }
@@ -446,7 +463,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
     // A page is finalized after every cell in this frame is known. Retaining
     // intermediate snapshots here would copy the whole page per glyph and
     // keep obsolete RGBA buffers alive until the frame ends.
-    if(image.glyphSize) image.rgba.reset();
+    if(image.glyphSize) image.texels.reset();
     out->images.push_back(std::move(image));
   };
   const uint32_t *w = list.words;
