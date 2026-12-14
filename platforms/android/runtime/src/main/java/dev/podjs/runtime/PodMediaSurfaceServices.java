@@ -342,6 +342,15 @@ final class PodMediaSurfaceServices implements AutoCloseable {
             // a layer, while opaque content may replay directly into the viewport.
             entry.setUseCompositingLayer(false,null);entry.setHasOverlappingRendering(true);
         }
+        static boolean retryDroppedFrame(int status){
+            return (status&~HardwareRenderer.SYNC_REDRAW_REQUESTED)==HardwareRenderer.SYNC_FRAME_DROPPED;
+        }
+        static void requireFrame(int status,android.media.Image image){
+            // The reader can still own an older frame even if this draw produced none.
+            int missing=HardwareRenderer.SYNC_FRAME_DROPPED|HardwareRenderer.SYNC_CONTEXT_IS_STOPPED
+                    |HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND;
+            if(image==null||(status&missing)!=0)throw new IllegalStateException("missing_rendered_frame");
+        }
         void render(Bitmap image,Bitmap frame,float videoWidth,float videoHeight,Style style,int[] pixels){
             render(image,frame,videoWidth,videoHeight,style,pixels,null);
         }
@@ -367,19 +376,20 @@ final class PodMediaSurfaceServices implements AutoCloseable {
             root.endRecording();
             }finally{Timing.stamp(timing,Timing.RECORD_END_NS);}
             Timing.stage(timing,Timing.DRAW_STAGE,Timing.DRAW_BEGIN_NS);
+            int result;
             try{
-                int result=renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                result=renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
                 // The offscreen caller reads pixels synchronously. HWUI can defer a
                 // second update in the same interval, even with waitForPresent.
                 // Reattach the existing reader and submit the recorded nodes once.
-                if(result==HardwareRenderer.SYNC_FRAME_DROPPED){
+                if(retryDroppedFrame(result)){
                     renderer.setSurface(images.getSurface());
-                    renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                    result=renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
                 }
             }finally{Timing.stamp(timing,Timing.DRAW_END_NS);}
             Timing.stage(timing,Timing.ACQUIRE_STAGE,Timing.ACQUIRE_BEGIN_NS);
             try(android.media.Image imageOut=images.acquireLatestImage()){
-                if(imageOut==null)throw new IllegalStateException("missing_rendered_frame");
+                requireFrame(result,imageOut);
                 try(android.hardware.HardwareBuffer buffer=imageOut.getHardwareBuffer()){
                     Bitmap hardware=Bitmap.wrapHardwareBuffer(buffer,ColorSpace.get(ColorSpace.Named.SRGB));if(hardware==null)throw new IllegalStateException("unavailable_hardware_bitmap");
                     Timing.stamp(timing,Timing.ACQUIRE_END_NS);

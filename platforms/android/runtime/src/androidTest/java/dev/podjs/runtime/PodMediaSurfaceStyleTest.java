@@ -201,6 +201,39 @@ public final class PodMediaSurfaceStyleTest {
         }
     }
 
+    @Test public void aQueuedImageDoesNotProveTheRequestedFrameWasDrawn() throws Exception {
+        onMain(() -> {
+            try (PodMediaSurfaceServices.SurfaceRenderer renderer =
+                         new PodMediaSurfaceServices.SurfaceRenderer(32, 32, 32, 32)) {
+                renderer.root.beginRecording(32, 32).drawColor(Color.RED);
+                renderer.root.endRecording();
+                int first = renderer.renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                try (Image queued = renderer.images.acquireLatestImage()) {
+                    assertNotNull(queued);
+                    PodMediaSurfaceServices.SurfaceRenderer.requireFrame(first, queued);
+                    int drop = HardwareRenderer.SYNC_FRAME_DROPPED;
+                    int redraw = HardwareRenderer.SYNC_REDRAW_REQUESTED;
+                    int lost = HardwareRenderer.SYNC_LOST_SURFACE_REWARD_IF_FOUND;
+                    int stopped = HardwareRenderer.SYNC_CONTEXT_IS_STOPPED;
+                    // Keep an old, valid image available while injecting the next draw result.
+                    for (int status : new int[]{drop, drop | redraw, lost, stopped, drop | lost, drop | stopped}) {
+                        try {
+                            PodMediaSurfaceServices.SurfaceRenderer.requireFrame(status, queued);
+                            fail("Stale readback after status " + status);
+                        } catch (IllegalStateException expected) {
+                            assertEquals("missing_rendered_frame", expected.getMessage());
+                        }
+                        assertEquals(status == drop || status == (drop | redraw),
+                                PodMediaSurfaceServices.SurfaceRenderer.retryDroppedFrame(status));
+                    }
+                    PodMediaSurfaceServices.SurfaceRenderer.requireFrame(redraw, queued);
+                    assertFalse(PodMediaSurfaceServices.SurfaceRenderer.retryDroppedFrame(redraw));
+                }
+            }
+            return null;
+        });
+    }
+
     @Test public void consecutiveOffscreenUpdatesReadEachRequestedFrame() throws Exception {
         onMain(() -> {
             try (PodMediaSurfaceServices.SurfaceRenderer renderer =
