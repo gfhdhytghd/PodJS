@@ -16,14 +16,18 @@ fn boundaries(text: &str) -> Option<Vec<usize>> {
     let mut previous = ' ';
     let mut count = 0;
     for (i, c) in text.char_indices() {
-        if !matches!(c, ' '..='~'|'\u{4e00}'..='\u{9fff}')
-            && !"，。？！：；、（）“”‘’【】《》…—·".contains(c)
+        // Match the guest's CJK boundaries and closing/opening sets. Keep
+        // ideographic spaces and combining sequences on the portable path.
+        if !matches!(c, ' '..='~'|'\u{3001}'..='\u{303f}'|'\u{3041}'..='\u{3096}'|
+            '\u{309d}'..='\u{309f}'|'\u{30a0}'..='\u{30ff}'|'\u{3400}'..='\u{4dbf}'|
+            '\u{4e00}'..='\u{9fff}'|'\u{ac00}'..='\u{d7a3}'|'\u{ff01}'..='\u{ffef}')
+            && !"“”‘’…‥—·«»".contains(c)
         {
             return None;
         }
         let continued = word(c) && (word(previous) || previous == '/');
-        let closing = previous != ' ' && "）】》’”、。，：；？！…%)]},.:;?!".contains(c);
-        let opening = c != ' ' && "（《【‘“([{".contains(previous);
+        let closing = previous != ' ' && "）〕］｝〉》」』】〙〗〟’”｠»、。，．：；？！…‥・ー々〻ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶ%％)]},.:;?!".contains(c);
+        let opening = c != ' ' && "（〔［｛〈《「『【〘〖〝‘“｟«([{".contains(previous);
         if i > 0 && !(continued || closing || opening) {
             ends.push(i);
             count = 0;
@@ -393,6 +397,18 @@ mod tests {
             ["甲乙丙", "丁戊己…"]
         );
         assert_eq!(measured("a bc", 3., 2, 0., width).unwrap(), ["a", "bc"]);
+        assert_eq!(
+            measured("甲乙＃旅行", 3., 2, 0., width).unwrap(),
+            ["甲乙＃", "旅行"]
+        );
+        assert_eq!(
+            measured("가「カッ」乙", 5., 2, 0., width).unwrap(),
+            ["가「カッ」", "乙"]
+        );
+        assert_eq!(
+            measured("ＡＢＣＤ", 3., 2, 0., width).unwrap(),
+            ["ＡＢＣ", "Ｄ"]
+        );
         assert_eq!(measured("   ", 1., 2, 0., width).unwrap(), [""]);
         assert_eq!(measured("甲a", 1., 1, 2., width).unwrap(), ["…"]);
         assert_eq!(measured("abcdef", 2., 2, 0., width).unwrap(), ["ab", "c…"]);
