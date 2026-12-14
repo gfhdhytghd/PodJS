@@ -27,6 +27,7 @@ mod byte_bridge;
 #[cfg(test)] mod byte_bridge_bench;
 mod raw_json;
 mod register_merge;
+mod video_effects;
 mod cpu_trace;
 mod draw_texture_refs;
 pub mod html;
@@ -721,7 +722,12 @@ fn mount_pod(
                     let mut bridge=b.borrow_mut();
                     if acoustic && !serde_json::from_str::<Vec<String>>(&bridge.capabilities).unwrap_or_default().iter().any(|c|c=="debug.acoustic") {
                         bridge.events.push_back(HostEvent::new(json!({"t":"service.result","id":value.get("id"),"ok":false,"code":"permission_denied","message":"Acoustic capability not granted"}).to_string(), true));
-                    } else {bridge.effects.push_back(line);}
+                    } else {
+                        if value.get("method").and_then(Value::as_str)==Some("video.session.release") {
+                            video_effects::discard_cancelled_prewarm(&mut bridge.effects,&value);
+                        }
+                        bridge.effects.push_back(line);
+                    }
                 }
             })?,
         )?;
@@ -2721,6 +2727,36 @@ mod tests {
         r.guest.eval("diagnostic getter", "Object.defineProperty(globalThis,'__podMemoryStats',{get(){throw new Error('unavailable');},configurable:true});").unwrap();
         assert_eq!(r.memory_stats()["sdk"],Value::Null);
         r.guest.eval("after sampling", "globalThis.afterSampling = 42;").unwrap();
+        pod_runtime_destroy(runtime);
+    }
+
+    #[test]
+    fn unpolled_prewarm_cancellation_keeps_the_release_and_other_guest_effects() {
+        let target = CString::new("android-watch").unwrap();
+        let caps = CString::new("[]").unwrap();
+        let runtime = pod_runtime_create(&valid_config(&target, &caps));
+        assert!(!runtime.is_null());
+        let source = br#"
+            globalThis.frame = function(){};
+            const request = (id, method, args) => pod.emit(JSON.stringify({t:'service.request',version:1,id,method,args}));
+            const cancel = id => pod.emit(JSON.stringify({t:'service.cancel',version:1,id,reason:'error'}));
+            request(1,'video.session.prepare',{sessionId:'b',prewarm:true});
+            request(2,'kv.get',{key:'test'});
+            cancel(1);
+            request(3,'video.session.release',{sessionId:'b',discardCancelledPrewarm:true});
+            request(4,'video.session.prepare',{sessionId:'b',prewarm:false});
+            cancel(4);
+            request(5,'video.session.release',{sessionId:'b',discardCancelledPrewarm:true});
+        "#;
+        validate(runtime, "android-watch", b"pak", source, &[]);
+        assert_eq!(pod_runtime_eval_bundle(runtime, source.as_ptr(), source.len(), std::ptr::null()), OK);
+        for (id, method) in [(2, "kv.get"), (3, "video.session.release"), (4, "video.session.prepare"),
+                             (4, "service.cancel"), (5, "video.session.release")] {
+            let message: Value = serde_json::from_str(cstr(pod_runtime_poll_effect(runtime)).unwrap()).unwrap();
+            assert_eq!(message["id"], id);
+            assert_eq!(message.get("method").unwrap_or(&message["t"]), method);
+        }
+        assert!(pod_runtime_poll_effect(runtime).is_null());
         pod_runtime_destroy(runtime);
     }
 

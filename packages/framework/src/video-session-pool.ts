@@ -134,9 +134,14 @@ export class VideoSessionPool<Source extends {key:string}> {
   get neighbourCapacity(){return this.capacity-1;}
   private evict(slot:WarmSlot<Source>,reason:'stale'|'capacity'|'release'|'failure'|'timeout'){
     if(slot.source){const fields={reason,direction:slot.direction,generation:slot.revision,source_ordinal:this.ordinal(slot.source.key),slot_ordinal:this.slotOrdinal(slot.id),pool_generation:this.generation};if(slot.prepareSeq)benchmark.mark('prewarm_evicted',slot.prepareSeq,fields);else benchmark.begin('prewarm_evicted',fields);}
-    slot.revision++;slot.operation?.cancel();slot.operation=undefined;slot.pending=undefined;slot.source=undefined;slot.identity=undefined;slot.prepareSeq=undefined;slot.ready=false;
+    const cancelled=slot.operation;
+    slot.revision++;cancelled?.cancel();slot.operation=undefined;slot.pending=undefined;slot.source=undefined;slot.identity=undefined;slot.prepareSeq=undefined;slot.ready=false;
     if(this.selected===slot)this.selected=undefined;
     this.preparedTransforms.delete(slot.id);
+    // The pool ignores the release receipt. Only a cancelled standby can
+    // drop an unsent prepare, and older runtimes can still process both.
+    if(cancelled&&this.port===defaultSessionPort)return hostOperation<{sessionId:string;released:boolean}>(
+      "video.session.release",{sessionId:slot.id,discardCancelledPrewarm:true}).result.catch(()=>undefined);
     return this.port.release(slot.id).catch(()=>undefined);
   }
   retainNeighbours(keys:readonly string[]){for(const slot of this.slots)if(slot.source&&!keys.includes(slot.source.key))this.evict(slot,'stale');}

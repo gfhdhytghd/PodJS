@@ -991,3 +991,31 @@ test("optional text measurement samples use the original operation and preserve 
   events.push({t:"service.result",id:request2.id,ok:true,value:{widthPx:55.5}});api.__pumpPodEvents();
   await expect(legacy.result).resolves.toEqual({widthPx:55.5});
 });
+
+test('standby eviction opts in to discarding only unpolled cancelled prepares',async()=>{
+ const {VideoSessionPool}=await import('../src/video-session-pool.ts');
+ host.capabilities=()=>JSON.stringify(['media.video','media.video.sessions']);
+ const pool=new VideoSessionPool(),source={key:'b'};
+ const options={url:'https://fixture.invalid/b',bounds:{x:0,y:0,width:233,height:233}};
+ const settle=(id:unknown,value:unknown)=>{
+  events.push({t:'service.result',id,ok:true,value});api.__pumpPodEvents();
+ };
+ const standby=pool.prewarm(source,options),prepare=emitted.at(-1)!;
+ const {sessionId}=prepare.args as {sessionId:string};
+ expect(prepare).toMatchObject({method:'video.session.prepare',args:{prewarm:true,sessionId}});
+ pool.retainNeighbours([]);
+ expect(emitted.at(-2)).toMatchObject({t:'service.cancel',id:prepare.id});
+ const release=emitted.at(-1)!;
+ expect(release).toMatchObject({method:'video.session.release',args:{sessionId,discardCancelledPrewarm:true}});
+ settle(release.id,{sessionId,released:false});
+ await expect(standby).rejects.toMatchObject({code:'cancelled'});
+
+ const ready=pool.prewarm(source,options);
+ settle(emitted.at(-1)!.id,{sessionId,hasRenderedFirstFrame:true,loop:false,ok:true});
+ await ready;
+ pool.retainNeighbours([]);
+ const regular=emitted.at(-1)!;
+ expect(regular.method).toBe('video.session.release');
+ expect(regular.args).toEqual({sessionId});
+ settle(regular.id,{sessionId,released:true});
+});
