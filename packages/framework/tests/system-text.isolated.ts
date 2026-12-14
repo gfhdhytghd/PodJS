@@ -30,3 +30,31 @@ test('shared textures live until their final consumer and cancelled queued work 
  await reply(r1,raster('text/one.rgba'));await reply(emitted.at(-1),{deleted:true});await reply(r2,raster('text/two.rgba'));await reply(emitted.at(-1),{deleted:true});
  expect(emitted.filter(e=>e.method==='text.raster'&&e.args.text==='f')).toHaveLength(0);expect(systemTextResourceCounts()).toEqual({active:0,queued:0,cached:0});
 });
+test('line upload agrees on the indexed format only with an opt-in file host',async()=>{
+ const host=(globalThis as any).pod,files:any[]=[];
+ host.uploadTextureFile=(...args:unknown[])=>{files.push(args);return 121;};
+ try{
+  for(const [text,format] of [['g',5],['h',3],['i',undefined]] as const){
+   const release=bind(text),request=emitted.at(-1),path='text/line-'+text+'.rgba';
+   const allowed=request.args.allowIndexed;
+   await reply(request,{...raster(path),psm:format});
+   release();
+   expect(allowed).toBe(true);
+   expect(files.at(-1)).toEqual([path,1,1,format??3]);
+   expect(freed.at(-1)).toBe(121);
+  }
+  expect(systemTextResourceCounts()).toEqual({active:0,queued:0,cached:0});
+ }finally{delete host.uploadTextureFile;}
+});
+test('an indexed reply can finish on the portable upload path after a host change',async()=>{
+ const host=(globalThis as any).pod;
+ host.uploadTextureFile=()=>-1;
+ const release=bind('j'),request=emitted.at(-1);
+ delete host.uploadTextureFile;
+ await reply(request,{...raster('text/line-swap.rgba'),psm:5});
+ const bytes=new Uint8Array(1025);bytes.set([1,176,21,95],73*4);bytes[1024]=73;
+ await reply(emitted.at(-1),{dataBase64:Buffer.from(bytes).toString('base64'),size:bytes.length});
+ await reply(emitted.at(-1),{deleted:true});release();
+ expect(uploads.at(-1)).toEqual([new Uint8Array([1,176,21,95]),1,1,3]);
+ expect(systemTextResourceCounts()).toEqual({active:0,queued:0,cached:0});
+});

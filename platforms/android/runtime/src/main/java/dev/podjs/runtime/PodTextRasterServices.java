@@ -115,8 +115,19 @@ final class PodTextRasterServices {
         int width=(int)number(args,"widthPx",1,limit,true),height=(int)number(args,"heightPx",1,limit,true);
         cancellation.throwIfCanceled();
         int textureWidth=powerOfTwo(width),textureHeight=powerOfTwo(height);
-        int stripeHeight=layer?Math.min(16,textureHeight):1;
-        PodProcessMemoryBudget.Lease memory=PodProcessMemoryBudget.reserve(PodProcessMemoryBudget.TEXT,(long)textureWidth*textureHeight*4+textureWidth*8L*stripeHeight+(layer?(long)textureWidth*textureHeight*5+1024:0));
+        int countPixels=textureWidth*textureHeight;
+        // File consumers explicitly opt in. Legacy clients still receive a
+        // plain RGBA file, including if the compact scratch space is unavailable.
+        boolean compact=!layer&&args.optBoolean("allowIndexed",false)
+                &&textureWidth<=512&&textureHeight<=512&&countPixels>=1024&&countPixels<=65536;
+        int stripeHeight=Math.min(layer?16:8,textureHeight);
+        long packBytes=layer?countPixels*5L+1024:compact?countPixels+2048L:0;
+        PodProcessMemoryBudget.Lease memory=PodProcessMemoryBudget.reserve(PodProcessMemoryBudget.TEXT,
+                countPixels*4L+textureWidth*8L*stripeHeight+packBytes);
+        if(memory==null&&!layer&&(compact||stripeHeight>1)){
+            compact=false;stripeHeight=1;
+            memory=PodProcessMemoryBudget.reserve(PodProcessMemoryBudget.TEXT,countPixels*4L+textureWidth*8L);
+        }
         if(memory==null)throw new java.io.IOException("memory_budget_deferred");
         Bitmap bitmap;
         try{bitmap=Bitmap.createBitmap(textureWidth,textureHeight,Bitmap.Config.ARGB_8888);memory.commit();}catch(RuntimeException|Error error){memory.close();throw error;}File output=null;
@@ -148,8 +159,8 @@ final class PodTextRasterServices {
             output=File.createTempFile("line-",".rgba",root);
             int pixelFormat=3;
             byte[] indexed=null;
-            if(layer){
-                if(input!=null)input.yieldToInput(cancellation);
+            if(layer||compact){
+                if(layer&&input!=null)input.yieldToInput(cancellation);
                 indexed=indexLayer(bitmap);
                 if(android.util.Log.isLoggable("PodPaletteDiff",android.util.Log.DEBUG)&&indexed!=null){
                     int[] argb=new int[textureWidth*textureHeight];
@@ -158,7 +169,7 @@ final class PodTextRasterServices {
                 }
             }
             if(indexed!=null){
-                if(input!=null)input.yieldToInput(cancellation);
+                if(layer&&input!=null)input.yieldToInput(cancellation);
                 try(FileOutputStream out=new FileOutputStream(output)){out.write(indexed);}
                 pixelFormat=5;
             }else{

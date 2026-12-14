@@ -12,6 +12,42 @@ import static org.junit.Assert.*;
 public class PodTextRasterServicesTest {
  private Context context(){return InstrumentationRegistry.getInstrumentation().getTargetContext();}
  private JSONObject args(String text)throws Exception{return new JSONObject().put("text",text).put("widthPx",512).put("heightPx",42).put("baselinePx",32).put("fontSizePx",28).put("colorArgb",0xffffffffL);}
+ @Test public void indexedLineMatchesEveryRgbaByteIncludingAntialiasingAndPadding()throws Exception{
+  System.loadLibrary("podjs_android");
+  int compact=0,fallback=0;
+  for(String text:new String[]{"","·…？！","河岸上的一天","office AV lié","مكتبة","漢字 A\u0301","👩‍💻 🇨🇳 👍🏽","汉😀导入正文。"})
+   for(long color:new long[]{0xffffffffL,0x89e53729L,0x41000000L}){
+    JSONObject inputs=args(text).put("colorArgb",color).put("widthPx",411);
+    JSONObject normal=PodTextRasterServices.raster(context(),inputs,new CancellationSignal());
+    JSONObject indexed=null;
+    try{
+     indexed=PodTextRasterServices.raster(context(),inputs.put("allowIndexed",true),new CancellationSignal());
+     assertEquals(3,normal.getInt("psm"));
+     assertEquals(normal.getJSONArray("carets").toString(),indexed.getJSONArray("carets").toString());
+     assertEquals(normal.getInt("width"),indexed.getInt("width"));
+     assertEquals(normal.getInt("height"),indexed.getInt("height"));
+     File root=PodTakeover.filesRoot(context());
+     byte[] rgba=Files.readAllBytes(new File(root,normal.getString("path")).toPath());
+     byte[] file=Files.readAllBytes(new File(root,indexed.getString("path")).toPath());
+     if(indexed.getInt("psm")==5){
+      compact++;
+      assertEquals(1024+rgba.length/4,file.length);
+      byte[] decoded=new byte[rgba.length];
+      for(int i=0;i<rgba.length/4;i++)System.arraycopy(file,4*(file[1024+i]&255),decoded,4*i,4);
+      assertArrayEquals(rgba,decoded);
+     }else{
+      fallback++;
+      assertEquals(3,indexed.getInt("psm"));
+      assertArrayEquals(rgba,file);
+     }
+    }finally{
+     PodTextRasterServices.discard(context(),normal);
+     if(indexed!=null)PodTextRasterServices.discard(context(),indexed);
+    }
+   }
+  assertTrue("no single-color lines compacted",compact>=12);
+  assertTrue("expected color glyph fallback",fallback>0);
+ }
  @Test public void colorEmojiAndComposedSequencesHaveBoundedTransparentTextures()throws Exception{
   for(String text:new String[]{"汉😀导入正文。","👩‍💻 🇨🇳 👍🏽","©️ 1️⃣ ❤️"}){
    JSONObject result=PodTextRasterServices.raster(context(),args(text),new CancellationSignal());File file=new File(context().getFilesDir(),"podjs/files/"+result.getString("path"));

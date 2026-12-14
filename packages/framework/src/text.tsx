@@ -104,24 +104,39 @@ async function load(entry:Entry){
  try{
   // Keep delivery alive after release: the host may already have created its file.
   // At most two jobs run; their late results are drained and removed without upload.
-  const operation=textRaster.line(entry.options);
+  const operation=textRaster.line(entry.options,hasTextureFileUpload());
   const result=await operation.result;entry.path=result.path;if(entry.cancelled)return;
   if(!Number.isInteger(result.width)||!Number.isInteger(result.height)||result.width<1||result.width>512||result.height<1||result.height>512||(result.width&(result.width-1))||(result.height&(result.height-1)))throw new Error("Invalid system text texture size");
   if(result.carets.length!==entry.options.text.length+1||!result.carets.every(Number.isFinite))throw new Error("Invalid system text caret positions");
+  const format=result.psm??3;
+  if(format!==3&&format!==5)throw new Error("Unexpected system text format");
   let handle:number;
   if(hasTextureFileUpload()){
    entry.stage="upload";stage="upload";
    // The supporting host consumes this exact temporary path on every outcome.
-   handle=textures.uploadFile(result.path,result.width,result.height,{take:()=>{entry.path=undefined;}})??-1;
+   handle=textures.uploadFile(result.path,result.width,result.height,{
+    take:()=>{entry.path=undefined;},unavailable:()=>{entry.path=result.path;}
+   },format)??-1;
   }else{
    entry.stage="read";stage="read";
-   const bytes=new Uint8Array(result.width*result.height*4);let offset=0;
+   const pixels=result.width*result.height;
+   let bytes=new Uint8Array(format===5?1024+pixels:pixels*4),offset=0;
    while(offset<bytes.length){
     const part=await fileChunks.read(result.path,offset,Math.min(262144,bytes.length-offset));if(entry.cancelled)return;
     const chunk=base64ToBytes(part.dataBase64);if(!chunk.length||chunk.length>bytes.length-offset||part.size!==bytes.length)throw new Error("Incomplete system text pixels");bytes.set(chunk,offset);offset+=chunk.length;
    }
    if(entry.cancelled)return;
    entry.stage="upload";stage="upload";
+   // A file host can go away while its request is in flight. The portable
+   // path still uploads plain RGBA, with no rounding of low-coverage pixels.
+   if(format===5){
+    const rgba=new Uint8Array(4*pixels);
+    for(let i=0;i<pixels;i++){
+     const src=bytes[1024+i]!*4,dst=4*i;
+     rgba[dst]=bytes[src]!;rgba[dst+1]=bytes[src+1]!;rgba[dst+2]=bytes[src+2]!;rgba[dst+3]=bytes[src+3]!;
+    }
+    bytes=rgba;
+   }
    handle=textures.uploadRgba(bytes,result.width,result.height);
   }
   if(!Number.isInteger(handle)||handle<0)throw new Error("System text texture upload failed");
