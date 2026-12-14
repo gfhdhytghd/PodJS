@@ -1,3 +1,4 @@
+import {includesCapability} from './capability-list.ts';
 import {dispatchMemoryPressure} from './memory.ts';
 import {traceServiceWork,__setServiceTraceEnabled,__setServiceCallbackTraceEnabled} from './service-trace.ts';
 import { cancelActiveTouches } from "@pocketjs/framework/gesture";
@@ -149,7 +150,7 @@ export function capabilities(): readonly PodCapabilityId[] {
 }
 
 export function hasCapability(capability: PodCapabilityId): boolean {
-  return capabilities().includes(capability);
+  return includesCapability(host()?.capabilities?.() ?? "[]", capability);
 }
 
 /** Synchronous durability boundary, before observers can suspend/dispose UI owners.

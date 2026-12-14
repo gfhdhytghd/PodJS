@@ -254,3 +254,24 @@ test("round video crown ownership is scoped and ignores old visibility events", 
     expect(JSON.parse(effects[1]!)).toEqual({ t: "video.crown", enabled: false, owner: binding.owner });
   } finally { host.capabilities = prior; }
 });
+
+test("repeated capability checks read the live host and keep the public list isolated", () => {
+  const host = (globalThis as unknown as {pod:{capabilities:()=>string}}).pod;
+  const saved = host.capabilities;
+  let raw = '["text.layout","runtime.timer"]', reads = 0;
+  try {
+    host.capabilities = () => { reads++; return raw; };
+    expect(api.hasCapability("runtime.timer")).toBeTrue();
+    expect(api.hasCapability("text.layout")).toBeTrue();
+    const first = api.capabilities();
+    expect(Object.isFrozen(first)).toBeTrue();
+    raw = '["text.layout"]';
+    expect(api.hasCapability("runtime.timer")).toBeFalse();
+    expect(first).toContain("runtime.timer");
+    raw = "{";
+    expect(() => api.hasCapability("runtime.timer")).toThrow();
+    raw = '["runtime.timer"]';
+    expect(api.hasCapability("runtime.timer")).toBeTrue();
+    expect(reads).toBe(6);
+  } finally { host.capabilities = saved; }
+});
