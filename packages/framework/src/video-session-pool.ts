@@ -15,7 +15,7 @@ export interface VideoSessionPort {
   pause(sessionId:string,benchmark?:VideoBenchmarkAction,handoff?:boolean):Promise<VideoSessionState>;
   seek(sessionId:string,positionMs:number):Promise<VideoSessionState>;
   stop(sessionId:string):Promise<VideoSessionState>;
-  release(sessionId:string):Promise<{sessionId:string;released:boolean}>;
+  release:typeof videoSessions.release;
   setBounds(sessionId:string,bounds:VideoBounds):Promise<VideoSessionState>;
   state(sessionId:string):Promise<VideoSessionState>;
   setTransform(sessionId:string,transform:{rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState>;
@@ -140,9 +140,8 @@ export class VideoSessionPool<Source extends {key:string}> {
     this.preparedTransforms.delete(slot.id);
     // The pool ignores the release receipt. Only a cancelled standby can
     // drop an unsent prepare, and older runtimes can still process both.
-    if(cancelled&&this.port===defaultSessionPort)return hostOperation<{sessionId:string;released:boolean}>(
-      "video.session.release",{sessionId:slot.id,discardCancelledPrewarm:true}).result.catch(()=>undefined);
-    return this.port.release(slot.id).catch(()=>undefined);
+    const release=cancelled?this.port.release(slot.id,{discardCancelledPrewarm:true}):this.port.release(slot.id);
+    return release.catch(()=>undefined);
   }
   retainNeighbours(keys:readonly string[]){for(const slot of this.slots)if(slot.source&&!keys.includes(slot.source.key))this.evict(slot,'stale');}
   prepare(source:Source,options:VideoPrepare):HostOperation<VideoState>{

@@ -573,7 +573,11 @@ export const videoSessions = {
   pause(sessionId:string,benchmark?:import("./benchmark.ts").VideoBenchmarkAction,handoff=false):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.pause",{sessionId,handoff,...(benchmark?{benchmark}:{})}).result; },
   seek(sessionId:string,positionMs:number):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.seek",{sessionId,positionMs}).result; },
   stop(sessionId:string):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.stop",{sessionId}).result; },
-  release(sessionId:string):Promise<{sessionId:string;released:boolean}> { return hostOperation<{sessionId:string;released:boolean}>("video.session.release",{sessionId}).result; },
+  /** Pools discarding an in-flight standby may forgo a positive release receipt. */
+  release(sessionId:string,options?:{discardCancelledPrewarm?:boolean}):Promise<{sessionId:string;released:boolean}> {
+    const args=options?.discardCancelledPrewarm===true?{sessionId,discardCancelledPrewarm:true}:{sessionId};
+    return hostOperation<{sessionId:string;released:boolean}>("video.session.release",args).result;
+  },
   setBounds(sessionId:string,bounds:VideoBounds):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setBounds",{sessionId,bounds}).result; },
   state(sessionId:string):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.state",{sessionId}).result; },
   setTransform(sessionId:string,transform:{rotationDeg?:number;/** Destination angle used for scale; defaults to rotationDeg. */ scaleRotationDeg?:number;scaleMode?:"standard"|"expanded"|"shrunk";panX?:number;panY?:number}):Promise<VideoSessionState> { return hostOperation<VideoSessionState>("video.session.setTransform",{sessionId,...transform}).result; },
