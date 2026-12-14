@@ -147,7 +147,8 @@ test('cancel after the first prefix closes work and suppresses all later publica
 });
 
 test('an already-shaped preview can use one bounded microtask and still yields the remaining rows',async()=>{
- const snapshots:any[]=[],previews:any[]=[];
+ type Prefix={entries:Row[];indices:ReadonlyMap<number,number>};
+ const snapshots:Prefix[]=[],previews:Prefix[]=[];
  const task=prepareTextLayout(fixture(70),{...callbacks(value=>snapshots.push(value)),
   preview:{rows:16,ready:true,publish:value=>previews.push(value)}},{clock:()=>0});
  expect(task.stats.rows).toBe(0);

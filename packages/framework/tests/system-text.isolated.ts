@@ -11,6 +11,7 @@ const {__pumpPodEvents}=await import('../src/watch.ts');
 const {bindSystemTextLine,systemTextResourceCounts}=await import('../src/text.tsx');
 const tick=async()=>{for(let i=0;i<12;i++)await Promise.resolve();};
 const reply=async(request:any,value:any)=>{events.push({t:'service.result',id:request.id,ok:true,value});__pumpPodEvents();await tick();};
+type UploadHost={uploadTextureFile?:(...args:unknown[])=>number};
 const options=(text:string)=>({text,widthPx:1,heightPx:1,baselinePx:1,fontSizePx:1});
 const bind=(text:string)=>bindSystemTextLine(options(text),{id:1} as any,()=>{});
 const raster=(path:string)=>({path,width:1,height:1,carets:[0,1]});
@@ -31,7 +32,7 @@ test('shared textures live until their final consumer and cancelled queued work 
  expect(emitted.filter(e=>e.method==='text.raster'&&e.args.text==='f')).toHaveLength(0);expect(systemTextResourceCounts()).toEqual({active:0,queued:0,cached:0});
 });
 test('line upload agrees on the indexed format only with an opt-in file host',async()=>{
- const host=(globalThis as any).pod,files:any[]=[];
+ const host=(globalThis as unknown as {pod:UploadHost}).pod,files:unknown[][]=[];
  host.uploadTextureFile=(...args:unknown[])=>{files.push(args);return 121;};
  try{
   for(const [text,format] of [['g',5],['h',3],['i',undefined]] as const){
@@ -47,7 +48,7 @@ test('line upload agrees on the indexed format only with an opt-in file host',as
  }finally{delete host.uploadTextureFile;}
 });
 test('an indexed reply can finish on the portable upload path after a host change',async()=>{
- const host=(globalThis as any).pod;
+ const host=(globalThis as unknown as {pod:UploadHost}).pod;
  host.uploadTextureFile=()=>-1;
  const release=bind('j'),request=emitted.at(-1);
  delete host.uploadTextureFile;
