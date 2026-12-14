@@ -1,3 +1,4 @@
+import {atlasLineBreaks} from '../src/progressive-pages.ts';
 import {layoutText} from '../src/text-wrap.ts';
 import {expect,test} from 'bun:test';
 import {watchUiLines, measuredLines, tryAtlasLines} from '../src/text-lines.ts';
@@ -106,5 +107,32 @@ test('short labels use the selected font slot only when the host can lay them ou
   }
   globals.pod={measureAtlasLines:()=>{throw Error('unsupported');}};
   expect(tryAtlasLines(...args)).toBeUndefined();
+ }finally{if(previous===undefined)delete globals.pod;else globals.pod=previous;}
+});
+
+test('variable page widths require a complete strictly increasing atlas result',()=>{
+ const globals=globalThis as {pod?:unknown},previous=globals.pod;
+ const args=['甲乙丙\n丁',19,1.5,-0.25,[8,24,17],1] as const;
+ try{
+  globals.pod={};
+  expect(atlasLineBreaks()).toBeUndefined();
+  let calls=0;
+  globals.pod={measureAtlasBreaks:(...params:unknown[])=>{
+   calls++;expect(params).toEqual([...args]);return [1,4,5];
+  }};
+  const breaks=atlasLineBreaks()!;
+  expect(breaks(...args)).toEqual([1,4,5]);
+  expect(breaks('甲',0,1,0,[24],1)).toBeUndefined();
+  expect(breaks('甲'.repeat(1025),0,1,0,[24],0)).toBeUndefined();
+  expect(breaks('甲',0,Infinity,0,[24],0)).toBeUndefined();
+  expect(calls).toBe(1);
+  for(const value of [null,[],[5,5],[3,2,5],[0,5],[0.5,5],[3],['1',5],Array(2)]){
+   globals.pod={measureAtlasBreaks:()=>value};
+   expect(atlasLineBreaks()!(...args)).toBeUndefined();
+  }
+  globals.pod={measureAtlasBreaks:()=>[1,2]};
+  expect(atlasLineBreaks()!('😀',1,1,0,[19],0)).toBeUndefined();
+  globals.pod={measureAtlasBreaks:()=>{throw Error('unsupported');}};
+  expect(atlasLineBreaks()!(...args)).toBeUndefined();
  }finally{if(previous===undefined)delete globals.pod;else globals.pod=previous;}
 });

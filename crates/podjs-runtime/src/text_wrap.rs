@@ -179,6 +179,22 @@ mod tests {
                 "pod.measureAtlasTextBatch(['A'.repeat(4097)], 0) == null && pod.measureAtlasTextBatch(['A'], 256) == null"
             ).unwrap();
             assert!(rejected);
+            let breaks: bool = ctx.eval(r#"
+                JSON.stringify(pod.measureAtlasBreaks("A\nA A A",0,1,0,[7,29,50],1))==="[2,4,7]" &&
+                JSON.stringify(pod.measureAtlasBreaks("A A A",0,1,0,[30],0))==="[3,5]" &&
+                JSON.stringify(pod.measureAtlasBreaks("A A A",0,1,1,[30],0))==="[2,4,5]" &&
+                pod.measureAtlasBreaks("AAA",0,1,0,[14],0)==null &&
+                pod.measureAtlasBreaks("AA",0,1,0,[14],1)==null &&
+                pod.measureAtlasBreaks("A",0,1,0,[],0)==null &&
+                pod.measureAtlasBreaks("A",0,1,0,[Infinity],0)==null &&
+                pod.measureAtlasBreaks("A",0,1,0,[NaN],0)==null &&
+                pod.measureAtlasBreaks("A",0,1,0,new Array(2**32-1),0)==null &&
+                pod.measureAtlasBreaks("A",0,1,0,new Array(65).fill(14),0)==null &&
+                pod.measureAtlasBreaks("A\n".repeat(129),0,1,0,[14],0)==null &&
+                pod.measureAtlasBreaks("A A A A A A A A\n".repeat(65),0,1,0,[300],0)==null &&
+                pod.measureAtlasBreaks("A🙂",0,1,0,[14],0)==null
+            "#).unwrap();
+            assert!(breaks);
             let chunk_limits: bool = ctx.eval(r#"
                 Array.isArray(pod.wrapAtlasTextChunk("A".repeat(4096),0,1024,1,0)) &&
                 pod.wrapAtlasTextChunk("A".repeat(4097),0,1024,1,0)==null &&

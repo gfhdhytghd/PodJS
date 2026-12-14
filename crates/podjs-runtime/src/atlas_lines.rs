@@ -3,7 +3,7 @@
 //! and long words with incremental probes stay on the portable path.
 use super::utf16_length;
 use pocket_ui_surface::UiSurface;
-use rquickjs::{Ctx, Function, Object, String as JsString};
+use rquickjs::{Array, Ctx, Function, Object, String as JsString, Value};
 
 fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || "'-_@#&=+~*$^|\\".contains(c)
@@ -129,11 +129,147 @@ fn measured(
     Some(lines)
 }
 
+// Keep line widths and page geometry in the caller. The width sequence may
+// start with the remaining lines on a previous page, then repeat from restart.
+// Return exclusive UTF-16 ends, including an LF consumed with the previous row.
+// The same probe order as the scalar paginator matters for negative tracking.
+fn line_ends(
+    text: &str,
+    widths: &[f64],
+    restart: usize,
+    scale: f64,
+    tracking: f64,
+    measure: impl Fn(&str) -> f64,
+) -> Option<Vec<u32>> {
+    let mut result = Vec::new();
+    let mut row = 0;
+    let mut position = 0;
+    let mut last = 8;
+    for part in text.split_inclusive('\n') {
+        let paragraph = part.strip_suffix('\n').unwrap_or(part);
+        if paragraph.is_empty() {
+            return None;
+        }
+        let ends = boundaries(paragraph)?;
+        let mut at = 0;
+        let mut start = 0;
+        while at < ends.len() {
+            if result.len() == 128 {
+                return None;
+            }
+            let width = widths[row];
+            let first = paragraph[start..].chars().next()?;
+            if measure(&paragraph[start..start + first.len_utf8()]) * scale > width {
+                return None; // The caller may need to move to a wider chord.
+            }
+            let fits = |count: usize| {
+                let s = &paragraph[start..ends[at + count - 1]];
+                let extra = if tracking == 0.0 {
+                    0.0
+                } else {
+                    (s.chars().count() - 1) as f64 * tracking
+                };
+                measure(s) * scale + extra <= width
+            };
+            let mut low = 0;
+            let mut high = (ends.len() - at).min(256);
+            let estimate = high.min(last);
+            if fits(estimate) {
+                low = estimate;
+                while low < high {
+                    let next = (low * 2).min(high);
+                    if fits(next) {
+                        low = next;
+                    } else {
+                        high = next - 1;
+                        break;
+                    }
+                }
+            } else {
+                high = estimate - 1;
+            }
+            while low < high {
+                let mid = (low + high).div_ceil(2);
+                if fits(mid) {
+                    low = mid;
+                } else {
+                    high = mid - 1;
+                }
+            }
+            if low == 0 {
+                return None; // Hard wraps use the caller's grapheme splitter.
+            }
+            at += low;
+            last = low;
+            let end = ends[at - 1];
+            position += paragraph[start..end].chars().count() as u32;
+            if end == paragraph.len() && part.len() != end {
+                position += 1;
+            }
+            result.push(position);
+            start = end;
+            row += 1;
+            if row == widths.len() {
+                row = restart;
+            }
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
+
 pub(super) fn mount<'js>(
     ctx: Ctx<'js>,
     pod: &Object<'js>,
     surface: UiSurface,
 ) -> rquickjs::Result<()> {
+    let page_surface = surface.clone();
+    pod.set(
+        "measureAtlasBreaks",
+        Function::new(
+            ctx.clone(),
+            move |text: JsString,
+                  slot: i32,
+                  scale: f64,
+                  tracking: f64,
+                  widths: Array,
+                  restart: i32|
+                  -> rquickjs::Result<Option<Vec<u32>>> {
+                if !(0..=255).contains(&slot)
+                    || !(0.01..=64.0).contains(&scale)
+                    || !(-128.0..=128.0).contains(&tracking)
+                    || !utf16_length(&text).is_some_and(|n| (1..=1024).contains(&n))
+                {
+                    return Ok(None);
+                }
+                // Read JS accessors before entering the UI borrow. A sparse
+                // array's length can exceed the signed QuickJS length tag.
+                let n: Value = widths.as_object().get("length")?;
+                let Some(n) = n
+                    .as_int()
+                    .filter(|n| (1..=64).contains(n) && (0..*n).contains(&restart))
+                else {
+                    return Ok(None);
+                };
+                let mut values = Vec::with_capacity(n as usize);
+                for i in 0..n {
+                    let item: Value = widths.get(i as usize)?;
+                    let Some(w) = item.as_number().filter(|v| (0.01..=1024.0).contains(v)) else {
+                        return Ok(None);
+                    };
+                    values.push(w);
+                }
+                let Ok(text) = text.to_string() else {
+                    return Ok(None);
+                };
+                page_surface.ensure_font(slot as u8);
+                Ok(page_surface.with_ui(|ui| {
+                    line_ends(&text, &values, restart as usize, scale, tracking, |s| {
+                        ui.measure_text(s, slot as u8) as f64
+                    })
+                }))
+            },
+        )?,
+    )?;
     pod.set(
         "measureAtlasLines",
         Function::new(
@@ -202,5 +338,23 @@ mod tests {
         ] {
             assert!(measured(s, 8., 2, 1., |_| panic!("unexpected width probe")).is_none());
         }
+    }
+
+    #[test]
+    fn page_breaks_follow_variable_widths_tracking_and_consumed_newlines() {
+        let width = |s: &str| s.chars().count() as f64;
+        assert_eq!(
+            line_ends("甲乙丙丁戊己庚辛壬癸", &[1., 3., 2.], 1, 1., 0., width).unwrap(),
+            [1, 4, 6, 9, 10]
+        );
+        assert_eq!(
+            line_ends("甲乙\n丙丁戊\n", &[5.], 0, 2., 1., width).unwrap(),
+            [3, 5, 7]
+        );
+        for s in ["", "一\n\n二", "12345", "e\u{301}", "🇨🇳", "🏠", "A\tB"] {
+            assert!(line_ends(s, &[2.], 0, 1., 0., width).is_none());
+        }
+        assert!(line_ends("一", &[1.], 0, 2., 0., width).is_none());
+        assert!(line_ends(&"一".repeat(129), &[1.], 0, 1., 0., width).is_none());
     }
 }

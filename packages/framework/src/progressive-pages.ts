@@ -2,6 +2,30 @@ import {framePreparationSlackMs,yieldIdleFrame, type TextLayoutSliceOptions} fro
 
 export type MeasureTextBatch = (texts:readonly string[], slot:number)=>readonly number[];
 
+/** Exclusive UTF-16 line ends. Widths before restart apply once; the rest
+ * repeat. Only opt in with the host's own atlas measurement provider. */
+export type MeasureAtlasBreaks = (text:string,slot:number,scale:number,tracking:number,widths:readonly number[],restart:number)=>readonly number[]|undefined;
+export function atlasLineBreaks():MeasureAtlasBreaks|undefined {
+ const host=(globalThis as {pod?:{measureAtlasBreaks?:MeasureAtlasBreaks}}).pod;
+ if(typeof host?.measureAtlasBreaks!=='function')return;
+ return (text,slot,scale,tracking,widths,restart)=>{
+  if(!text.length||text.length>1024||widths.length>64||!Number.isInteger(restart)||restart<0||restart>=widths.length||
+    !Number.isInteger(slot)||slot<0||slot>255||!Number.isFinite(scale)||scale<=0||!Number.isFinite(tracking))return;
+  try{
+   const ends=host.measureAtlasBreaks!(text,slot,scale,tracking,widths,restart);
+   if(!Array.isArray(ends)||ends.length>128||ends.at(-1)!==text.length)return;
+   let previous=0;
+   for(const end of ends){
+    if(!Number.isInteger(end)||end<=previous||end>text.length)return;
+    const last=text.charCodeAt(end-1);
+    if(last>=0xd800&&last<=0xdbff)return;
+    previous=end;
+   }
+   return ends;
+  }catch{return;}
+ };
+}
+
 /** Measure short candidate runs together on hosts that expose the atlas batch.
  * Other hosts retain the same shaping and width provider via the scalar call. */
 export function atlasWidthBatch(measure:(text:string,slot:number)=>number):MeasureTextBatch {

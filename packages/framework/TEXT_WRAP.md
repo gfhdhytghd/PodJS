@@ -25,3 +25,15 @@ and on disposal, and keep dependencies immutable. It retains computed values,
 not application or host resources. Use stable keys and document scope in a
 windowed source so geometry updates preserve row owners; mounted renderers
 should read new geometry through their current-value accessor.
+
+For atlas-backed pagination, `atlasLineBreaks()` from
+`@podjs/framework/progressive-pages` returns an optional batch measurer.
+Pass the remaining line widths on the current page followed by one full
+page and the index of its first width. It returns increasing, exclusive
+UTF-16 offsets in LF-normalized text, including a consumed LF. The caller
+still positions lines, maps source offsets, and schedules or cancels work.
+Only use this with the same host atlas, slot, scale and tracking as scalar
+measurement. Missing hosts or unsupported input return `undefined` so the
+caller can use its scalar paginator. A call accepts at most 1024 UTF-16
+units, 64 widths and 128 output lines. Complex graphemes, hard wraps and
+chords that require a vertical adjustment use scalar pagination.
