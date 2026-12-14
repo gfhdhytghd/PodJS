@@ -1,11 +1,12 @@
 import {expect,mock,test} from 'bun:test';
 import {createRoot,createRenderEffect,createSignal} from 'solid-js';
 type Node={id:number;tag:string;props:Record<string,any>;children:unknown[]};let next=0;
+const writes:{target:Node;key:string}[]=[];
 const node=(tag:string):Node=>({id:++next,tag,props:{},children:[]});
 mock.module('@pocketjs/framework/renderer',()=>({
  createElement:node,insertNode:(parent:Node,child:Node)=>parent.children.push(child),
  insert:(parent:Node,read:()=>unknown)=>createRenderEffect(()=>{parent.children=[read()];}),
- setProp:(target:Node,key:string,value:unknown)=>{target.props[key]=value;}
+ setProp:(target:Node,key:string,value:unknown)=>{writes.push({target,key});target.props[key]=value;}
 }));
 const images:[number,number][]=[],freed:number[]=[],files:string[]=[];
 mock.module('@pocketjs/framework/host',()=>({getOps:()=>({setImage:(id:number,handle:number)=>images.push([id,handle]),freeTexture:(id:number)=>freed.push(id)})}));
@@ -175,4 +176,21 @@ test('retained pager handles one owned release and ignores disabled or disposed 
   send(-1);send(owner);setActive(false);send(owner);dispose();send(owner);
   expect(turns).toEqual([1]);expect(messages.at(-1)).toEqual({t:'render.rasterPager',owner});
  }finally{(globalThis as any).pod=previous;}
+});
+
+test('recycling retains unchanged native class, geometry and accessibility properties',async()=>{
+ const initial={text:'行一',widthPx:192,heightPx:32,fontSizePx:24,baselinePx:26};
+ const [options,setOptions]=createSignal(initial),[top,setTop]=createSignal<number|undefined>(6);
+ let dispose!:()=>void,root!:Node;
+ createRoot(stop=>{dispose=stop;root=SystemTextLine({get options(){return options();},get top(){return top();},pixelScale:2}) as unknown as Node;});
+ const rootWrites=()=>writes.splice(0).filter(w=>w.target===root).map(w=>w.key);
+ rootWrites();
+ try{
+  setTop(8);expect(rootWrites()).toEqual(['style']);
+  setOptions({...initial,text:'行二'});expect(rootWrites()).toEqual(['accessibilityLabel']);
+  setOptions({...initial,text:'行二',fontSizePx:23});expect(rootWrites()).toEqual([]);
+  setOptions({...initial,text:'行二',heightPx:36});expect(rootWrites()).toEqual(['style']);
+  setTop(undefined);expect(rootWrites()).toEqual(['class','style']);
+  expect(root.props).toMatchObject({class:'relative overflow-hidden',accessibilityLabel:'行二',style:{width:96,height:18}});
+ }finally{dispose();await settle();}
 });

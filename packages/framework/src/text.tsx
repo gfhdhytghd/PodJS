@@ -276,15 +276,26 @@ export function SystemTextLine(props:{options:SystemTextLineOptions;pixelScale:n
   onCleanup(()=>{release();onCarets?.(undefined);});
  });
  let rootStyle:Record<string,number>|undefined,imageStyle:Record<string,number>|undefined,fallbackStyle:Record<string,number>|undefined;
+ let label:string|undefined;
  createRenderEffect(()=>{
-  const options=props.options,scale=props.pixelScale;
-  setProp(root,"accessibilityLabel",options.text);setProp(root,"class",props.top===undefined?"relative overflow-hidden":"absolute left-[0] overflow-hidden");
-  const style={width:options.widthPx/scale,height:options.heightPx/scale,...(props.top===undefined?{}:{insetT:props.top})};setProp(root,"style",style,rootStyle);rootStyle=style;
+  // A recycled row usually changes only its label. Reapplying its class
+  // still invalidates the native tree even when the style ID is identical.
+  const options=props.options,scale=props.pixelScale,top=props.top;
+  if(label!==options.text){label=options.text;setProp(root,"accessibilityLabel",label);}
+  if(!rootStyle||(rootStyle.insetT===undefined)!==(top===undefined))
+   setProp(root,"class",top===undefined?"relative overflow-hidden":"absolute left-[0] overflow-hidden");
+  const width=options.widthPx/scale,height=options.heightPx/scale;
+  if(rootStyle&&rootStyle.width===width&&rootStyle.height===height&&rootStyle.insetT===top)return;
+  const style:Record<string,number>={width,height};if(top!==undefined)style.insetT=top;
+  setProp(root,"style",style,rootStyle);rootStyle=style;
  });
  createRenderEffect(()=>{
   const value=texture(),options=props.options,scale=props.pixelScale;
-  if(fallback){const hidden={opacity:value?0:1};setProp(fallback,"style",hidden,fallbackStyle);fallbackStyle=hidden;}
-  const style={width:(value?.width??options.widthPx)/scale,height:(value?.height??options.heightPx)/scale,opacity:value?1:0};
+  const opacity=value?1:0;
+  if(fallback&&fallbackStyle?.opacity!==1-opacity){const hidden={opacity:1-opacity};setProp(fallback,"style",hidden,fallbackStyle);fallbackStyle=hidden;}
+  const width=(value?.width??options.widthPx)/scale,height=(value?.height??options.heightPx)/scale;
+  if(imageStyle&&imageStyle.width===width&&imageStyle.height===height&&imageStyle.opacity===opacity)return;
+  const style={width,height,opacity};
   setProp(node,"style",style,imageStyle);imageStyle=style;
  });
  return root as unknown as JSX.Element;
