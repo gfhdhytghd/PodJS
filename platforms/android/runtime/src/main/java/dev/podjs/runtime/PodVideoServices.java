@@ -257,6 +257,24 @@ public final class PodVideoServices implements AutoCloseable {
         if(backgroundPlayback) context.startForegroundService(serviceIntent);
         if(!context.bindService(new Intent(serviceIntent).setAction("dev.podjs.runtime.BIND_VIDEO"),pendingConnection,Context.BIND_AUTO_CREATE)) throw new IllegalStateException("video_service_unavailable");
     }
+    static long initialPosition(JSONObject args,boolean cacheOnly) {
+        // Old guests send resumePositionMs as metadata and seek separately.
+        // Preserve the existing cache-only retry contract and the default
+        // start position of streams without an explicit VOD checkpoint.
+        if(cacheOnly)return Math.max(0,args.optLong("resumePositionMs",0));
+        Object value=args.opt("initialPositionMs");
+        if(!(value instanceof Number)||args.optBoolean("prewarm",false))return -1;
+        double position=((Number)value).doubleValue();
+        return position>0 && position<=Long.MAX_VALUE/1000 && position==Math.rint(position)
+                ? (long)position : -1;
+    }
+
+    static void setInitialSource(ExoPlayer player,MediaSource source,JSONObject args,boolean cacheOnly) {
+        long position=initialPosition(args,cacheOnly);
+        if(position<0)player.setMediaSource(source);
+        else player.setMediaSource(source,position);
+    }
+
     private void configurePlayer(JSONObject a,MediaSource source,PodVideoHttpDataSources.PrepareGate prepareGate) throws Exception {
         if(player==null)throw new IllegalStateException("video_service_unavailable");
         android.util.Log.i("PodVideoTiming","playerAttached seq="+prepareSequence+" elapsedMs="+(android.os.SystemClock.elapsedRealtime()-prepareStartedMs));
@@ -348,7 +366,8 @@ public final class PodVideoServices implements AutoCloseable {
             }
         };
         player.addListener(playerListener);
-        state=lifecyclePaused?"paused":"preparing"; if(videoView!=null)videoView.setKeepScreenOn(true); if(prepareGate.cacheOnly())player.setMediaSource(source,Math.max(0,a.optLong("resumePositionMs",0)));else player.setMediaSource(source);
+        state=lifecyclePaused?"paused":"preparing"; if(videoView!=null)videoView.setKeepScreenOn(true);
+        setInitialSource(player,source,a,prepareGate.cacheOnly());
         playbackService.observeVideo(analytics);
         player.setVideoTextureView(videoView); android.util.Log.i("PodVideoTiming","prepareCall seq="+prepareSequence+" elapsedMs="+(android.os.SystemClock.elapsedRealtime()-prepareStartedMs));player.prepare();
         if(analytics!=null){analytics.stage("dispatched");analytics.startup("prepare_dispatched",-1);}

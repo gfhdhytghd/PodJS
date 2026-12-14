@@ -41,6 +41,29 @@ public final class PodVideoServicesTest {
   } finally { s.close(); await("child removal",3000,()->a.videoHost().getChildCount()==0); a.finish(); i.waitForIdleSync(); assertTrue(source.delete()||!source.exists()); }
  }
 
+ @Test public void foregroundStartPositionIsOptInAndDoesNotStartPlayback() throws Exception {
+  Instrumentation i=InstrumentationRegistry.getInstrumentation();
+  Context target=i.getTargetContext();
+  File source=fixture(i.getContext(),target);
+  VideoTestActivity a=launch(i);
+  PodVideoServices s=new PodVideoServices(target);
+  try {
+   i.runOnMainSync(()->s.attachToParent(a.videoHost()));
+   JSONObject options=new JSONObject().put("url",source.getName()).put("autoplay",false)
+     .put("resumePositionMs",350).put("bounds",new JSONObject().put("width",80).put("height",80));
+   Result legacy=call(s,"video.prepare",options); ok(legacy);
+   assertEquals(0,legacy.value.getLong("positionMs"));
+   Result prepared=call(s,"video.prepare",options.put("initialPositionMs",500)); ok(prepared);
+   assertEquals(500,prepared.value.getLong("positionMs"));
+   await("resumed decode",5000,()->call(s,"video.state",new JSONObject()).value.optBoolean("hasRenderedFirstFrame"));
+   assertEquals(500,call(s,"video.state",new JSONObject()).value.getLong("positionMs"));
+   ok(call(s,"video.stop",new JSONObject()));
+  } finally {
+   s.close(); await("child removal",3000,()->a.videoHost().getChildCount()==0);
+   a.finish(); i.waitForIdleSync(); assertTrue(source.delete()||!source.exists());
+  }
+ }
+
  @Test public void cancellingPreparationReportsCancelledExactlyOnce() throws Exception {
   Instrumentation i=InstrumentationRegistry.getInstrumentation(); VideoTestActivity a=launch(i); PodVideoServices s=new PodVideoServices(i.getTargetContext());
   try { i.runOnMainSync(()->s.attachToParent(a.videoHost())); texture(a); CountDownLatch done=new CountDownLatch(1); Result r=new Result();

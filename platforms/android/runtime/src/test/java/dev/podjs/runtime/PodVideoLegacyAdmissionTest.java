@@ -26,6 +26,19 @@ import org.robolectric.shadows.*;
  * proxy records prepare/source mutations without opening the local fixture. */
 @RunWith(RobolectricTestRunner.class) @Config(sdk=30) @LooperMode(LooperMode.Mode.PAUSED)
 public class PodVideoLegacyAdmissionTest {
+    @Test public void checkpointDoesNotChangeDefaultPrewarmOrCacheOnlyStartPolicy() throws Exception {
+        JSONObject args=new JSONObject().put("resumePositionMs",171);
+        assertEquals(-1,PodVideoServices.initialPosition(args,false));
+        assertEquals(171,PodVideoServices.initialPosition(args,true));
+        args.put("initialPositionMs",253);
+        assertEquals(253,PodVideoServices.initialPosition(args,false));
+        assertEquals(171,PodVideoServices.initialPosition(args,true));
+        assertEquals(-1,PodVideoServices.initialPosition(args.put("prewarm",true),false));
+        args.remove("prewarm");
+        for(Object invalid:new Object[]{0,-1,1.5,"123",true,Long.MAX_VALUE}){
+            assertEquals(-1,PodVideoServices.initialPosition(args.put("initialPositionMs",invalid),false));
+        }
+    }
     static Field field(Class<?> type,String name)throws Exception{Field f=type.getDeclaredField(name);f.setAccessible(true);return f;}
     static Object get(Object o,String name)throws Exception{return field(o.getClass(),name).get(o);}
     static void set(Object o,String name,Object value)throws Exception{field(o.getClass(),name).set(o,value);}

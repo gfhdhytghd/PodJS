@@ -457,7 +457,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         ExoPlayer player;
         try {
             session.applyBounds(bounds);
-            if(!session.keyframeOnly&&args.optLong("resumePositionMs",0)==0)session.revealKeyframe();
+            if(!session.keyframeOnly&&args.optLong("resumePositionMs",0)==0
+                    &&PodVideoServices.initialPosition(args,prepareGate.cacheOnly())<=0)session.revealKeyframe();
             final Session audioSession=session;
             session.bufferCharge=PodMediaMemoryAccounting.reserveResource(session,generation,sessionPriority(session),PodMediaMemoryBudget.Kind.COMPRESSED_BUFFER,(session.keyframeOnly?256*1024:targetBufferBytes())+256*1024L);
             if(session.bufferCharge==null)throw new IllegalStateException("memory_budget_deferred",new PodVideoCodecGate.ByteAdmissionDenied(sessionPriority(session)));
@@ -625,8 +626,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             }
         });
         try {
-            if(prepareGate.cacheOnly())player.setMediaSource(source,Math.max(0,args.optLong("resumePositionMs",0)));
-            else player.setMediaSource(source);
+            PodVideoServices.setInitialSource(player,source,args,prepareGate.cacheOnly());
             // hideOffscreen keeps a live decoder's TextureView VISIBLE. Calling
             // it before player allocation leaves a new standby GONE forever,
             // so TextureView never creates the surface needed for first frame.
