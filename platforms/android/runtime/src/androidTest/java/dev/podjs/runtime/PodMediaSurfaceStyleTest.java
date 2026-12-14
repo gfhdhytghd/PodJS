@@ -201,6 +201,23 @@ public final class PodMediaSurfaceStyleTest {
         }
     }
 
+    @Test public void consecutiveOffscreenUpdatesReadEachRequestedFrame() throws Exception {
+        onMain(() -> {
+            try (PodMediaSurfaceServices.SurfaceRenderer renderer =
+                         new PodMediaSurfaceServices.SurfaceRenderer(32, 32, 32, 32)) {
+                int[] pixels = new int[32 * 32];
+                for (int i = 0; i < 32; i++) {
+                    int color = Color.rgb(i * 8, 255 - i * 8, i % 2 == 0 ? 255 : 0);
+                    PodMediaSurfaceServices.Style style = new PodMediaSurfaceServices.Style(
+                            new JSONObject().put("colorArgb", color));
+                    renderer.render(null, null, 0, 0, style, pixels);
+                    for (int pixel : pixels) assertColorNear(color, pixel);
+                }
+            }
+            return null;
+        });
+    }
+
     @Test public void presentationOpacityAppliesOnceAfterBaseMediaAndOverlayComposition() throws Exception {
         Bitmap source = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888);
         source.eraseColor(Color.BLUE);

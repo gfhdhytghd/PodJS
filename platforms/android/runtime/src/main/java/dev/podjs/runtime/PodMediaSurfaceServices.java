@@ -367,7 +367,16 @@ final class PodMediaSurfaceServices implements AutoCloseable {
             root.endRecording();
             }finally{Timing.stamp(timing,Timing.RECORD_END_NS);}
             Timing.stage(timing,Timing.DRAW_STAGE,Timing.DRAW_BEGIN_NS);
-            try{renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();}finally{Timing.stamp(timing,Timing.DRAW_END_NS);}
+            try{
+                int result=renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                // The offscreen caller reads pixels synchronously. HWUI can defer a
+                // second update in the same interval, even with waitForPresent.
+                // Reattach the existing reader and submit the recorded nodes once.
+                if(result==HardwareRenderer.SYNC_FRAME_DROPPED){
+                    renderer.setSurface(images.getSurface());
+                    renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw();
+                }
+            }finally{Timing.stamp(timing,Timing.DRAW_END_NS);}
             Timing.stage(timing,Timing.ACQUIRE_STAGE,Timing.ACQUIRE_BEGIN_NS);
             try(android.media.Image imageOut=images.acquireLatestImage()){
                 if(imageOut==null)throw new IllegalStateException("missing_rendered_frame");
