@@ -93,7 +93,28 @@ function* lineUnits(paragraph: string): Generator<string> {
 
 /** Splits one paragraph into unbreakable units; whitespace is kept as its own unit. */
 export function breakUnits(paragraph: string): string[] {
-  return Array.from(lineUnits(paragraph));
+  if (paragraph.length < 16 || /[\uD800-\uDFFF\u200D\uFE0F\u0300-\u036F]/.test(paragraph)) {
+    return Array.from(lineUnits(paragraph));
+  }
+  // Every cluster is one UTF-16 unit. Both punctuation rules can be
+  // decided at the same boundary as word continuation. Slice only the
+  // final units instead of running three generators over the paragraph.
+  const result: string[] = [];
+  let start = 0, previous = paragraph[0]!;
+  let inWord = previous === "/" || wordCluster(previous);
+  for (let at = 1; at < paragraph.length; at++) {
+    const current = paragraph[at]!, word = wordCluster(current);
+    if (!(word && inWord)
+        && !(NO_START.has(current) && !/\s/.test(previous))
+        && !(NO_END.has(previous) && !/\s/.test(current))) {
+      result.push(paragraph.slice(start, at));
+      start = at;
+    }
+    inWord = word || current === "/";
+    previous = current;
+  }
+  result.push(paragraph.slice(start));
+  return result;
 }
 
 function fitsUnit(line: string, unit: string, width: number, measure: LayoutOptions["measure"], clusters?: string[] | string): boolean {

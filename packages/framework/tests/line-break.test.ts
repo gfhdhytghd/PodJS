@@ -14,6 +14,21 @@ test('line units preserve CJK punctuation, surrogate pairs and joined clusters',
  expect(layoutUiText('👩‍👩‍👧‍👦abcdefgh',{width:2,measure:text=>Array.from(text).length})).toEqual(['👩‍👩‍👧‍👦','ab','cd','ef','gh']);
 });
 
+test('whole-paragraph boundaries agree with the cluster path across words, spaces and punctuation',()=>{
+ const alphabet=Array.from('汉字かなABCz_09/. #%?!\t\u3000，。？！；、（）“”【】《》…—·｝《¡Æ·々ぁ\n');
+ let seed=47;
+ for(let n=0;n<480;n++){
+  let text='';
+  for(let i=0;i<16+n%73;i++){
+   seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+   text+=alphabet[(seed>>>8)%alphabet.length]!;
+  }
+  // The space delimits two extra units. The supplementary character forces
+  // the same paragraph through the full cluster iterator.
+  expect(breakUnits(text)).toEqual(breakUnits(text+' 🙂').slice(0,-2));
+ }
+});
+
 test("bounded UI text stops measuring after the requested lines", () => {
   const body = "甲乙丙丁".repeat(900);
   let measurements = 0;
