@@ -112,3 +112,37 @@ test("variable rows match a full scan across exact edges, minimums, jumps and re
     }
   }
 });
+
+test("bounded recycling keeps a previously mounted edge until the opposite edge arrives",()=>{
+ const rows=fixture(),select=createWindowRows<typeof rows[number]>(0,0,1);
+ const start=select(rows,19,79);
+ expect(start).toEqual(rows.slice(0,4));
+ expect(select(rows,21,79)).toBe(start);
+ const next=select(rows,22,81);
+ expect(next).toEqual(rows.slice(1,5));
+ expect(select(rows,21,79)).toBe(next);
+ expect(select(rows,19,79)).toEqual(start);
+ // Shrinking, replacement, large jumps and empty ranges must not pin a peak.
+ expect(select(rows,43,45)).toHaveLength(2);
+ expect(select(rows,401,408)).toEqual([rows[20]!]);
+ expect(select(rows,20,102)).toHaveLength(6);
+ expect(select(rows.slice(),21,37)).toEqual([rows[1]!]);
+ expect(select(rows,2000,2100)).toEqual([]);
+});
+test("buffered windows cover every normal row and only reuse contiguous old rows in the same layout",()=>{
+ const rows=Array.from({length:278},(_,key)=>({key,top:Math.floor(key/3)*50+[0,18,31][key%3]!,height:[18,13,19][key%3]!}));
+ for(const minimum of [0,3,19])for(const slack of [1,2,5]){
+  const normal=createWindowRows<typeof rows[number]>(0,minimum);
+  const select=createWindowRows<typeof rows[number]>(0,minimum,slack);
+  let previous:typeof rows=[];
+  for(let i=0;i<700;i++){
+   const y=(i%230<115?i%230:230-i%230)*6+(i%151===41?3800:0);
+   const a=normal(rows,y,y+249),b=select(rows,y,y+249);
+   if(b.length<a.length||b.length>a.length+slack||a.some(row=>!b.includes(row))||
+      b.some((row,j)=>!a.includes(row)&&!previous.includes(row)||row.key!==b[0]!.key+j))
+     throw new Error('incorrect recycled window at '+i);
+   previous=b;
+  }
+  expect(previous.length).toBeGreaterThan(0);
+ }
+});

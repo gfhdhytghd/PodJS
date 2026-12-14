@@ -35,10 +35,13 @@ function boundary<T extends WindowRow>(rows:readonly T[]|WindowRowList<T>,point:
 
 /** Retain a bounded keyed history across indexed layouts of the same document.
  * Unkeyed lists retain their original source-replacement invalidation semantics.
+ * recycleBufferRows lets a shrinking window keep contiguous mounted rows
+ * for the next recycle. It never fetches unseen rows or crosses a revision.
  */
-export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0) {
+export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0,recycleBufferRows=0) {
  const limit=Number.isFinite(extraRows)?Math.max(0,Math.floor(extraRows)):0;
  const minimum=Number.isSafeInteger(minRows)?Math.max(0,minRows):0;
+ const buffer=Number.isSafeInteger(recycleBufferRows)?Math.max(0,recycleBufferRows):0;
  let source:readonly T[]|WindowRowList<T>|undefined,first=-1,end=-1,result:T[]=[];
  let startCut:Boundary|undefined,endCut:Boundary|undefined,visible:T[]=[];
  type Retained={key:unknown;row:T;index:number};
@@ -50,8 +53,18 @@ export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0) {
      upper>=endCut.before&&upper<endCut.after)return result;
   startCut=boundary(rows,lower,true,same?startCut:undefined);
   endCut=boundary(rows,upper,false,same?endCut:undefined);
-  const nextEnd=Math.min(rows.length,Math.max(endCut.index,startCut.index+minimum));
-  const nextFirst=Math.max(0,Math.min(startCut.index,nextEnd-minimum));
+  let nextEnd=Math.min(rows.length,Math.max(endCut.index,startCut.index+minimum));
+  let nextFirst=Math.max(0,Math.min(startCut.index,nextEnd-minimum));
+  if(buffer&&same&&nextFirst<nextEnd&&nextFirst<end&&nextEnd>first){
+   // The two overscan edges often cross a row on different frames. Keep
+   // its owner alive so the entering row can reuse it on the next tick.
+   const missing=Math.min(buffer,end-first-(nextEnd-nextFirst));
+   if(missing>0){
+    const before=Math.min(missing,Math.max(0,nextFirst-first));
+    nextFirst-=before;
+    nextEnd+=Math.min(missing-before,Math.max(0,end-nextEnd));
+   }
+  }
   if(same&&first===nextFirst&&end===nextEnd)return result;
   if(!same){
    const indexed=rows as WindowRowList<T>,old=source as WindowRowList<T>|undefined;

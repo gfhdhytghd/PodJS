@@ -189,6 +189,29 @@ test('opted-in compatible rows recycle owners while required keys and document s
  expect(select(rows,-5,15).length).toBe(8);const tail=select(rows,190,210);expect(tail.length).toBe(8);expect(tail.at(-1).key).toBe(19);
 });
 
+test('a row leaving before its replacement enters keeps the same Solid owner',()=>{
+ createRoot(dispose=>{
+  const rows=Array.from({length:20},(_,key)=>({key,top:key*10,height:10}));
+  const [offset,move]=createSignal(2);
+  const list=createWindowedList({source:()=>rows,lower:offset,upper:()=>offset()+18,
+   recycleBufferRows:1,recycleKey:()=>'text'});
+  let mounts=0,releases=0;
+  const owners=mapArray(list,item=>{mounts++;onCleanup(()=>releases++);return item.value;});
+  const first=owners().slice();
+  expect(first.map(read=>read().key)).toEqual([0,1,2]);
+  for(const x of [11,12,21,22,21,12,11,2]){
+   move(x);
+   const current=owners();
+   expect(current).toHaveLength(3);
+   expect(new Set(current)).toEqual(new Set(first));
+   expect(current.map(read=>read().key)).toContain(Math.floor(x/10));
+   expect(current.map(read=>read().key)).toContain(Math.floor((x+18)/10));
+  }
+  expect(mounts).toBe(3);expect(releases).toBe(0);
+  dispose();expect(releases).toBe(3);
+ });
+});
+
 test('front insertion preserves later owners and never recycles null groups',()=>{
  type Entry={key:number;group:number|null;title:string};
  const live=createLiveWindowRows<Entry,()=>Entry>(read=>read,Object.is,row=>row.group);
