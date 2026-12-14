@@ -1,3 +1,4 @@
+import {textParagraphs} from "./text-paragraphs.ts";
 import type { LayoutOptions } from "./text-wrap.ts";
 import {lazyRegExpTest} from "./regexp.ts";
 
@@ -32,21 +33,36 @@ function* graphemeClusters(value: string): Generator<string> {
   if (cluster) yield cluster;
 }
 
-function* rawUnits(paragraph: string): Generator<string> {
-  let word = "";
-  for (const cluster of graphemeClusters(paragraph)) {
-    const cjk = CJK(cluster);
-    const separate = cjk ? !NO_START.has(cluster) && !NO_END.has(cluster) : /^\s+$/u.test(cluster);
-    if (!separate && cluster !== "/" && WORD(cluster) && !NO_START.has(cluster)) {
-      word += cluster;
-      continue;
-    }
-    if (word) yield word;
-    word = "";
-    if (cluster === "/") word = cluster; // break opportunity before a slash
-    else yield cluster;
+// Only the common, single-code-unit cases bypass Unicode properties.
+// A period is a closing mark, even though it also appears in WORD.
+function asciiWord(code:number):boolean {
+  return code>=65&&code<=90 || code>=97&&code<=122 || code>=48&&code<=57
+    || "'-_@#&=+~*$^|\\".includes(String.fromCharCode(code));
+}
+function wordCluster(cluster:string):boolean {
+  if(cluster.length===1){
+    const code=cluster.charCodeAt(0);
+    if(code<=127)return asciiWord(code);
+    if(code>=0x4e00&&code<=0x9fff)return false;
   }
-  if (word) yield word;
+  if(NO_START.has(cluster))return false;
+  const separate=CJK(cluster)?!NO_END.has(cluster):/^\s+$/u.test(cluster);
+  return !separate&&WORD(cluster);
+}
+
+function* rawUnits(paragraph: string): Generator<string> {
+  let wordStart=-1, at=0;
+  for (const cluster of graphemeClusters(paragraph)) {
+    if(wordCluster(cluster)){
+      if(wordStart<0)wordStart=at;
+    }else{
+      if(wordStart>=0)yield paragraph.slice(wordStart,at);
+      wordStart=cluster==="/"?at:-1;
+      if(wordStart<0)yield cluster;
+    }
+    at+=cluster.length;
+  }
+  if(wordStart>=0)yield paragraph.slice(wordStart);
 }
 
 // Kinsoku needs one unit of lookahead in each direction. Keep only the units
@@ -80,13 +96,13 @@ export function breakUnits(paragraph: string): string[] {
   return Array.from(lineUnits(paragraph));
 }
 
-function fitsUnit(line: string, unit: string, width: number, measure: LayoutOptions["measure"], clusters?: string[]): boolean {
+function fitsUnit(line: string, unit: string, width: number, measure: LayoutOptions["measure"], clusters?: string[] | string): boolean {
   if (clusters) {
     // Measuring a run can synchronously load every missing glyph. Grow the
     // probe only while it fits, so a long word does not load its entire tail
     // before the line iterator can yield.
     for (let end = 16; end < clusters.length; end *= 2) {
-      if (measure(line + clusters.slice(0, end).join("")) > width) return false;
+      if (measure(line + (typeof clusters === "string" ? clusters.slice(0,end) : clusters.slice(0, end).join(""))) > width) return false;
     }
   }
   return measure(line + unit) <= width;
@@ -95,7 +111,7 @@ function fitsUnit(line: string, unit: string, width: number, measure: LayoutOpti
 /** Yield complete lines so a frame-driven caller can pause before measuring more. */
 export function* layoutUiTextLines(text: string, { width, measure }: Omit<LayoutOptions, "maxLines">): Generator<string> {
   let emitted = false;
-  for (const paragraph of text.replace(/\r\n?/g, "\n").split("\n")) {
+  for (const paragraph of textParagraphs(text)) {
     if (paragraph === "") {
       emitted = true;
       yield "";
@@ -105,7 +121,8 @@ export function* layoutUiTextLines(text: string, { width, measure }: Omit<Layout
     for (const unit of lineUnits(paragraph)) {
       const space = /^\s+$/u.test(unit);
       if (!line && space) continue;
-      const clusters = unit.length > 16 ? Array.from(graphemeClusters(unit)) : undefined;
+      const clusters = unit.length <= 16 ? undefined :
+        /(?:[\ud800-\udbff]|\u200d|\ufe0f|[\u0300-\u036f])/.test(unit) ? Array.from(graphemeClusters(unit)) : unit;
       if (fitsUnit(line, unit, width, measure, clusters)) { line += unit; continue; }
       if (line || space) {
         emitted = true;
@@ -184,18 +201,22 @@ export function* breakUnitEnds(source:string,start=0,expired?:()=>boolean):Gener
   if(end<at&&/[\uD800-\uDBFF]/.test(source[end-1]!))end--;
   const cluster=end-from===1?source[from]!:source.slice(from,end);
   const single=at-from===1;
-  const opening=single&&NO_END.has(cluster),closing=single&&NO_START.has(cluster),slash=single&&cluster==="/";
-  let cjk=CJK(cluster),wordLike=end<at&&WORD(cluster),space=!cjk&&/^\s+$/u.test(cluster);
-  while(end<at){
-   yield undefined;
-   let next=Math.min(end+128,at);
-   if(next<at&&/[\uD800-\uDBFF]/.test(source[next-1]!))next--;
-   const part=source.slice(end,next);
-   cjk ||= CJK(part);wordLike ||= WORD(part);space &&= /^\s+$/u.test(part);
-   end=next;
+  const slash=single&&code===47;
+  let word:boolean;
+  if(single)word=wordCluster(cluster);
+  else{
+   let cjk=CJK(cluster),wordLike=end<at&&WORD(cluster),space=!cjk&&/^\s+$/u.test(cluster);
+   while(end<at){
+    yield undefined;
+    let next=Math.min(end+128,at);
+    if(next<at&&/[\uD800-\uDBFF]/.test(source[next-1]!))next--;
+    const part=source.slice(end,next);
+    cjk ||= CJK(part);wordLike ||= WORD(part);space &&= /^\s+$/u.test(part);
+    end=next;
+   }
+   word=!cjk&&!space&&(wordLike||WORD(cluster));
   }
-  const separate=cjk?!closing&&!opening:space;
-  if(!separate&&!slash&&!closing&&(wordLike||WORD(cluster))){
+  if(word){
    if(wordStart<0)wordStart=from;
    wordEnd=at;
   }else{

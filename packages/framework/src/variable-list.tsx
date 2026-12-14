@@ -102,6 +102,7 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
   bindDpadScroll(scroller,{active:()=>active()&&!props.fixed});
   let wasScrolling=false;
   let lastOffset=scroller.offset(),restoredOffset:number|undefined;
+  let settledOffset=NaN,settledHeight=NaN;
   let settledRows:unknown,settledKey:unknown,settledFirst=-1,settledLast=-1;
   onFrame(() => {
     if(memory){
@@ -114,10 +115,16 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
     const scrolling=active()&&scroller.state()!=="idle";if(scrolling!==wasScrolling){wasScrolling=scrolling;props.onScrollStateChange?.(scrolling);if(!scrolling&&memory){checkpoint();activity!.changed();}}
     if(!active()||scroller.state()!=="idle") {settledRows=undefined;return;}
     if(!props.onSettledRange)return;
-    const list=rows(),range=visibleWindowRange(list,scroller.offset(),props.height);
+    // Other components (e.g. audio meters) can keep the frame loop alive
+    // while this list is stationary. Its indexed layout is immutable.
+    const list=rows(),offset=scroller.offset(),height=props.height,key=props.settleKey;
+    const same=list===settledRows&&key===settledKey;
+    if(same&&offset===settledOffset&&height===settledHeight)return;
+    const range=visibleWindowRange(list,offset,height);
     if(!range)return;
-    if(list===settledRows&&props.settleKey===settledKey&&range.first===settledFirst&&range.last===settledLast)return;
-    settledRows=list;settledKey=props.settleKey;settledFirst=range.first;settledLast=range.last;
+    settledOffset=offset;settledHeight=height;
+    if(same&&range.first===settledFirst&&range.last===settledLast)return;
+    settledRows=list;settledKey=key;settledFirst=range.first;settledLast=range.last;
     props.onSettledRange(range.first,range.last);
   }, () => scroller.state()!=="idle");
   onCleanup(() => {scroller.stop();if(wasScrolling)props.onScrollStateChange?.(false);});

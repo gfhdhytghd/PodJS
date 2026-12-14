@@ -1,57 +1,106 @@
 export interface WindowRow {top:number;height:number;retain?:boolean;key?:unknown}
 export interface WindowRowList<T> {readonly length:number;at(index:number):T|undefined;indexOfKey?:(key:unknown)=>number|undefined;scope?:unknown}
 const at=<T>(rows:readonly T[]|WindowRowList<T>,index:number):T=>rows.at(index)!;
+
+interface Boundary {index:number;before:number;after:number}
+
+/** The first included bottom and the first excluded top use opposite ties.
+ * Probe the neighbor of the previous cut first. A jump still costs O(log n).
+ * Store the raw cuts, independently of minimum-row padding and retention. */
+function boundary<T extends WindowRow>(rows:readonly T[]|WindowRowList<T>,point:number,bottom:boolean,previous?:Boundary):Boundary {
+ let lo=0,hi=rows.length,before=-Infinity,after=Infinity;
+ let probe:number|undefined;
+ if(previous){
+  if(bottom ? point>previous.after : point>=previous.after){
+   if(previous.index===hi)return previous;
+   lo=previous.index+1;
+   before=previous.after;
+   probe=lo;
+  }else if(bottom ? point<=previous.before : point<previous.before){
+   if(!previous.index)return previous;
+   hi=previous.index-1;
+   after=previous.before;
+   probe=hi-1;
+  }else if(!Number.isNaN(point))return previous;
+ }
+ while(lo<hi){
+  const mid=probe??((lo+hi)>>>1),row=at(rows,mid);
+  probe=undefined;
+  const value=bottom?row.top+row.height:row.top;
+  if(bottom?value<point:value<=point){lo=mid+1;before=value;}
+  else{hi=mid;after=value;}
+ }
+ return {index:lo,before,after};
+}
+
 /** Retain a bounded keyed history across indexed layouts of the same document.
  * Unkeyed lists retain their original source-replacement invalidation semantics.
  */
 export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0) {
  const limit=Number.isFinite(extraRows)?Math.max(0,Math.floor(extraRows)):0;
+ const minimum=Number.isSafeInteger(minRows)?Math.max(0,minRows):0;
  let source:readonly T[]|WindowRowList<T>|undefined,first=-1,end=-1,result:T[]=[];
- // The source is immutable for a layout revision. Cache the coordinate intervals
- // that selected these rows, so sub-row motion does not touch the document index.
- let lowerExclusive=Infinity,lowerInclusive=-Infinity,upperInclusive=Infinity,upperExclusive=-Infinity;
- const recent=new Map<unknown,{row:T;index:number}>();
+ let startCut:Boundary|undefined,endCut:Boundary|undefined,visible:T[]=[];
+ type Retained={key:unknown;row:T;index:number};
+ const recent=new Map<unknown,Retained>();
+ const outside:Retained[]=[];
  return (rows:readonly T[]|WindowRowList<T>,lower:number,upper:number):T[]=>{
-  if (source===rows && lower>lowerExclusive && lower<=lowerInclusive &&
-      upper>=upperInclusive && upper<upperExclusive) return result;
-  lowerExclusive=-Infinity; lowerInclusive=Infinity;
-  upperInclusive=-Infinity; upperExclusive=Infinity;
-  let lo=0,hi=rows.length;
-  while(lo<hi){
-   const mid=(lo+hi)>>>1,row=at(rows,mid),bottom=row.top+row.height;
-   if(bottom<lower){lowerExclusive=bottom;lo=mid+1;}
-   else{lowerInclusive=bottom;hi=mid;}
-  }
-  let nextFirst=lo;hi=rows.length;
-  while(lo<hi){
-   const mid=(lo+hi)>>>1,top=at(rows,mid).top;
-   if(top<=upper){upperInclusive=top;lo=mid+1;}
-   else{upperExclusive=top;hi=mid;}
-  }
-  let nextEnd=lo;
-  const minimum=Number.isSafeInteger(minRows)?Math.max(0,minRows):0;
-  if(nextEnd-nextFirst<minimum){const after=Math.min(rows.length-nextEnd,minimum-(nextEnd-nextFirst));nextEnd+=after;nextFirst=Math.max(0,nextFirst-(minimum-(nextEnd-nextFirst)));}
-  if(source===rows&&first===nextFirst&&end===nextEnd)return result;
-  if(source!==rows){
+  const same=source===rows;
+  if(same&&startCut&&endCut&&lower>startCut.before&&lower<=startCut.after&&
+     upper>=endCut.before&&upper<endCut.after)return result;
+  startCut=boundary(rows,lower,true,same?startCut:undefined);
+  endCut=boundary(rows,upper,false,same?endCut:undefined);
+  const nextEnd=Math.min(rows.length,Math.max(endCut.index,startCut.index+minimum));
+  const nextFirst=Math.max(0,Math.min(startCut.index,nextEnd-minimum));
+  if(same&&first===nextFirst&&end===nextEnd)return result;
+  if(!same){
    const indexed=rows as WindowRowList<T>,old=source as WindowRowList<T>|undefined;
    if(indexed.indexOfKey&&old?.indexOfKey&&indexed.scope===old.scope){
-    for(const [key] of recent){const index=indexed.indexOfKey(key);if(index===undefined)recent.delete(key);else {const row=at(rows,index);if(row.retain)recent.set(key,{row,index});else recent.delete(key);}}
+    for(const key of recent.keys()){
+     const index=indexed.indexOfKey(key);
+     const row=index===undefined?undefined:at(rows,index);
+     if(row?.retain&&index!==undefined)recent.set(key,{key,row,index});
+     else recent.delete(key);
+    }
    }else recent.clear();
    source=rows;
   }
-  first=nextFirst;end=nextEnd;
-  const visible:T[]=[];for(let i=first;i<end;i++)visible.push(at(rows,i));
-  if(limit){
-   for(let i=first;i<end;i++){const row=visible[i-first]!;if(row.retain){const key=row.key??row;recent.delete(key);recent.set(key,{row,index:i});}}
-   let outside=0;for(const {index} of recent.values())if(index<first||index>=end)outside++;
-   for(const [key,{index}] of recent){if(outside<=limit)break;if(index<first||index>=end){recent.delete(key);outside--;}}
-   const kept=[...recent.values()].filter(({index})=>index<first||index>=end);
-   for(let i=first;i<end;i++)kept.push({row:visible[i-first]!,index:i});
-   kept.sort((a,b)=>a.index-b.index);
-   const next=kept.map(({row})=>row);
-   if(result.length===next.length&&result.every((row,i)=>row===next[i]))return result;
-   result=next;
-  }else result=visible;
+  // Indexed sources can construct a positioned entry on every at(). Only
+  // reuse rows within the same immutable layout, never across revisions.
+  const next:T[]=[];
+  let retainedIndex=0;
+  for(let i=nextFirst;i<nextEnd;i++){
+   if(same&&i>=first&&i<end)next.push(visible[i-first]!);
+   else{
+    while(retainedIndex<outside.length&&outside[retainedIndex]!.index<i)retainedIndex++;
+    const retained=outside[retainedIndex];
+    next.push(same&&retained?.index===i?retained.row:at(rows,i));
+   }
+  }
+  first=nextFirst;end=nextEnd;visible=next;
+  if(!limit)return result=visible;
+
+  for(let i=first;i<end;i++){
+   const row=visible[i-first]!;
+   if(row.retain){
+    const key=row.key??row;
+    recent.delete(key);
+    recent.set(key,{key,row,index:i});
+   }
+  }
+  outside.length=0;
+  for(const item of recent.values())if(item.index<first||item.index>=end)outside.push(item);
+  // Map iteration is recency order. Only sort the bounded offscreen rows.
+  const discard=outside.length-limit;
+  for(let i=0;i<discard;i++)recent.delete(outside[i]!.key);
+  if(discard>0)outside.splice(0,discard);
+  outside.sort((a,b)=>a.index-b.index);
+  const kept:T[]=[];
+  let i=0;
+  while(i<outside.length&&outside[i]!.index<first)kept.push(outside[i++]!.row);
+  for(const row of visible)kept.push(row);
+  while(i<outside.length)kept.push(outside[i++]!.row);
+  if(result.length!==kept.length||kept.some((row,index)=>row!==result[index]))result=kept;
   return result;
  };
 }

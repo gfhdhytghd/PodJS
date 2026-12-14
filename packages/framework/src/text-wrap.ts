@@ -1,9 +1,47 @@
+import {textParagraphs} from "./text-paragraphs.ts";
 export interface LayoutOptions {width:number;measure:(text:string)=>number;maxLines?:number}
 import {lazyRegExpTest} from "./regexp.ts";
-// A small grapheme splitter for runtimes without Intl.Segmenter.
-function clusters(value: string): string[] { const out:string[]=[]; for(const cp of Array.from(value)) { const last=out[out.length-1]; const code=cp.codePointAt(0)!; if(last && (code===0x200d || code===0xfe0f || (code>=0x300 && code<=0x36f) || (code>=0x1ab0 && code<=0x1aff) || (code>=0x1dc0 && code<=0x1dff) || (code>=0x20d0 && code<=0x20ff))) out[out.length-1]+=cp; else if(last && last.endsWith("\u200d")) out[out.length-1]+=cp; else out.push(cp); } return out; }
 const cjk = lazyRegExpTest('[\\p{Script=Han}\\p{Script=Hiragana}\\p{Script=Katakana}\\p{Script=Hangul}\\u3000-\\u303f]','u');
-export function layoutText(text: string, options: LayoutOptions): string[] { const lines:string[]=[]; for(const paragraph of text.replace(/\r\n?/g,"\n").split("\n")) { if(paragraph==="") { lines.push(""); continue; } let line="", pending=""; for(const g of clusters(paragraph)) { const whitespace=/\s/u.test(g) && !cjk(g); const candidate=line+pending+g; if(options.measure(candidate)>options.width && line) { lines.push(line); line=pending+g; pending=""; continue; } if(whitespace) pending+=g; else { line+=pending+g; pending=""; } } line+=pending; lines.push(line); } return options.maxLines ? lines.slice(0,options.maxLines) : lines; }
+// Same small cluster set on hosts without Intl.Segmenter. Keep indices
+// into the original paragraph instead of allocating every unseen cluster.
+function clusterEnd(value:string,start:number):number {
+  let code=value.codePointAt(start)!;
+  let end=start+(code>0xffff?2:1);
+  while(end<value.length){
+    const next=value.codePointAt(end)!;
+    if(code!==0x200d&&next!==0x200d&&next!==0xfe0f&&
+      !(next>=0x300&&next<=0x36f||next>=0x1ab0&&next<=0x1aff||
+        next>=0x1dc0&&next<=0x1dff||next>=0x20d0&&next<=0x20ff))break;
+    code=next;end+=code>0xffff?2:1;
+  }
+  return end;
+}
+
+export function layoutText(text:string,options:LayoutOptions):string[]{
+  const lines:string[]=[];
+  // Zero means unlimited, negative values retain Array.slice semantics.
+  const limit=options.maxLines?Math.trunc(options.maxLines):Infinity;
+  if(limit===0)return lines;
+  for(const paragraph of textParagraphs(text)){
+    // [start,committed) is the line, [committed,at) the pending spaces.
+    let start=0,committed=0;
+    for(let at=0;at<paragraph.length;){
+      const end=clusterEnd(paragraph,at);
+      if(options.measure(paragraph.slice(start,end))>options.width&&committed>start){
+        lines.push(paragraph.slice(start,committed));
+        if(lines.length===limit)return lines;
+        start=committed;committed=end;
+      }else{
+        const cluster=paragraph.slice(at,end);
+        if(!/\s/u.test(cluster)||cjk(cluster))committed=end;
+      }
+      at=end;
+    }
+    lines.push(paragraph.slice(start));
+    if(lines.length===limit)return lines;
+  }
+  return limit<0?lines.slice(0,limit):lines;
+}
 
 export interface AtlasWrapOptions {width:number;fontSlot:number;scale?:number;tracking?:number;measure:(text:string)=>number}
 /** Native fast path is bounded; arbitrary measurers keep the portable layout. */

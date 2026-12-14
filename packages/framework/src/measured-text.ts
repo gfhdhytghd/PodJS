@@ -8,8 +8,11 @@ export function measuredLines(text:string,width:number,measure:TextMeasurer,maxL
   let all:string[];
   if(firstIndent>0){
     const first=layoutText(text,{width:Math.max(1,width-firstIndent),measure,maxLines:1})[0]??"";
-    const rest=text.replace(/\r\n?/g,"\n").slice(first.length);
-    all=[first,...(rest.length?layoutText(rest.startsWith("\n")?rest.slice(1):rest,{width:Math.max(1,width),measure,maxLines:limit}):[])];
+    // The first line contains no line separator, so its length also
+    // indexes the original source. Let the next lazy pass handle its tail.
+    const rest=text.slice(first.length);
+    const skip=rest.startsWith("\r\n")?2:rest.startsWith("\r")||rest.startsWith("\n")?1:0;
+    all=[first,...(rest.length?layoutText(rest.slice(skip),{width:Math.max(1,width),measure,maxLines:limit}):[])];
   } else all=layoutText(text,{width:Math.max(1,width),measure,maxLines:limit});
   if(all.length<=maxLines)return all;
   const result=all.slice(0,Math.max(1,maxLines));

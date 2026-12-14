@@ -1,4 +1,6 @@
+import {layoutText} from '../src/text-wrap.ts';
 import {expect,test} from 'bun:test';
+import {watchUiLines, measuredLines} from '../src/text-lines.ts';
 import {breakUnits,breakUnitEnds,layoutUiText} from '../src/line-break.ts';
 
 test('line units preserve CJK punctuation, surrogate pairs and joined clusters',()=>{
@@ -37,4 +39,34 @@ test("bounded Han runs preserve all portable unit ends and restart offsets",()=>
    expect([...breakUnitEnds(source,offset,()=>true)].filter(at=>at!==undefined)).toEqual(expected);
   }
  }
+});
+
+
+test("bounded watch previews never measure hidden paragraphs or change CRLF and blank lines",()=>{
+ const probes:string[]=[];
+ const text='第一\r\n\r第三段\n'+'不会显示'.repeat(2000);
+ const lines=watchUiLines(text,{width:4,maxLines:2,measure:value=>{probes.push(value);return value.length;}});
+ expect(lines).toEqual(['第一','']);
+ expect(probes).toHaveLength(1);expect(probes[0]).toBe('第一');
+ expect(watchUiLines('one\r\ntwo\rthree\n',{width:20,measure:s=>s.length})).toEqual(['one','two','three','']);
+});
+
+test("watch wrapping keeps complete code points, punctuation, words and negative slice limits",()=>{
+ const measure=(s:string)=>Array.from(s).length;
+ expect(watchUiLines('😀😂，中\nAb cd\r\n',{width:2,measure})).toEqual(['😀','😂，','中','Ab','cd','']);
+ expect(watchUiLines('前\r\n后\r', {width:2,measure,maxLines:-1})).toEqual(['前','后']);
+ expect(watchUiLines('前\n后',{width:2,measure,maxLines:0})).toEqual(['前','后']);
+ expect(measuredLines('甲乙\r\n丙丁\r\n戊',4,measure,2,1)).toEqual(['甲乙','丙丁…']);
+});
+
+test('portable wrapping stops after a bounded preview and preserves whitespace and joined clusters',()=>{
+ let probes=0;
+ const measure=(text:string)=>{probes++;return Array.from(text).length;};
+ const source=' abc def\r\n第二行\n'+'未显示'.repeat(4000);
+ expect(layoutText(source,{width:5,measure,maxLines:2})).toEqual([' abc',' def']);
+ expect(probes).toBeLessThan(12);
+ expect(layoutText('  a   b\r\n\r',{width:3,measure})).toEqual(['  a',' ','  b','','']);
+ expect(layoutText('👨‍👧e\u0301中\uFE0F',{width:1,measure})).toEqual(['👨‍👧','e\u0301','中\uFE0F']);
+ expect(layoutText('a\rb\nc',{width:5,measure,maxLines:-1})).toEqual(['a','b']);
+ expect(layoutText('a\rb\nc',{width:5,measure,maxLines:0})).toEqual(['a','b','c']);
 });

@@ -192,3 +192,31 @@ test('indexed list reuses its mounted window and height until the scroll crosses
   dispose();
  }
 });
+
+test('unrelated idle frames reuse a settled range until the viewport, key or revision changes',()=>{
+ const rows=Array.from({length:500},(_,key)=>({top:20*key,height:20,key,render:()=>null}));
+ const reads=mock((index:number)=>rows.at(index));
+ const body=()=>({entries:{length:rows.length,at:reads},indices:new Map(),scope:rows});
+ const [source,setSource]=createSignal(body());
+ const [height,setHeight]=createSignal(80);
+ const settled=mock((first:number,last:number)=>[first,last]);
+ let key=0,active=true,dispose!:()=>void,scroller!:import('../src/variable-list.tsx').VariableListHandle['scroller'];
+ createRoot(stop=>{
+  dispose=stop;
+  return VariableList({get height(){return height();},entries:[],get indexedEntries(){return source();},
+   inputActive:()=>active, get settleKey(){return key;},onSettledRange:settled,ref:handle=>scroller=handle.scroller});
+ });
+ try{
+  frame();expect(settled.mock.calls).toEqual([[0,3]]);
+  reads.mockClear();
+  for(let i=0;i<60;i++)frame();
+  expect(reads).not.toHaveBeenCalled();
+  key++;frame();
+  scroller.scrollTo(10,{immediate:true});frame();
+  scroller.scrollTo(15,{immediate:true});frame();
+  setHeight(100);frame();
+  setSource(body());frame();
+  active=false;frame();active=true;frame();
+  expect(settled.mock.calls).toEqual([[0,3],[0,3],[0,4],[0,5],[0,5],[0,5]]);
+ }finally{dispose();}
+});

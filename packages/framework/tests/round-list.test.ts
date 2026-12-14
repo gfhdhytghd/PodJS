@@ -103,3 +103,24 @@ test('visible bounds retain legacy compatibility; interaction rectangles do not 
  // A displaced viewport clips independently against both its own box and screen.
  expect(roundRowInteractionBounds({height:100,interactionBounds:{x:-20,y:-20,width:400,height:400}},0,{width:300,height:260,viewport:{x:40,y:30,width:220}},190,8)).toEqual({x:40,y:30,width:220,height:190});
 });
+
+test('repeated heights reuse only implicit geometry within one viewport snapshot',()=>{
+ const rows:RoundListRow[]=Array.from({length:96},(_,i)=>({top:i*22,height:i<35?i+1:22}));
+ const narrow={x:30,y:2,width:48,height:16};
+ rows[0]={top:0,height:22,visibleBounds:narrow};
+ rows[1]={top:22,height:22,bounds:{...narrow,width:800}};
+ rows[2]={top:44,height:22,interactionBounds:{...narrow,width:800}};
+ for(const i of [9,26,94]) rows[i]={top:i*22,height:500};
+ rows[95]={top:95*22,height:22,bounds:narrow};
+ for(const width of [200,240,172]){
+  const round={width,height:200,viewport:{x:6,y:4,width:width-12}};
+  let start=0,end=0;const unfit:number[]=[],total=96*22;
+  for(const [i,row] of rows.entries()){
+   const range=roundRowRange(row,round,180,19);
+   if(!range){unfit.push(i);continue;}
+   start=Math.max(start,range.min-row.top);
+   end=Math.max(end,180-range.max-(total-row.top));
+  }
+  expect(roundListInsets(rows,total,180,round,19)).toEqual({start,end,unfit});
+ }
+});

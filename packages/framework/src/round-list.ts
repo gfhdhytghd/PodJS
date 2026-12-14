@@ -62,8 +62,17 @@ export function roundRowInteractionBounds(row:Pick<RoundListRow,'height'|'intera
  * An oversized row is reported and never resized. Indexed bodies stay lazy. */
 export function roundListInsets(rows:{length:number;at(index:number):RoundListRow|undefined},total:number,viewportHeight:number,round:RoundListOptions,padding=0):RoundListInsets {
   let start=0,end=0;const unfit:number[]=[];
+  // Without explicit bounds only height varies within this snapshot. In a
+  // long feed the same few card heights recur, including oversized rows.
+  const ranges=new Map<number,ReturnType<typeof roundRowRange>|null>();
   for(let i=0;i<rows.length;i++){
-    const row=rows.at(i)!,range=roundRowRange(row,round,viewportHeight,padding);
+    const row=rows.at(i)!;
+    const implicit=!row.visibleBounds&&!row.bounds;
+    let range=implicit?ranges.get(row.height):undefined;
+    if(range===undefined){
+      range=roundRowRange(row,round,viewportHeight,padding);
+      if(implicit&&ranges.size<32)ranges.set(row.height,range??null);
+    }
     if(!range){unfit.push(i);continue;}
     start=Math.max(start,range.min-row.top);
     end=Math.max(end,viewportHeight-range.max-(total-row.top));

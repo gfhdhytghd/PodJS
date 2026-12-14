@@ -16,3 +16,15 @@ test('host rejection falls back exactly and closes the native slot',()=>{
  try{expect(parseXmlDocument('<r>x</r>').children[0].text).toBe('x');expect(closed).toBe(1);const iterator=parseXmlDocumentSteps('<r>x</r>');iterator.next();iterator.return(undefined as any);expect(closed).toBe(2);}finally{(globalThis as any).pod=old;}
 });
 test('HTML text prefix capability reports unsupported hosts without changing fallback policy',()=>{expect(htmlTextPreview('<p>x</p>',60)).toBeNull();expect(()=>htmlTextPreview('x',-1)).toThrow();});
+
+test('flat native XML rows preserve one-piece, empty and interleaved split text',()=>{
+ const old=Object.getOwnPropertyDescriptor(globalThis,'pod');let batch=0,closed=0;
+ Reflect.set(globalThis,'pod',{xmlBegin:()=>2,xmlAppend:()=>true,xmlCancel:()=>closed++,
+  xmlNext:()=>batch++===0?[1,[[0,0,'#root',[],'a',false],[1,0,'r',['k','v'],'a',false],[2,1,'first',[],'ab',true]]]:
+   [2,[[3,1,'empty',[],'',true],[1,0,'',[],'b',true],[0,0,'',[],'b',true]]]});
+ try{
+  const doc=parseXmlDocument('<r k="v"><first>ab</first><empty/></r>');
+  expect(doc).toMatchObject({text:'ab',children:[{name:'r',text:'ab',attrs:{k:'v'},children:[{name:'first',text:'ab'},{name:'empty',text:''}]}]});
+  expect(closed).toBe(1);
+ }finally{if(old)Object.defineProperty(globalThis,'pod',old);else Reflect.deleteProperty(globalThis,'pod');}
+});

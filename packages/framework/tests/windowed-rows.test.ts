@@ -61,3 +61,54 @@ test("sub-row movement reuses the indexed bounds without reading the document ag
  expect(select(rows, 4040, 4240).at(-1)?.top).toBe(4240);
  expect(select(rows, 4000, 4200)[0]?.top).toBe(3960);
 });
+
+test("one-row scrolls probe only neighboring boundaries and reuse overlapping immutable entries", () => {
+  let reads = 0;
+  const source = {length:32768, at(index:number) {
+    reads++;
+    if (index < 0 || index >= this.length) throw Error("out of bounds");
+    return {key:index, top:index*20, height:20, retain:true};
+  }};
+  const select = createWindowRows<ReturnType<typeof source.at>>(4);
+  const first = select(source, 20001, 20399);
+  reads = 0;
+  const second = select(source, 20021, 20419);
+  expect(second.map(row=>row.key)).toEqual(Array.from({length:21},(_,i)=>1000+i));
+  expect(reads).toBeLessThanOrEqual(5);
+  expect(second[12]).toBe(first[12]);
+  reads = 0;
+  expect(select(source, 20001, 20399)).toBe(second);
+  expect(reads).toBeLessThanOrEqual(5);
+  reads = 0;
+  expect(select(source, 600001, 600399).some(row=>row.key===30000)).toBe(true);
+  expect(reads).toBeLessThan(60);
+});
+
+test("variable rows match a full scan across exact edges, minimums, jumps and replacements", () => {
+  let seed = 971;
+  const random = () => (seed = (Math.imul(seed,1664525)+1013904223)>>>0);
+  const build = () => {
+    let top = -10;
+    return Array.from({length:317}, (_,key)=>{
+      const row={key,top:top+=random()%4,height:(random()%24)/2};
+      top+=row.height;
+      return row;
+    });
+  };
+  for (const minimum of [0,3,40,500]) {
+    let rows = build();
+    const select = createWindowRows<typeof rows[number]>(0,minimum);
+    for(let i=0;i<450;i++){
+      if(i%97===0) rows=build();
+      const pivot=rows[i%rows.length]!;
+      const lower=i%5===0?(random()%3200)-100:pivot.top+(i%3===0?pivot.height:0);
+      const upper=lower+(i%4===0?0:77);
+      let start=rows.findIndex(row=>row.top+row.height>=lower);
+      if(start<0) start=rows.length;
+      const after=rows.findIndex(row=>row.top>upper);
+      const end=Math.min(rows.length,Math.max(start+minimum,after===-1?rows.length:after));
+      start=Math.max(0,Math.min(start,end-minimum));
+      expect(select(rows,lower,upper)).toEqual(rows.slice(start,end));
+    }
+  }
+});

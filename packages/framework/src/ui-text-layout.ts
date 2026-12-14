@@ -1,21 +1,49 @@
 import type {LayoutOptions} from "./text-wrap.ts";
 import {lazyRegExpTest} from "./regexp.ts";
+import {textParagraphs} from "./text-paragraphs.ts";
 const forbiddenStart=lazyRegExpTest("^[\\p{Mark}\\u200d\\ufe0f，。！？：；、）》】」』”’…％%.,!?;:)/\\]}]","u");
 const forbiddenEnd=/^[（《【「『“‘(\[{]$/u;
 const word=/^[A-Za-z0-9]$/;
+const nextPoint=(text:string,at:number)=>at+(text.codePointAt(at)!>0xffff?2:1);
+function previousPoint(text:string,at:number){
+ const last=text.charCodeAt(at-1);
+ return last>=0xdc00&&last<=0xdfff&&text.codePointAt(at-2)!>0xffff?at-2:at-1;
+}
 /** Android-style UI wrapping: keep closing punctuation off the next line and Latin words together. */
 export function watchUiLines(text:string,options:LayoutOptions):string[]{
  const lines:string[]=[];
- for(const paragraph of text.replace(/\r\n?/g,"\n").split("\n")){
-  const chars=Array.from(paragraph);if(!chars.length){lines.push("");continue;}
-  for(let start=0;start<chars.length;){let end=start;
-   while(end<chars.length&&(end===start||options.measure(chars.slice(start,end+1).join(""))<=options.width))end++;
-   if(end<chars.length){
-    while(end>start+1&&(forbiddenStart(chars[end])||forbiddenEnd.test(chars[end-1])))end--;
-    if(word.test(chars[end-1])&&word.test(chars[end])){let boundary=end-1;while(boundary>start&&word.test(chars[boundary-1]))boundary--;if(boundary>start)end=boundary;}
+ const max=options.maxLines;
+ const limit=max&&max>0?Math.trunc(max):Infinity;
+ if(!limit)return lines;
+ for(const paragraph of textParagraphs(text)){
+  if(!paragraph.length){
+   lines.push("");
+   if(lines.length>=limit)return lines;
+   continue;
+  }
+  for(let start=0;start<paragraph.length;){
+   // Measure the exact same candidates by UTF-16 range, including an
+   // over-wide first point. Only ASCII can be part of a word here.
+   const firstEnd=nextPoint(paragraph,start);
+   let end=firstEnd;
+   while(end<paragraph.length){
+    const next=nextPoint(paragraph,end);
+    if(!(options.measure(paragraph.slice(start,next))<=options.width))break;
+    end=next;
    }
-   lines.push(chars.slice(start,end).join("").trimEnd());start=end;while(start<chars.length&&/[ \t]/.test(chars[start]))start++;
+   if(end<paragraph.length){
+    while(end>firstEnd&&(forbiddenStart(paragraph.slice(end,nextPoint(paragraph,end)))||forbiddenEnd.test(paragraph[end-1]!)))end=previousPoint(paragraph,end);
+    if(word.test(paragraph[end-1]!)&&word.test(paragraph[end]!)){
+     let boundary=end-1;
+     while(boundary>start&&word.test(paragraph[boundary-1]!))boundary--;
+     if(boundary>start)end=boundary;
+    }
+   }
+   lines.push(paragraph.slice(start,end).trimEnd());
+   if(lines.length>=limit)return lines;
+   start=end;
+   while(start<paragraph.length&&(paragraph[start]===" "||paragraph[start]==="\t"))start++;
   }
  }
- return options.maxLines?lines.slice(0,options.maxLines):lines;
+ return max&&max<0?lines.slice(0,max):lines;
 }

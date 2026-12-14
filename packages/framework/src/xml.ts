@@ -8,8 +8,9 @@ type Host={xmlBegin?:()=>number|null;xmlAppend?:(id:number,part:string,last:bool
  * Native jobs bound upload/output pieces, retain at most 8MiB/65536 nodes and
  * release on completion/cancellation. Unsupported source uses the sliced SDK
  * fallback. No external entities, DTD resolution, URLs or network access. */
+const entities:Record<string,string>={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' '};
 export function decodeXmlEntities(value:string):string {
- const entities:Record<string,string>={amp:'&',lt:'<',gt:'>',quot:'"',apos:"'",nbsp:' '};
+ if(!value.includes('&'))return value;
  return value.replace(/&(#x?[\da-f]+|[a-z][\w]+);/gi,(_,key:string)=>{const low=key.toLowerCase();if(low[0]==='#'){const n=low[1]==='x'?parseInt(low.slice(2),16):parseInt(low.slice(1),10);return Number.isFinite(n)?String.fromCodePoint(Math.min(n,0x10ffff)):'';}return entities[low]??`&${key};`;});
 }
 const node=(name:string):XmlNode=>({name,attrs:{},text:'',children:[]});
@@ -19,7 +20,12 @@ export function* portableXmlSteps(source:string):Generator<void,XmlNode> {
   if(m[1]!==undefined)stack[stack.length-1].text+=m[1];
   else if(!m[3]){if(m[5]!==undefined)stack[stack.length-1].text+=m[5];}
   else if(m[2]==='/'){const n=stack.pop();if(!n||n.name!==m[3].toLowerCase())throw Error(`Malformed XML: unexpected closing tag ${m[3]}`);stack[stack.length-1].text+=n.text;}
-  else{const n=node(m[3].toLowerCase());(m[4]??'').replace(/([\w:.-]+)\s*=\s*(?:"([\s\S]*?)"|'([\s\S]*?)')/g,(_,k,a,b)=>(n.attrs[k.toLowerCase()]=decodeXmlEntities(a??b),''));stack[stack.length-1].children.push(n);if(!/\/\s*$/.test(m[4]??''))stack.push(n);}
+  else{
+   const n=node(m[3].toLowerCase());
+   if(m[4]?.includes('='))m[4].replace(/([\w:.-]+)\s*=\s*(?:"([\s\S]*?)"|'([\s\S]*?)')/g,(_,k,a,b)=>(n.attrs[k.toLowerCase()]=decodeXmlEntities(a??b),''));
+   stack[stack.length-1].children.push(n);
+   if(!m[4]||!/\/\s*$/.test(m[4]))stack.push(n);
+  }
   yield;
  }
  if(stack.length!==1||root.children.length!==1)throw Error('Malformed XML: expected one root element');return root;
@@ -35,7 +41,15 @@ export function* parseXmlDocumentSteps(source:string):Generator<void,XmlNode> {
   }
   if(!fallback)for(;;){const result=traceServiceWork('xml.nativeStep',()=>host.xmlNext!(id));if(!result){fallback=true;break;}if(result[0]===3)throw Error(result[2]);
    for(const [index,parent,name,attrs,text,last]of result[1]){if(name){const n=node(name);for(let i=0;i<attrs.length;i+=2)n.attrs[attrs[i]]=attrs[i+1];nodes[index]=n;if(index>0)nodes[parent].children.push(n);}
-    const chunks=parts.get(index)??[];chunks.push(text);if(last){nodes[index].text=chunks.join('');parts.delete(index);}else parts.set(index,chunks);
+    // Most elements arrive in one row. Only multi-row text needs an accumulator.
+    const chunks=parts.get(index);
+    if(!chunks){
+     if(last)nodes[index].text=text;
+     else parts.set(index,[text]);
+    }else{
+     chunks.push(text);
+     if(last){nodes[index].text=chunks.join('');parts.delete(index);}
+    }
    }yield;if(result[0]===2)return nodes[0];
   }
  }finally{host.xmlCancel(id);}

@@ -163,7 +163,9 @@ test('HTML fragments use default valid host timers and cancellation releases nat
 
 test('cumulative prefixes are immutable, retain prior row identities and stop on cancellation',async()=>{
  const prefixes:any[]=[],final:any[]=[];
- const task=prepareTextLayout(fixture(200),{...callbacks(value=>final.push(value)),progress:{rows:64,publish:value=>prefixes.push(value)}});
+ // Isolate the 64-row cap from host clock ticks. The time cap has its
+ // own explicit-budget test above and can end a slice after any row.
+ const task=prepareTextLayout(fixture(200),{...callbacks(value=>final.push(value)),progress:{rows:64,publish:value=>prefixes.push(value)}},{clock:()=>0});
  while(emitted.length)await nextTurn();await task.done;
  expect(prefixes.map(p=>p.entries.length)).toEqual([64,128,192]);expect(final).toHaveLength(1);
  expect(prefixes[0].entries).toHaveLength(64);expect(prefixes[0].indices.size).toBe(64);
@@ -185,4 +187,19 @@ test('opted-in compatible rows recycle owners while required keys and document s
  const next=live([a,b,header],{});expect(next[0]).not.toBe(reversed[0]);expect(allocations).toBe(6);
  const select=createWindowRows<any>(0,8),rows=Array.from({length:20},(_,i)=>({top:i*10,height:10,key:i}));
  expect(select(rows,-5,15).length).toBe(8);const tail=select(rows,190,210);expect(tail.length).toBe(8);expect(tail.at(-1).key).toBe(19);
+});
+
+test('front insertion preserves later owners and never recycles null groups',()=>{
+ type Entry={key:number;group:number|null;title:string};
+ const live=createLiveWindowRows<Entry,()=>Entry>(read=>read,Object.is,row=>row.group);
+ const scope={},fixed={key:0,group:null,title:'fixed'},a={key:1,group:0,title:'a'},b={...a,key:2,title:'b'};
+ const first=live([fixed,a,b],scope);
+ const replacement={...b,title:'B'},c={...a,key:3,title:'c'};
+ const second=live([c,replacement,{...fixed,key:4}],scope);
+ expect(second[0]).toBe(first[1]);expect(second[1]).toBe(first[2]);
+ expect(second[2]).not.toBe(first[0]);expect(second[0]!()).toBe(c);
+ expect(second[1]!()).toBe(replacement);
+ expect(live([c,replacement,{...fixed,key:4}],scope)).toBe(second);
+ expect(live([],scope)).toEqual([]);
+ expect(live([a],scope)[0]).not.toBe(first[1]);
 });
