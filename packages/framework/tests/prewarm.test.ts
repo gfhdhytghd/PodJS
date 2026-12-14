@@ -84,7 +84,7 @@ test('promotion and exit never release unallocated standby ids',async()=>{
 test('a capable hidden foreground binds, transforms and plays in a single command',async()=>{
  const m=new Model(),value=m.value.bind(m);
  m.value=(id,prewarm)=>({...value(id,prewarm),sourceGeneration:105,loop:false,canPresentInitial:true});
- const calls:any[]=[];
+ const calls:unknown[]=[];
  m.port.presentInitial=async(id,bounds,initial)=>{
   calls.push({id,bounds,initial});
   return {...value(id),sourceGeneration:105,loop:initial.loop};
@@ -137,7 +137,7 @@ for(const acknowledged of [false,true])test(`reuse initial transform only on con
 test('each matrix field and intervening explicit updates invalidate initial placement',async()=>{
  const transform={scaleMode:'standard' as const,rotationDeg:0,scaleRotationDeg:0,panX:0,panY:0};
  for(const delta of [{panX:1},{panY:2},{scaleMode:'expanded' as const},{rotationDeg:90},{scaleRotationDeg:90}]){
-  const m=new Model(),value=m.value.bind(m),writes:any[]=[];
+  const m=new Model(),value=m.value.bind(m),writes:Parameters<VideoSessionPort['setTransform']>[1][]=[];
   m.value=(id,prewarm)=>({...value(id,prewarm),loop:false,transformApplied:true});
   m.port.setTransform=async(id,t)=>{writes.push(t);return m.value(id);};
   const pool=new VideoSessionPool(m.port),first=pool.prepare(source(1),{...options(1),transform});
