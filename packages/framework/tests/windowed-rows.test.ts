@@ -146,3 +146,32 @@ test("buffered windows cover every normal row and only reuse contiguous old rows
   expect(previous.length).toBeGreaterThan(0);
  }
 });
+
+test("an opt-in minimum can stay in place until the overscan actually needs another row",()=>{
+ const rows=fixture();
+ const select=createWindowRows<typeof rows[number]>(0,15,2,true);
+ const first=select(rows,-20,160);
+ for(const y of [0,12,23,77,100,139,132,63,31,1,139])expect(select(rows,y-20,y+160)).toBe(first);
+ const moved=select(rows,120,300);
+ expect(moved[0]).toBe(rows[1]);
+ expect(moved.at(-1)).toBe(rows[15]);
+ expect(select(rows,110,290)).toBe(moved);
+ // Returning the padded top forces the hidden first row back into the range.
+ expect(select(rows,20,200)[0]).toBe(rows[0]);
+ // An unrelated layout starts from its own ordinary minimum.
+ const next=rows.map(row=>({...row}));
+ expect(select(next,200,242)[0]).toBe(next[9]);
+});
+test("floating minimum covers actual overscan at both ties, jumps, and direction changes",()=>{
+ const rows=Array.from({length:171},(_,key)=>({key,top:Math.floor(key/3)*50+[0,18,31][key%3]!,height:[18,13,19][key%3]!}));
+ for(const minimum of [0,3,10,18,35,300])for(const slack of [0,2]){
+  const select=createWindowRows<typeof rows[number]>(0,minimum,slack,true);
+  for(let i=0;i<900;i++){
+   const top=(i%322<161?i%322:322-i%322)*18-95+(i%121===55?1598:0),bottom=top+75+(i*13)%201;
+   const window=select(rows,top,bottom),required=rows.filter(r=>r.top+r.height>=top&&r.top<=bottom);
+   if(window.length<Math.min(minimum,rows.length)||window.length>Math.max(required.length,minimum)+slack||
+     required.some(row=>!window.includes(row))||window.some((row,n)=>row.key!==window[0]!.key+n))
+     throw Error('missing row or unbounded window at '+i);
+  }
+ }
+});

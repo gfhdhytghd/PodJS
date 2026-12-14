@@ -38,7 +38,7 @@ function boundary<T extends WindowRow>(rows:readonly T[]|WindowRowList<T>,point:
  * recycleBufferRows lets a shrinking window keep contiguous mounted rows
  * for the next recycle. It never fetches unseen rows or crosses a revision.
  */
-export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0,recycleBufferRows=0) {
+export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0,recycleBufferRows=0,reuseMinimum=false) {
  const limit=Number.isFinite(extraRows)?Math.max(0,Math.floor(extraRows)):0;
  const minimum=Number.isSafeInteger(minRows)?Math.max(0,minRows):0;
  const buffer=Number.isSafeInteger(recycleBufferRows)?Math.max(0,recycleBufferRows):0;
@@ -55,6 +55,16 @@ export function createWindowRows<T extends WindowRow>(extraRows=0,minRows=0,recy
   endCut=boundary(rows,upper,false,same?endCut:undefined);
   let nextEnd=Math.min(rows.length,Math.max(endCut.index,startCut.index+minimum));
   let nextFirst=Math.max(0,Math.min(startCut.index,nextEnd-minimum));
+  if(reuseMinimum&&minimum&&same&&nextEnd-nextFirst===minimum&&endCut.index-startCut.index<minimum){
+   // The minimum adds rows beyond overscan. Only shift this padding when
+   // needed to cover an edge, especially after a small direction reversal.
+   // New layouts and jumps still use the normal leading-edge alignment.
+   const earliest=Math.max(0,endCut.index-minimum);
+   if(first<endCut.index&&end>startCut.index){
+    nextFirst=Math.min(nextFirst,Math.max(first,earliest));
+    nextEnd=nextFirst+minimum;
+   }
+  }
   if(buffer&&same&&nextFirst<nextEnd&&nextFirst<end&&nextEnd>first){
    // The two overscan edges often cross a row on different frames. Keep
    // its owner alive so the entering row can reuse it on the next tick.
