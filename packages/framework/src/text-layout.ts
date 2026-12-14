@@ -32,7 +32,9 @@ export interface TextLayoutSliceOptions {
  */
 export function prepareTextLayout<Row,Layout,Entry,Key>(steps:Iterator<Row,Layout>,
  callbacks:{key:(row:Row)=>Key;entry:(row:Row)=>Entry;publish:(snapshot:TextLayoutSnapshot<Layout,Entry,Key>)=>void;
-  preview?:{rows:number;publish:(snapshot:Pick<TextLayoutSnapshot<Layout,Entry,Key>,"entries"|"indices">)=>void};
+  /** Set ready only when the first rows are already shaped. Consume at most
+   * 16 of them in one microtask, then use normal host slices for the rest. */
+  preview?:{rows:number;ready?:boolean;publish:(snapshot:Pick<TextLayoutSnapshot<Layout,Entry,Key>,"entries"|"indices">)=>void};
   /** Optional immutable cumulative prefixes; final geometry still publishes once. */
   progress?:{rows:number;publish:(snapshot:Pick<TextLayoutSnapshot<Layout,Entry,Key>,"entries"|"indices">)=>void}},
  options:TextLayoutSliceOptions={}) {
@@ -51,10 +53,17 @@ export function prepareTextLayout<Row,Layout,Entry,Key>(steps:Iterator<Row,Layou
  const close=()=>{if(!closed){closed=true;steps.return?.();}};
  const done=(async()=>{
   try{
-   // Leave even an already-resolved paragraph service's completion turn.
    while(!cancelled){
-    pending=yieldTurn();try{await pending.result;}catch(error){if(cancelled)return;throw error;}finally{pending=undefined;}
+    const primed=stats.turns===0&&preview?.ready===true;
+    if(primed)await Promise.resolve();
+    else{
+     pending=yieldTurn();try{await pending.result;}catch(error){if(cancelled)return;throw error;}finally{pending=undefined;}
+    }
     if(cancelled)return;
+    // One small, already shaped preview can avoid a timer/JSON roundtrip.
+    // Explicit caller budgets still take precedence when they are smaller.
+    const sliceLimit=primed?Math.min(16,preview.rows,limit):limit;
+    const sliceBudget=primed?Math.min(4,options.budgetMs??4):budget;
     const began=clock();let count=0,finished:IteratorResult<Row,Layout>|undefined;
     const collect=()=>{while(!cancelled){
      const next=steps.next();
@@ -62,7 +71,7 @@ export function prepareTextLayout<Row,Layout,Entry,Key>(steps:Iterator<Row,Layou
      const key=callbacks.key(next.value);
      if(indices.has(key))throw new Error('Duplicate text layout row key');
      indices.set(key,entries.length);entries.push(callbacks.entry(next.value));count++;stats.rows++;
-     if(count>=limit||clock()-began>=budget)break;
+     if(count>=sliceLimit||clock()-began>=sliceBudget)break;
     }};
     if(options.traceLabel)traceServiceWork(options.traceLabel,collect);else collect();
     const elapsed=clock()-began;stats.turns++;stats.maxMs=Math.max(stats.maxMs,elapsed);options.onSlice?.(elapsed,count);

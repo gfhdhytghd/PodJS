@@ -146,6 +146,36 @@ test('cancel after the first prefix closes work and suppresses all later publica
  expect(prefixes).toBe(1);expect(final).toBe(0);
 });
 
+test('an already-shaped preview can use one bounded microtask and still yields the remaining rows',async()=>{
+ const snapshots:any[]=[],previews:any[]=[];
+ const task=prepareTextLayout(fixture(70),{...callbacks(value=>snapshots.push(value)),
+  preview:{rows:16,ready:true,publish:value=>previews.push(value)}},{clock:()=>0});
+ expect(task.stats.rows).toBe(0);
+ await settle();
+ expect(task.stats.rows).toBe(16);
+ expect(previews).toHaveLength(1);
+ expect(previews[0].entries).toEqual([...fixture(16)]);
+ expect(snapshots).toHaveLength(0);
+ while(emitted.length)await nextTurn();
+ await task.done;
+ expect(previews[0].indices.size).toBe(16);
+ expect(snapshots[0].entries).toEqual([...fixture(70)]);
+ expect(snapshots[0].indices.get(68)).toBe(68);
+});
+test('a cancelled or slow primed preview cannot drain the document in microtasks',async()=>{
+ for(const early of [true,false]){
+  let clock=0,published=0;
+  const task=prepareTextLayout(fixture(70),{...callbacks(()=>published++),entry:row=>{clock+=2;return row;},
+   preview:{rows:16,ready:true,publish:()=>published++}},{clock:()=>clock});
+  if(early)task.cancel();
+  await settle();
+  expect(task.stats.rows).toBe(early?0:2);
+  if(!early){task.cancel();emitted.length=0;}
+  await task.done;
+  expect(published).toBe(0);
+ }
+});
+
 test('HTML fragments use default valid host timers and cancellation releases native jobs',async()=>{
  const {requestHtmlFragment}=await import('../src/html-slices.ts');
  const pod=(globalThis as any).pod;let releases=0,published:any;
