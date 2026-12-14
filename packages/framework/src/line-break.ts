@@ -16,7 +16,7 @@ const WORD = lazyRegExpTest("[\\p{L}\\p{N}\\p{M}'’\\-_.@#&=+~*$^|\\\\]",'u');
 
 function* graphemeClusters(value: string): Generator<string> {
   // Without joiners or extenders every code point is already a cluster.
-  if (!/[\u200d\ufe0f\u0300-\u036f]/u.test(value)) {
+  if (!/(?:\u200d|\ufe0f|[\u0300-\u036f])/u.test(value)) {
     yield* value;
     return;
   }
@@ -93,7 +93,7 @@ function* lineUnits(paragraph: string): Generator<string> {
 
 /** Splits one paragraph into unbreakable units; whitespace is kept as its own unit. */
 export function breakUnits(paragraph: string): string[] {
-  if (paragraph.length < 16 || /[\uD800-\uDFFF\u200D\uFE0F\u0300-\u036F]/.test(paragraph)) {
+  if (paragraph.length < 16 || /(?:[\ud800-\udfff]|\u200d|\ufe0f|[\u0300-\u036f])/.test(paragraph)) {
     return Array.from(lineUnits(paragraph));
   }
   // Every cluster is one UTF-16 unit. Both punctuation rules can be
