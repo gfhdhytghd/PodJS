@@ -1,8 +1,27 @@
 import {atlasLineBreaks} from '../src/progressive-pages.ts';
 import {layoutText} from '../src/text-wrap.ts';
 import {expect,test} from 'bun:test';
-import {watchUiLines, measuredLines, tryAtlasLines} from '../src/text-lines.ts';
+import {watchUiLines, measuredLines, tryAtlasLines, tryAtlasRun} from '../src/text-lines.ts';
 import {breakUnits,breakUnitEnds,layoutUiText} from '../src/line-break.ts';
+
+test('inline atlas rows validate UTF-16 boundaries, occupied lines and the optional host',()=>{
+ const globals=globalThis as {pod?:unknown},previous=globals.pod;
+ const args=['甲😀',18,22,14] as const;
+ try{
+  globals.pod={};
+  expect(tryAtlasRun(...args)).toBeUndefined();
+  globals.pod={measureAtlasRun:(...params:unknown[])=>{
+   expect(params).toEqual(['甲😀',22,18,14]);return [0,0,1,10,3,12];
+  }};
+  expect(tryAtlasRun(...args)).toEqual([0,0,1,10,3,12]);
+  for(const value of [[],{},null,[2,1,3,2],[3],[3,NaN],[3,-1],[0,2,3,2],[0,0,0,0,3,1],[3,1,3,1],[1,2],[1.5,2,3,1],[4,1]]){
+   globals.pod={measureAtlasRun:()=>value};
+   expect(tryAtlasRun(...args)).toBeUndefined();
+  }
+  globals.pod={measureAtlasRun:()=>{throw Error('optional provider');}};
+  expect(tryAtlasRun(...args)).toBeUndefined();
+ }finally{globals.pod=previous;}
+});
 
 test('line units preserve CJK punctuation, surrogate pairs and joined clusters',()=>{
  for(const [source,units] of [

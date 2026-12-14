@@ -179,6 +179,14 @@ mod tests {
                 "pod.measureAtlasTextBatch(['A'.repeat(4097)], 0) == null && pod.measureAtlasTextBatch(['A'], 256) == null"
             ).unwrap();
             assert!(rejected);
+            let inline: bool = ctx.eval(r#"
+                JSON.stringify(pod.measureAtlasRun("AAA",0,14,9))==="[0,0,2,14,3,7]" &&
+                pod.measureAtlasRun("A",256,14,0)==null &&
+                pod.measureAtlasRun("A".repeat(513),0,14,0)==null &&
+                pod.measureAtlasRun("A",0,Infinity,0)==null &&
+                pod.measureAtlasRun("A",0,14,-1)==null
+            "#).unwrap();
+            assert!(inline);
             let breaks: bool = ctx.eval(r#"
                 JSON.stringify(pod.measureAtlasBreaks("A\nA A A",0,1,0,[7,29,50],1))==="[2,4,7]" &&
                 JSON.stringify(pod.measureAtlasBreaks("A A A",0,1,0,[30],0))==="[3,5]" &&

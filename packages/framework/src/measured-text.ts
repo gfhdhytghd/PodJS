@@ -22,6 +22,29 @@ export function tryAtlasLines(text:string,width:number,slot:number,limit:number,
   }
 }
 
+/** Whole-prefix inline shaping with ui.measureText. Pairs are UTF-16 end
+ * and width, with an optional initial [0,0] to move past an occupied line. */
+export function tryAtlasRun(text:string,width:number,slot:number,left:number):number[]|undefined {
+  const host=(globalThis as {pod?:{measureAtlasRun?:(text:string,slot:number,width:number,left:number)=>unknown}}).pod;
+  if(typeof host?.measureAtlasRun!=='function'||!text||text.length>512||/[\r\n]/.test(text)||
+    !Number.isInteger(slot)||slot<0||slot>255||!(width>=1&&width<=1024&&left>=0&&left<=1024))return;
+  try{
+    const pairs=host.measureAtlasRun(text,slot,width,left);
+    if(!Array.isArray(pairs)||pairs.length<2||pairs.length>256||pairs.length%2)return;
+    let start=0;
+    for(let i=0;i<pairs.length;i+=2){
+      const end=pairs[i],size=pairs[i+1];
+      if(!Number.isInteger(end)||end>text.length||!Number.isFinite(size)||size<0)return;
+      if(end===0&&i===0&&left>0&&size===0)continue;
+      if(end<=start)return;
+      const code=text.charCodeAt(end);
+      if(code>=0xdc00&&code<=0xdfff&&text.charCodeAt(end-1)>=0xd800&&text.charCodeAt(end-1)<=0xdbff)return;
+      start=end;
+    }
+    if(start===text.length)return pairs;
+  }catch{return;}
+}
+
 /** Truncate only after wrapping with the same font provider used to paint. */
 export function measuredLines(text:string,width:number,measure:TextMeasurer,maxLines=Infinity,firstIndent=0):string[] {
   const limit = Math.max(1, Math.trunc(maxLines)) + 1;

@@ -217,11 +217,73 @@ fn line_ends(
     (!result.is_empty()).then_some(result)
 }
 
+/// A single-color inline run. Return UTF-16 end offsets paired with
+/// measured widths. A leading (0, 0) moves the first character to the
+/// next line. Prefix measurement preserves shaping and fractional widths.
+fn inline_run(
+    text: &str,
+    width: f64,
+    mut left: f64,
+    measure: impl Fn(&str) -> f64,
+) -> Option<Vec<f64>> {
+    if text.is_empty() || text.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut units = 0usize;
+    let mut previous = 0.;
+    for (index, c) in text.char_indices() {
+        let end = index + c.len_utf8();
+        let mut measured = measure(&text[start..end]);
+        // Match the guest's addition order around fractional wrap thresholds.
+        let x = left + previous;
+        if x > 0. && x + (measured - previous) > width {
+            if rows.len() >= 254 {
+                return None;
+            }
+            rows.extend([units as f64, previous]);
+            if index != start {
+                measured = measure(&text[index..end]);
+            }
+            left = 0.;
+            start = index;
+        }
+        previous = measured;
+        units += c.len_utf16();
+    }
+    rows.extend([units as f64, previous]);
+    Some(rows)
+}
+
 pub(super) fn mount<'js>(
     ctx: Ctx<'js>,
     pod: &Object<'js>,
     surface: UiSurface,
 ) -> rquickjs::Result<()> {
+    let inline_surface = surface.clone();
+    pod.set(
+        "measureAtlasRun",
+        Function::new(
+            ctx.clone(),
+            move |text: JsString, slot: i32, width: f64, left: f64| {
+                if !(0..=255).contains(&slot)
+                    || !(1.0..=1024.0).contains(&width)
+                    || !(0.0..=1024.0).contains(&left)
+                    || utf16_length(&text)? > 512
+                {
+                    return None;
+                }
+                let text = text.to_string().ok()?;
+                inline_surface.ensure_font(slot as u8);
+                inline_surface.with_ui(|ui| {
+                    inline_run(&text, width, left, |s| {
+                        ui.measure_text(s, slot as u8) as f64
+                    })
+                })
+            },
+        )?,
+    )?;
     let page_surface = surface.clone();
     pod.set(
         "measureAtlasBreaks",
@@ -298,6 +360,20 @@ pub(super) fn mount<'js>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inline_run_preserves_kerning_surrogates_and_an_occupied_first_line() {
+        let measure =
+            |s: &str| 10. * s.chars().count() as f64 - if s.starts_with("AV") { 2. } else { 0. };
+        assert_eq!(
+            inline_run("AV😀B", 19., 13., measure).unwrap(),
+            [0., 0., 2., 18., 4., 10., 5., 10.]
+        );
+        assert_eq!(inline_run(" a", 20., 0., measure).unwrap(), [2., 20.]);
+        assert_eq!(inline_run("甲", 1., 0., measure).unwrap(), [1., 10.]);
+        assert!(inline_run("a\nb", 20., 0., measure).is_none());
+        assert!(inline_run(&"a".repeat(129), 1., 0., measure).is_none());
+    }
     fn width(s: &str) -> f64 {
         s.chars().count() as f64
     }
