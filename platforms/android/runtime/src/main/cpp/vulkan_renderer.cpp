@@ -1504,19 +1504,23 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   std::vector<PendingTextureUpload> pendingUploads;
   if (!prepareImageUploads(runtime, decodedFrame.images, &pendingUploads))
     return false;
+  VkImage previousImage = VK_NULL_HANDLE;
   for (const auto &primitive : decodedFrame.primitives) {
-    if (!textureForPrimitive(primitive)) {
+    TextureResource* texture = textureForPrimitive(primitive);
+    if (!texture) {
       return gpuFailureOnce(
           "primitive texture missing for type " +
           std::to_string(static_cast<unsigned>(primitive.type)) + " slot " +
           std::to_string(primitive.textureSlot) + " key " +
           std::to_string(primitive.textureKey));
     }
+    if (texture->image != previousImage) {
+      frame().textures.insert(texture->image);
+      previousImage = texture->image;
+    }
   }
 
   frame().images = decodedFrame.images;
-  for (const auto &primitive : decodedFrame.primitives)
-    frame().textures.insert(textureForPrimitive(primitive)->image);
   for (const auto &upload : pendingUploads) {
     frame().textures.insert(textureCache_.at(upload.key).image);
     frame().uploadKeys.push_back(upload.key);
@@ -1570,6 +1574,11 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
   viewport.maxDepth = 1.0f;
   vkCmdSetViewport(command, 0, 1, &viewport);
 
+  // ui.vert already emits a quad bounded by primitive.clip. Scissoring the
+  // same integer bounds a second time for each glyph adds driver state churn.
+  const VkRect2D scissor{{0, 0}, {rasterWidth_, rasterHeight_}};
+  vkCmdSetScissor(command, 0, 1, &scissor);
+  VkDescriptorSet bound = VK_NULL_HANDLE;
   for (size_t i = firstVisible; i < decodedFrame.primitives.size(); ++i) {
     const auto& primitive = decodedFrame.primitives[i];
     const int32_t x0 = std::clamp(primitive.clip.x0, 0,
@@ -1581,16 +1590,17 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
     const int32_t y1 = std::clamp(primitive.clip.y1, 0,
                                   static_cast<int32_t>(rasterHeight_));
     if (x1 <= x0 || y1 <= y0) continue;
-    VkRect2D scissor{{x0, y0},
-                     {static_cast<uint32_t>(x1 - x0),
-                      static_cast<uint32_t>(y1 - y0)}};
-    vkCmdSetScissor(command, 0, 1, &scissor);
-
     TextureResource* texture = textureForPrimitive(primitive);
     texture->lastUsedFrame = frameSerial_;
-    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                            pipelineLayout_, 0, 1,
-                            &texture->descriptors[slotIndex], 0, nullptr);
+    if (bound != texture->descriptors[slotIndex]) {
+      bound = texture->descriptors[slotIndex];
+      vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                              pipelineLayout_, 0, 1, &bound, 0, nullptr);
+      ++lastSubmitPerf_.descriptorBinds;
+    }
+    ++lastSubmitPerf_.primitiveCount;
+    lastSubmitPerf_.atlasGlyphs += primitive.glyphSize != 0;
+    lastSubmitPerf_.transformedGlyphs += primitive.glyphSize != 0 && primitive.subpixelCoverage;
     const podjs_gpu::PrimitivePush push = podjs_gpu::makePrimitivePush(
         primitive, rasterWidth_, rasterHeight_, texture->linear);
     vkCmdPushConstants(command, pipelineLayout_,
@@ -1598,6 +1608,7 @@ bool VulkanRenderer::submitDrawList(GpuResourceSource runtime,
                            VK_SHADER_STAGE_FRAGMENT_BIT,
                        0, sizeof(push), &push);
     vkCmdDraw(command, 6, 1, 0, 0);
+    ++lastSubmitPerf_.drawCount;
   }
   vkCmdEndRenderPass(command);
   if (!appendSwapchainBlit(command, imageIndex)) return false;

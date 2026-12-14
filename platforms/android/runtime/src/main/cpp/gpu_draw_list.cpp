@@ -383,14 +383,24 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
   };
   std::vector<ClipState> stack;
   std::vector<GpuRoundedClip> rounded;
+  // A text run often emits hundreds of primitives under the same rounded
+  // ancestors. Share their immutable clip span, preserving the decoder's
+  // original per-frame limit even when the backing table is smaller.
+  size_t flattened = 0;
+  uint32_t clipOffset = 0;
+  bool clipsChanged = false;
   auto appendPrimitive = [&](GpuPrimitive &&primitive) {
-    if (rounded.size() > kMaxFlattenedRoundedClips - out->roundedClips.size())
+    if (rounded.size() > kMaxFlattenedRoundedClips - flattened)
       return false;
-    primitive.roundedClipOffset =
-        static_cast<uint32_t>(out->roundedClips.size());
+    flattened += rounded.size();
+    if (clipsChanged) {
+      clipOffset = static_cast<uint32_t>(out->roundedClips.size());
+      out->roundedClips.insert(out->roundedClips.end(), rounded.begin(),
+                               rounded.end());
+      clipsChanged = false;
+    }
+    primitive.roundedClipOffset = clipOffset;
     primitive.roundedClipCount = static_cast<uint32_t>(rounded.size());
-    out->roundedClips.insert(out->roundedClips.end(), rounded.begin(),
-                             rounded.end());
     out->primitives.push_back(std::move(primitive));
     return true;
   };
@@ -651,6 +661,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
         return bad(out, error, "invalid ROUNDED_CLIP radius");
       const GpuClip original = bounds(w[i], w[i + 1], scale);
       stack.push_back({screen, rounded.size()});
+      clipsChanged = true;
       rounded.push_back(
           {static_cast<float>(original.x0), static_cast<float>(original.y0),
            static_cast<float>(original.x1), static_cast<float>(original.y1),
@@ -661,6 +672,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
       if (stack.empty())
         return bad(out, error, "unbalanced SCISSOR_POP");
       screen = stack.back().screen;
+      clipsChanged |= rounded.size() != stack.back().roundedCount;
       rounded.resize(stack.back().roundedCount);
       stack.pop_back();
     } else

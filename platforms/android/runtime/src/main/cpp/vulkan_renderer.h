@@ -55,6 +55,7 @@ class VulkanRenderer {
     double presentWaitMs{};
     uint64_t uploadBytes{};
     uint32_t uploadCount{};
+    uint32_t primitiveCount{}, drawCount{}, descriptorBinds{}, atlasGlyphs{}, transformedGlyphs{};
     uint32_t slotIndex{};
     uint32_t inFlightFrames{};
     bool waitedForSlot{};

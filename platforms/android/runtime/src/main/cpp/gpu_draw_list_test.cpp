@@ -246,6 +246,9 @@ int main() {
          frame.primitives[2].roundedClipCount == 2);
   assert(frame.primitives[3].roundedClipCount == 1);
   assert(frame.primitives[4].roundedClipCount == 0);
+  assert(frame.primitives[1].roundedClipOffset == frame.primitives[2].roundedClipOffset);
+  assert(frame.primitives[3].roundedClipOffset != frame.primitives[2].roundedClipOffset);
+  assert(frame.roundedClips.size() == 4);
   assert(frame.primitives[0].clip.x0 == 0 && frame.primitives[0].clip.y0 == 0 &&
          frame.primitives[0].clip.x1 == 30 &&
          frame.primitives[0].clip.y1 == 22);

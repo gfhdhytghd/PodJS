@@ -764,9 +764,10 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
     h->framePerf.addDraw(draw);
     if (trace) {
       __android_log_print(ANDROID_LOG_INFO, "PodFramePerf",
-          "render seq=%llu startMonoMs=%.3f endMonoMs=%.3f totalMs=%.3f uploadMs=%.3f recordMs=%.3f submitMs=%.3f presentMs=%.3f fenceMs=%.3f acquireMs=%.3f decodeMs=%.3f uploadBytes=%llu",
+          "render seq=%llu startMonoMs=%.3f endMonoMs=%.3f totalMs=%.3f uploadMs=%.3f recordMs=%.3f submitMs=%.3f presentMs=%.3f fenceMs=%.3f acquireMs=%.3f decodeMs=%.3f uploadBytes=%llu primitives=%u draws=%u binds=%u atlas=%u transformed=%u",
           (unsigned long long)done.sequence, done.startedMonoMs, done.finishedMonoMs, done.totalMs,
-          p.uploadMs, p.recordMs, p.queueSubmitMs, p.presentWaitMs, p.frameFenceMs, p.acquireMs, p.decodeMs, (unsigned long long)p.uploadBytes);
+          p.uploadMs, p.recordMs, p.queueSubmitMs, p.presentWaitMs, p.frameFenceMs, p.acquireMs, p.decodeMs, (unsigned long long)p.uploadBytes,
+          p.primitiveCount, p.drawCount, p.descriptorBinds, p.atlasGlyphs, p.transformedGlyphs);
     }
     gpuDecodeMs=p.decodeMs; uploadFenceMs=p.uploadFenceMs; gpuUploadMs=p.uploadMs;
     frameFenceMs=p.frameFenceMs; acquireMs=p.acquireMs; gpuRecordMs=p.recordMs;
