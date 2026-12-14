@@ -245,9 +245,17 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
 
     void cancel(String sessionId) {
         if (sessionId == null) return;
+        // Foreground effects dispatch inline. A release, adoption or replacement
+        // can reuse this slot before the deferred cancellation gets its turn.
+        // Off-main commands already run in posting order on the same Handler.
+        boolean inline=Looper.myLooper()==main.getLooper();
+        Session current=inline?sessions.get(sessionId):null;
+        Callback requested=current==null?null:current.prepareCallback;
+        if(inline&&requested==null)return;
         main.post(() -> {
             Session session = sessions.get(sessionId);
             if (session == null || session.prepareCallback == null) return;
+            if(inline&&(session!=current||session.prepareCallback!=requested))return;
             if(session.analytics!=null)session.analytics.stage("cancel",session.player,session.videoView);
             Callback pending = session.takePrepareCallback();
             if(!session.prewarming)mediaGate(false);

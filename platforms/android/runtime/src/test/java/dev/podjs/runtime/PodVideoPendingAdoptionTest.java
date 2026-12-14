@@ -15,6 +15,27 @@ import org.robolectric.*;
 import org.robolectric.annotation.*;
 @RunWith(RobolectricTestRunner.class) @Config(sdk=30) @LooperMode(LooperMode.Mode.PAUSED)
 public class PodVideoPendingAdoptionTest {
+ @Test public void queuedCancelDoesNotStopAReplacementInTheSameSlot()throws Exception{
+  try(PodVideoGeometryRecoveryTest.Fixture fixture=new PodVideoGeometryRecoveryTest.Fixture()){
+   Object slot=fixture.slot("incoming",true),player=fixture.get(slot,"player");
+   Reply old=new Reply(),replacement=new Reply();
+   fixture.set(slot,"prepareCallback",old);
+   fixture.service.cancel("incoming");
+   // A new prepare can run in the same effect turn, before the posted cancel.
+   fixture.set(slot,"prepareCallback",replacement);
+   PodVideoGeometryRecoveryTest.idle(0);
+   assertNull(replacement.error);assertSame(player,fixture.get(slot,"player"));
+   assertSame(replacement,fixture.get(slot,"prepareCallback"));
+  }
+ }
+ @Test public void currentPrepareCanStillBeCancelled()throws Exception{
+  try(PodVideoGeometryRecoveryTest.Fixture fixture=new PodVideoGeometryRecoveryTest.Fixture()){
+   Object slot=fixture.slot("incoming",true);Reply pending=new Reply();
+   fixture.set(slot,"prepareCallback",pending);fixture.service.cancel("incoming");
+   PodVideoGeometryRecoveryTest.idle(0);assertEquals("cancelled",pending.error);
+   assertNull(fixture.get(slot,"player"));assertNull(fixture.get(slot,"prepareCallback"));
+  }
+ }
  static Field f(Class<?> c,String n)throws Exception{Field f=c.getDeclaredField(n);f.setAccessible(true);return f;}
  static class Reply implements PodVideoSessionServices.Callback {String error,message;JSONObject value;public void complete(JSONObject v){value=v;}public void fail(String c,String message){error=c;this.message=message;}}
  @Test public void pagingPauseAfterReclamationIsIdempotentWithoutFrameMetricsOrAudioProof()throws Exception {
