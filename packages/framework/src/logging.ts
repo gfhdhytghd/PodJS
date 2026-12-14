@@ -1,20 +1,72 @@
 import {traceServiceWork} from './service-trace.ts';
 export type LogLevel='V'|'D'|'I'|'W'|'E';
+type LogRedactor=((raw:string)=>string)&{redactStored?:(raw:string)=>Promise<string>};
+
+// Prove a required literal for every field alternative. Only accept a
+// literal with an optional simple prefix. Custom regular expressions keep
+// the original whole-string path, including arbitrary multiline matches.
+function fieldLiterals(patterns:string[]):string[]|undefined{
+ const fields=new Set<string>();
+ for(const pattern of patterns)for(const part of pattern.split('|')){
+  const match=/^(?:\(\?:[\w-]+\)\?|\[[\w-]+\]\*)?([\w-]+)$/.exec(part);
+  if(!match)return;
+  fields.add(match[1]!.toLowerCase());
+  if(fields.size>128)return;
+ }
+ const words=[...fields];
+ return words.filter(word=>!words.some(other=>word!==other&&word.includes(other)));
+}
+
+async function redactRecords(raw:string,redact:LogRedactor):Promise<string>{
+ const limit=8192;
+ if(raw.length<=limit)return redact(raw);
+ // Never split at an arbitrary newline. A value can follow a separator
+ // across whitespace, and a separator can follow a key. Here the previous
+ // line ends in a non-separator, and '[' cannot start a separator or a
+ // Bearer value. Quotes and URLs cannot span the newline either.
+ const boundary=/[^\s:=]\r?\n\[/g;
+ const {yieldWorkTurn}=await import('./text-layout.ts');
+ const parts:string[]=[];
+ let start=0;
+ while(start+limit<raw.length){
+  boundary.lastIndex=start+limit;
+  if(!boundary.exec(raw))break;
+  const end=boundary.lastIndex-1;
+  parts.push(redact(raw.slice(start,end)));
+  start=end;
+  await yieldWorkTurn().result;
+ }
+ if(!start)return redact(raw);
+ parts.push(redact(raw.slice(start)));
+ return parts.join('');
+}
+
 /** Native header/Bearer/cookie rules, extended to JSON credentials and all URL queries. */
-export function createLogRedactor(options:{sensitivePattern:string;headerPattern?:string}):(raw:string)=>string {
- const sensitive=options.sensitivePattern;
- const headers=new RegExp(`\\b(${options.headerPattern??'(?:set-)?cookie|authorization|proxy-authorization'})["']?\\s*([:=])\\s*[^\\r\\n]*`,'gi');
- return (raw:string):string => {
- return raw
-  .replace(headers,'$1$2<redacted>')
-  .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/\-=]+/gi,'$1<redacted>')
-  .replace(/\b[a-z][a-z0-9+.-]*:\/\/(?:<redacted>|[^\s<>"'])+/gi,url=>url.replace(/\/\/[^/@]+@/,'//<redacted>@').replace(/[?#].*$/,'?<redacted>'))
-  .replace(/(\/(?:<redacted>|[^\s<>"'?])+)[?](?:<redacted>|[^\s<>"'])*/g,'$1?<redacted>')
-  .replace(new RegExp(`\\b(${sensitive})["']?\\s*[:=]\\s*(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^;\\s,\\]\\)}]+)`,'gi'),'$1=<redacted>');
-};
+export function createLogRedactor(options:{sensitivePattern:string;headerPattern?:string}):LogRedactor {
+ const sensitive=options.sensitivePattern,header=options.headerPattern??'(?:set-)?cookie|authorization|proxy-authorization';
+ const hints=fieldLiterals([header,sensitive]);
+ const headers=new RegExp(`\\b(${header})["']?\\s*([:=])\\s*[^\\r\\n]*`,'gi');
+ let fields:RegExp|undefined;
+ const compile=()=>new RegExp(`\\b(${sensitive})["']?\\s*[:=]\\s*(?:"[^"\\r\\n]*"|'[^'\\r\\n]*'|[^;\\s,\\]\\)}]+)`,'gi');
+ const redact:LogRedactor=(raw:string):string=>{
+  // The original /i rules have ASCII literals and do not use Unicode
+  // folding. Absence is conclusive. Any possible hit runs all five rules.
+  if(hints&&!raw.includes('://')&&!raw.includes('?')){
+   const lower=raw.toLowerCase();
+   if(!lower.includes('bearer')&&!hints.some(word=>lower.includes(word)))return raw;
+  }
+  return raw
+   .replace(headers,'$1$2<redacted>')
+   .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/\-=]+/gi,'$1<redacted>')
+   .replace(/\b[a-z][a-z0-9+.-]*:\/\/(?:<redacted>|[^\s<>"'])+/gi,url=>url.replace(/\/\/[^/@]+@/,'//<redacted>@').replace(/[?#].*$/,'?<redacted>'))
+   .replace(/(\/(?:<redacted>|[^\s<>"'?])+)[?](?:<redacted>|[^\s<>"'])*/g,'$1?<redacted>')
+   .replace(fields??=compile(),'$1=<redacted>');
+ };
+ if(hints)redact.redactStored=raw=>redactRecords(raw,redact);
+ return redact;
 }
 export interface FileLoggerOptions {
- redact:(raw:string)=>string;
+ redact:LogRedactor;
  maxBytes:number;
  trim:(lines:string[])=>string;
  writeFailureMessage:string;
@@ -44,8 +96,18 @@ export class FileLogger {
  /** `scanExisting=false` skips the one-time full-file redaction of logs written by older builds
   * (every new line is already redacted in write()). */
  init(legacyTimeline?:string,scanExisting=true):Promise<void>{
-  const ready=this.serial(async()=>{const raw=scanExisting?await this.file.read():(legacyTimeline&&await this.file.size()>0?'present':null);if(raw){if(scanExisting){const safe=this.options.redact(raw);if(safe!==raw)await this.file.replace(safe);}}else if(legacyTimeline){await this.file.replace(this.options.redact(legacyTimeline));}});
-  return ready;
+  return this.serial(async()=>{
+   const raw=scanExisting?await this.file.read():(legacyTimeline&&await this.file.size()>0?'present':null);
+   if(raw){
+    if(scanExisting){
+     const safe=await this.redactStored(raw);
+     if(safe!==raw)await this.file.replace(safe);
+    }
+   }else if(legacyTimeline)await this.file.replace(await this.redactStored(legacyTimeline));
+  });
+ }
+ private redactStored(raw:string){
+  return this.options.redact.redactStored?.(raw)??this.options.redact(raw);
  }
  log(tag:string,message:string){this.d(tag,message);}
  v(tag:string,message:string){this.write('V',tag,message);}
@@ -107,7 +169,7 @@ export class FileLogger {
    }
   }
  }
- readLogs():Promise<string|null>{return this.serial(async()=>{const raw=await this.file.read();return raw?this.options.redact(raw):null;});}
+ readLogs():Promise<string|null>{return this.serial(async()=>{const raw=await this.file.read();return raw?this.redactStored(raw):null;});}
  clearLogs():Promise<void>{return this.serial(async()=>{await this.file.replace('');});}
  flush():Promise<void>{return this.serial(async()=>{});}
 }
