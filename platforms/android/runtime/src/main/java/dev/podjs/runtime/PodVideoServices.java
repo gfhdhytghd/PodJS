@@ -248,6 +248,7 @@ public final class PodVideoServices implements AutoCloseable {
                     player=service.player();
                     audioPolicy=service.audioPolicy();audioStop=service.audioStop();
                     configurePlayer(a,preparedSource,prepareGate);
+                    service.ensureMediaSession();
                 } catch(Exception error){Callback pending=prepareCallback;prepareCallback=null;releasePlayer();state="error";if(pending!=null)pending.fail("prepare_failed",error.getMessage());}
             }
             public void onServiceDisconnected(ComponentName name){if(connection!=this)return;Callback pending=prepareCallback;prepareCallback=null;player=null;releasePlayer();state="error";if(pending!=null)pending.fail("service_disconnected","Video service disconnected");}
@@ -255,7 +256,11 @@ public final class PodVideoServices implements AutoCloseable {
         };
         connection=pendingConnection;
         if(backgroundPlayback) context.startForegroundService(serviceIntent);
-        if(!context.bindService(new Intent(serviceIntent).setAction("dev.podjs.runtime.BIND_VIDEO"),pendingConnection,Context.BIND_AUTO_CREATE)) throw new IllegalStateException("video_service_unavailable");
+        Intent binding=new Intent(serviceIntent).setAction("dev.podjs.runtime.BIND_VIDEO");
+        // Registration is expensive on the first local bind. During switches
+        // keep it ahead of prepare so it cannot contend with an active decoder.
+        if (prepareSequence==1 && !backgroundPlayback) binding.putExtra(PodVideoPlaybackService.FIRST_LOCAL_PREPARE,true);
+        if(!context.bindService(binding,pendingConnection,Context.BIND_AUTO_CREATE)) throw new IllegalStateException("video_service_unavailable");
     }
     static long initialPosition(JSONObject args,boolean cacheOnly) {
         // Old guests send resumePositionMs as metadata and seek separately.

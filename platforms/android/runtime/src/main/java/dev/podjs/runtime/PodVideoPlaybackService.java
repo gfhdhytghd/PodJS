@@ -17,6 +17,7 @@ import androidx.media3.session.MediaSessionService;
 public final class PodVideoPlaybackService extends MediaSessionService {
     public static final String ACTION_STOP = "dev.podjs.runtime.STOP_VIDEO";
     private MediaSession session;
+    static final String FIRST_LOCAL_PREPARE="dev.podjs.runtime.FIRST_LOCAL_PREPARE";
     private ExoPlayer player;
     // Service-owned numeric observer; never hold the foreground host or its callbacks.
     private PodVideoAnalytics videoAnalytics;
@@ -63,11 +64,21 @@ public final class PodVideoPlaybackService extends MediaSessionService {
         android.util.Log.i("PodVideoTiming","playerCreated durationMs="+(android.os.SystemClock.elapsedRealtime()-createStarted));
         audioPolicy=new PodMediaAudioPolicy(this, player);
         audioPolicy.observeMuteChanges(player::isPlaying, player::getVolume, new PodVideoMuteTelemetry());
+    }
+    // The local player can start loading on its playback thread while the
+    // main thread registers the system controls. A background or external
+    // entry must register before dispatching to MediaSessionService.
+    void ensureMediaSession() {
+        if (player==null || session!=null) return;
         session=new MediaSession.Builder(this,player).build();
         addSession(session);
     }
-    @Override public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) { return session; }
+    @Override public MediaSession onGetSession(MediaSession.ControllerInfo controllerInfo) {
+        ensureMediaSession();
+        return session;
+    }
     @Override public int onStartCommand(Intent intent,int flags,int id) { if (!PodTakeover.ready(this)) { stopSelf(); return Service.START_NOT_STICKY; } if(intent!=null&&ACTION_STOP.equals(intent.getAction())) { cancelAdmissionRecovery();if(player!=null)player.stop(); stopForeground(true);stopSelf(); return Service.START_NOT_STICKY; }
+        ensureMediaSession();
         PendingIntent stop=PendingIntent.getService(this,0,new Intent(this,PodVideoPlaybackService.class).setAction(ACTION_STOP),PendingIntent.FLAG_UPDATE_CURRENT|PendingIntent.FLAG_IMMUTABLE);
         Notification notification = new Notification.Builder(this,"pod_video")
             .setSmallIcon(android.R.drawable.ic_media_play)
@@ -81,5 +92,13 @@ public final class PodVideoPlaybackService extends MediaSessionService {
         return Service.START_NOT_STICKY; }
     @Override public void onTaskRemoved(Intent rootIntent) { if(player==null||!player.getPlayWhenReady()) stopSelf(); }
     @Override public void onDestroy() { cancelAdmissionRecovery();stopForeground(true);if(audioPolicy!=null)audioPolicy.close();audioPolicy=null;if(session!=null)session.release(); if(player!=null)player.release();PodMediaMemoryAccounting.close(bufferCharge);bufferCharge=null;observeVideo(null); session=null;player=null;super.onDestroy(); }
-    @Override public IBinder onBind(Intent intent) { if (!PodTakeover.ready(this)) return null; if ("dev.podjs.runtime.BIND_VIDEO".equals(intent.getAction())) return localBinder; return super.onBind(intent); }
+    @Override public IBinder onBind(Intent intent) {
+        if (!PodTakeover.ready(this)) return null;
+        if ("dev.podjs.runtime.BIND_VIDEO".equals(intent.getAction())) {
+            if (!intent.getBooleanExtra(FIRST_LOCAL_PREPARE,false)) ensureMediaSession();
+            return localBinder;
+        }
+        ensureMediaSession();
+        return super.onBind(intent);
+    }
 }
