@@ -55,10 +55,23 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
     private static final float PREWARM_ALPHA = 0.01f;
     private static final String CAPABILITY = "media.video.sessions";
 
+    // Only the active gate needs player state. In particular, close() can clear
+    // the gate off-main before posting session disposal to the main thread.
+    private boolean foregroundNeedsData() {
+        boolean found = false;
+        for (Session session : sessions.values()) {
+            if (session.prewarming || session.player == null) continue;
+            found = true;
+            if (!session.hasRenderedFirstFrame || session.player.getPlaybackState() == Player.STATE_BUFFERING) return true;
+        }
+        // The gate can open before the foreground player is attached.
+        return !found;
+    }
+
     private void mediaGate(boolean active) {
         boolean before=HostWorkPriority.DEVICE.mediaActive();
         HostWorkPriority.DEVICE.foregroundMedia(this,active);
-        if(mediaPrefixCache!=null){boolean busy=false,found=false;for(Session s:sessions.values())if(!s.prewarming&&s.player!=null){found=true;busy|=!s.hasRenderedFirstFrame||s.player.getPlaybackState()==Player.STATE_BUFFERING;}mediaPrefixCache.foregroundBusy(this,active&&(!found||busy));}
+        if (mediaPrefixCache != null) mediaPrefixCache.foregroundBusy(this, active && foregroundNeedsData());
         boolean after=HostWorkPriority.DEVICE.mediaActive();
         if(before!=after)try{PodBenchmark.begin("background_gate",new JSONObject().put("state",after?"paused":"running").put("reason",after?"foreground_media":"media_stopped"));}catch(Exception ignored){}
     }
@@ -2100,7 +2113,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         closed = true;
         unsubscribeMemory.run();
         context.unregisterComponentCallbacks(this);
-            mediaGate(false);
+        mediaGate(false);
         main.post(() -> {
             endDrag();
             if(pagerBackground!=null&&pagerBackground.getParent() instanceof ViewGroup)((ViewGroup)pagerBackground.getParent()).removeView(pagerBackground);

@@ -29,6 +29,38 @@ public final class PodVideoSessionServicesTest {
         assertArrayEquals(new float[]{-240f, 0f}, PodVideoSessionServices.transitionOffsets(240, 2f, "up"), .001f);
     }
 
+    @Test public void closingActiveSessionOffMainDoesNotPollThePlayer() throws Exception {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context target = instrumentation.getTargetContext();
+        File fixture = copyFixture(instrumentation.getContext(), target, "close-active.mp4");
+        VideoTestActivity activity = (VideoTestActivity) instrumentation.startActivitySync(
+                new Intent(instrumentation.getContext(), VideoTestActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        int codecs = PodVideoCodecGate.PROCESS.live();
+        PodVideoDecoderBudget budget = new PodVideoDecoderBudget(2);
+        try (PodMediaPrefixCache prefix = new PodMediaPrefixCache(new File(target.getCacheDir(), "close-active-prefix"))) {
+            PodVideoSessionServices services = new PodVideoSessionServices(target, budget, prefix);
+            try {
+                instrumentation.runOnMainSync(() -> services.attachToParent(activity.videoHost()));
+                JSONObject bounds = new JSONObject().put("x", 0).put("y", 0).put("width", 80).put("height", 80);
+                Result prepared = call(services, "video.session.prepare", new JSONObject()
+                        .put("sessionId", "front").put("url", fixture.getName()).put("bounds", bounds)
+                        .put("autoplay", true).put("muted", true).put("loop", true));
+                ok(prepared);
+                await("foreground frame", 5000, () -> call(services, "video.session.state",
+                        new JSONObject().put("sessionId", "front")).value.getBoolean("hasRenderedFirstFrame"));
+            } finally {
+                // Leave the decoder live. This call runs on the instrumentation thread.
+                services.close();
+            }
+            await("decoder and codec release", 3000, () -> budget.inUse() == 0 && PodVideoCodecGate.PROCESS.live() == codecs);
+            await("surface removal", 3000, () -> activity.videoHost().getChildCount() == 0);
+        } finally {
+            instrumentation.runOnMainSync(activity::finish);
+            instrumentation.waitForIdleSync();
+            assertTrue(fixture.delete() || !fixture.exists());
+        }
+    }
+
     @Test public void presentHiddenPlayerChecksGenerationAndAppliesPlaybackOnce() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
