@@ -1,6 +1,6 @@
 import {layoutText} from '../src/text-wrap.ts';
 import {expect,test} from 'bun:test';
-import {watchUiLines, measuredLines} from '../src/text-lines.ts';
+import {watchUiLines, measuredLines, tryAtlasLines} from '../src/text-lines.ts';
 import {breakUnits,breakUnitEnds,layoutUiText} from '../src/line-break.ts';
 
 test('line units preserve CJK punctuation, surrogate pairs and joined clusters',()=>{
@@ -69,4 +69,27 @@ test('portable wrapping stops after a bounded preview and preserves whitespace a
  expect(layoutText('👨‍👧e\u0301中\uFE0F',{width:1,measure})).toEqual(['👨‍👧','e\u0301','中\uFE0F']);
  expect(layoutText('a\rb\nc',{width:5,measure,maxLines:-1})).toEqual(['a','b']);
  expect(layoutText('a\rb\nc',{width:5,measure,maxLines:0})).toEqual(['a','b','c']);
+});
+test('short labels use the selected font slot only when the host can lay them out',()=>{
+ const globals=globalThis as {pod?:unknown},previous=globals.pod;
+ const args=['甲乙丙',24,19,2,5] as const;
+ try{
+  globals.pod={};
+  expect(tryAtlasLines(...args)).toBeUndefined();
+  let calls=0;
+  globals.pod={measureAtlasLines:(...params:unknown[])=>{
+   calls++;expect(params).toEqual(['甲乙丙',19,24,2,5]);return ['甲','乙丙'];
+  }};
+  expect(tryAtlasLines(...args)).toEqual(['甲','乙丙']);
+  expect(tryAtlasLines('a'.repeat(257),24,19,2)).toBeUndefined();
+  expect(tryAtlasLines('甲',24,-1,2)).toBeUndefined();
+  expect(tryAtlasLines('甲',24,1,Infinity)).toBeUndefined();
+  expect(calls).toBe(1);
+  for(const value of [null,[],['a','b','c'],[1],['abcde'],Array(2)]){
+   globals.pod={measureAtlasLines:()=>value};
+   expect(tryAtlasLines(...args)).toBeUndefined();
+  }
+  globals.pod={measureAtlasLines:()=>{throw Error('unsupported');}};
+  expect(tryAtlasLines(...args)).toBeUndefined();
+ }finally{if(previous===undefined)delete globals.pod;else globals.pod=previous;}
 });

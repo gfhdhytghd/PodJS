@@ -1,6 +1,8 @@
 //! Bounded atlas wrapping with the portable layout's exact cluster/space rules.
 use pocket_ui_surface::UiSurface;
 use rquickjs::{Array, Ctx, Exception, Function, Object, String as JsString, Value};
+#[path = "atlas_lines.rs"]
+mod atlas_lines;
 
 fn whitespace(c: char) -> bool {
     matches!(c,'\u{9}'..='\u{d}'|'\u{20}'|'\u{a0}'|'\u{1680}'|'\u{2000}'..='\u{200a}'|'\u{2028}'|'\u{2029}'|'\u{202f}'|'\u{205f}'|'\u{3000}'|'\u{feff}')
@@ -90,6 +92,7 @@ fn utf16_length(text: &JsString) -> Option<usize> {
     usize::try_from(units).ok()
 }
 pub fn mount<'js>(ctx: Ctx<'js>, pod: &Object<'js>, surface: UiSurface) -> rquickjs::Result<()> {
+    atlas_lines::mount(ctx.clone(), pod, surface.clone())?;
     let batch_surface = surface.clone();
     pod.set(
         "measureAtlasTextBatch",
@@ -183,6 +186,17 @@ mod tests {
                 pod.wrapAtlasTextChunk("😀".repeat(2049),0,1024,1,0)==null
             "#).unwrap();
             assert!(chunk_limits);
+            let labels: bool = ctx.eval(r#"
+                JSON.stringify(pod.measureAtlasLines("AAA",0,14,2,0)) === '["AA","A"]' &&
+                pod.measureAtlasLines("A".repeat(257),0,30,2,0)==null &&
+                pod.measureAtlasLines("A",0,30,5,0)==null &&
+                pod.measureAtlasLines("A",-1,30,2,0)==null &&
+                pod.measureAtlasLines("A",0,NaN,2,0)==null &&
+                pod.measureAtlasLines("A",0,30,2,Infinity)==null &&
+                pod.measureAtlasLines("\ud800",0,30,2,0)==null &&
+                pod.measureAtlasLines("🌃",0,30,2,0)==null
+            "#).unwrap();
+            assert!(labels);
         });
     }
 

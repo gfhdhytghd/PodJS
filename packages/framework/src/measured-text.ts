@@ -2,6 +2,26 @@ import { layoutUiText as layoutText } from "./line-break.ts";
 import {lazyRegExpTest} from "./regexp.ts";
 
 export type TextMeasurer = (text:string)=>number;
+
+type AtlasLines=(text:string,slot:number,width:number,limit:number,indent:number)=>string[]|null;
+
+/** Optional short-label path for callers using ui.measureText with this slot.
+ * Leave custom providers and unsupported input to measuredLines. */
+export function tryAtlasLines(text:string,width:number,slot:number,limit:number,indent=0):string[]|undefined {
+  const host=(globalThis as {pod?:{measureAtlasLines?:AtlasLines}}).pod;
+  if(typeof host?.measureAtlasLines!=="function" || text.length>256 ||
+    !Number.isInteger(slot)||slot<0||slot>255||!Number.isInteger(limit)||limit<1||limit>4 ||
+    !(width>=1&&width<=1024&&indent>=0&&indent<=1024))return;
+  try {
+    const lines=host.measureAtlasLines(text,slot,width,limit,indent);
+    if(!Array.isArray(lines)||!lines.length||lines.length>limit)return;
+    for(const line of lines)if(typeof line!=="string"||line.length>text.length+1)return;
+    return lines;
+  } catch {
+    return;
+  }
+}
+
 /** Truncate only after wrapping with the same font provider used to paint. */
 export function measuredLines(text:string,width:number,measure:TextMeasurer,maxLines=Infinity,firstIndent=0):string[] {
   const limit = Math.max(1, Math.trunc(maxLines)) + 1;

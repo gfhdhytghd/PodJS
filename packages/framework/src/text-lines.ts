@@ -2,7 +2,7 @@
 
 export {watchUiLines} from './ui-text-layout.ts';
 export {breakUnits,breakUnitSteps,breakUnitEnds,breakUnitSpans,type BreakUnitSpan,layoutUiText,layoutUiTextLines} from './line-break.ts';
-export {measuredLines,normalizeCjkTitle,balancedTitleMeasurements,balancedTitleLines,type TextMeasurer} from './measured-text.ts';
+export {measuredLines,tryAtlasLines,normalizeCjkTitle,balancedTitleMeasurements,balancedTitleLines,type TextMeasurer} from './measured-text.ts';
 export type {LayoutOptions} from './text-wrap.ts';
 
 export {splitTextLineSteps,textSourceWindows,type TextSourceWindow} from './line-split.ts';
