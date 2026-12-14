@@ -978,8 +978,7 @@ test("query does not replay a mutating RETURNING statement", async () => {
 });
 
 test("optional text measurement samples use the original operation and preserve request order",async()=>{
-  host.capabilities=()=>JSON.stringify(["text.layout","text.measureSamples"]);
-  expect(api.hasCapability("text.measureSamples")).toBe(true);
+  host.capabilities=()=>JSON.stringify(["text.layout"]);
   const samples=["a","中文","ffi","a"] as const;
   const operation=textLayout.measure({text:"标题",fontSizePx:23,letterSpacingEm:0.05,samples});
   const request=emitted.at(-1)!;
@@ -987,6 +986,8 @@ test("optional text measurement samples use the original operation and preserve 
   const value={widthPx:55.5,sampleWidthsPx:[10,50.25,33.5,10]};
   events.push({t:"service.result",id:request.id,ok:true,value});api.__pumpPodEvents();
   await expect(operation.result).resolves.toEqual(value);
-  host.capabilities=()=>JSON.stringify(["text.layout"]);
-  expect(api.hasCapability("text.measureSamples")).toBe(false);
+  const legacy=textLayout.measure({text:"标题",fontSizePx:23,samples});
+  const request2=emitted.at(-1)!;
+  events.push({t:"service.result",id:request2.id,ok:true,value:{widthPx:55.5}});api.__pumpPodEvents();
+  await expect(legacy.result).resolves.toEqual({widthPx:55.5});
 });
