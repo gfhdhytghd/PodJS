@@ -880,7 +880,7 @@ export const textLayout = {
   environment(options:{spValues?:readonly number[]}={}):Promise<TextEnvironment> {
     return hostOperation<TextEnvironment>("text.environment",{...options}).result;
   },
-  measure(options:TextFontOptions & {text:string;fontSizePx:number;fontWeight?:number;italic?:boolean;letterSpacingEm?:number;textMotion?:"subpixel"|"static"|"animated"}):HostOperation<{widthPx:number}>{return hostOperation("text.measure",{...options});},
+  measure(options:TextFontOptions & {text:string;samples?:readonly string[];fontSizePx:number;fontWeight?:number;italic?:boolean;letterSpacingEm?:number;textMotion?:"subpixel"|"static"|"animated"}):HostOperation<{widthPx:number;sampleWidthsPx?:readonly number[]}>{return hostOperation("text.measure",{...options});},
   layout(options:TextLayoutOptions):HostOperation<{lines:TextLayoutLine[]}> {
     return hostOperation("text.layout", {...options});
   },

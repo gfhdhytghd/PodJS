@@ -41,6 +41,31 @@ final class PodTextLayoutServices {
     }
     static JSONObject measure(Context context,JSONObject args,CancellationSignal cancellation)throws Exception{
         Object text=args.opt("text");if(!(text instanceof String)||((String)text).length()>262144)throw new IllegalArgumentException("invalid text");
-        TextPaint paint=PodParagraphLayout.paint(context,args);cancellation.throwIfCanceled();float width=paint.measureText((String)text);cancellation.throwIfCanceled();return new JSONObject().put("widthPx",width);
+        JSONArray samples=args.optJSONArray("samples");
+        if(args.has("samples")){
+            if(samples==null||samples.length()>32)throw new IllegalArgumentException("invalid measure samples");
+            int remaining=4096;
+            for(int i=0;i<samples.length();i++){
+                Object sample=samples.opt(i);
+                if(!(sample instanceof String)||(remaining-=((String)sample).length())<0)
+                    throw new IllegalArgumentException("invalid measure sample");
+            }
+        }
+        cancellation.throwIfCanceled();
+        TextPaint paint=PodParagraphLayout.paint(context,args);
+        cancellation.throwIfCanceled();
+        JSONObject result=new JSONObject().put("widthPx",paint.measureText((String)text));
+        if(samples!=null){
+            // Shape each string independently. Prefix advances are not equivalent
+            // to measuring standalone strings when shaping or kerning changes.
+            JSONArray widths=new JSONArray();
+            for(int i=0;i<samples.length();i++){
+                cancellation.throwIfCanceled();
+                widths.put(paint.measureText(samples.getString(i)));
+            }
+            result.put("sampleWidthsPx",widths);
+        }
+        cancellation.throwIfCanceled();
+        return result;
     }
 }

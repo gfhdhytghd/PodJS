@@ -103,6 +103,8 @@ Alternatively, `fontAsset` selects an original font packaged through `resources.
 
 `textLayout.measure` returns `{widthPx}` for text with the same font, size, weight, italic and spacing inputs used to render it; it uses the existing `text.layout` capability. Measurements have no file side effects and can be cancelled. `SystemTextLine.options.fontRevision` is an optional guest texture-cache revision for a resource update, independently of native file metadata. Text decoration flags use Android's font-aware underline and strikethrough drawing. Tall content line boxes up to 1024 physical pixels allow large font-size/line-height combinations; a texture remains bounded to 1024 × 1024 and two active loads.
 
+Hosts with `text.measureSamples` also accept `samples` in a measurement. The host measures each sample separately with the same paint and returns `sampleWidthsPx` in input order. The limit is 32 samples with at most 4,096 UTF-16 units combined. A single cancellation stops the whole operation. Keep the ordinary `text` argument and use its `widthPx` result on every host. For a missing capability or a missing sample result, measure the additional strings individually.
+
 ### Native preview spacing and image coordinates
 
 `lineHeightMode: "spacing"` applies Android `setLineSpacing` using the requested height minus natural font metrics; the default `"span"` retains Compose line-height behavior. `fallbackLineSpacing` defaults to true and can be disabled for the native preview profile. These are different native rendering profiles, not interchangeable line-height algorithms.
