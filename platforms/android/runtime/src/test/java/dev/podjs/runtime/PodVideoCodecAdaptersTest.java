@@ -65,4 +65,37 @@ public class PodVideoCodecAdaptersTest {
   try{adapter.release();fail();}catch(IllegalStateException expected){}
   assertEquals(1,gate.live());adapter.release();adapter.release();assertEquals(2,releases[0]);assertEquals(0,gate.live());
  }
+ @Test public void stopFailureReturnsPermitOnlyAfterConfirmedPlatformRelease() {
+  PodVideoCodecGate gate=PodVideoCodecGate.PROCESS;
+  int baseline=gate.live();
+  int[] callbacks={0,0};
+  PodVideoCodecGate.Permit permit=gate.acquire("stop-retry",PodVideoCodecGate.CURRENT);
+  assertNotNull(permit);
+  MediaCodecAdapter adapter=new PodVideoCodecAdapters.Counted(fake(()->{
+   callbacks[0]++;throw new IllegalStateException("stop_failed");
+  }),permit,null,()->{
+   assertEquals(baseline+1,gate.live());
+   if(++callbacks[1]==1)throw new IllegalStateException("platform_release_failed");
+  });
+  try{adapter.release();fail();}
+  catch(IllegalStateException e){
+   assertEquals("platform_release_failed",e.getMessage());
+   assertEquals("stop_failed",e.getSuppressed()[0].getMessage());
+  }
+  assertEquals(baseline+1,gate.live());
+  adapter.release();adapter.release();
+  assertEquals(baseline,gate.live());
+  assertArrayEquals(new int[]{2,2},callbacks);
+ }
+ @Test public void normalReleaseDoesNotUseRecoveryAndOtherFailuresRemainVisible() {
+  PodVideoCodecGate gate=PodVideoCodecGate.PROCESS;int baseline=gate.live();
+  int[] attempts={0};
+  MediaCodecAdapter adapter=new PodVideoCodecAdapters.Counted(fake(()->{
+   if(++attempts[0]==1)throw new IllegalArgumentException("adapter_error");
+  }),gate.acquire("adapter-error",PodVideoCodecGate.CURRENT),null,()->fail("unexpected recovery"));
+  try{adapter.release();fail();}catch(IllegalArgumentException expected){}
+  assertEquals(baseline+1,gate.live());
+  adapter.release();adapter.release();
+  assertEquals(2,attempts[0]);assertEquals(baseline,gate.live());
+ }
 }

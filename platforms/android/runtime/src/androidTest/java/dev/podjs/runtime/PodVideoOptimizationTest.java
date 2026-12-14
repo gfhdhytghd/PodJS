@@ -22,6 +22,7 @@ public final class PodVideoOptimizationTest {
    byte[] bytes=new byte[4096];for(int count;(count=in.read(bytes))!=-1;)out.write(bytes,0,count);
   }
   VideoTestActivity activity=(VideoTestActivity)instrument.startActivitySync(new Intent(instrument.getContext(),VideoTestActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+  int codecs=PodVideoCodecGate.PROCESS.live();
   PodVideoDecoderBudget budget=new PodVideoDecoderBudget(2);
   try {
    for(int iteration=0;iteration<12;iteration++){
@@ -36,6 +37,9 @@ public final class PodVideoOptimizationTest {
      assertEquals(0,state.getJSONObject("metrics").getLong("bytesLoaded"));
     } finally {service.close();instrument.waitForIdleSync();}
     assertEquals("decoder lease after iteration="+iteration,0,budget.inUse());
+    long deadline=android.os.SystemClock.elapsedRealtime()+3000;
+    while(PodVideoCodecGate.PROCESS.live()!=codecs&&android.os.SystemClock.elapsedRealtime()<deadline)Thread.sleep(20);
+    assertEquals("platform codec after iteration="+iteration,codecs,PodVideoCodecGate.PROCESS.live());
    }
   } finally {activity.finish();instrument.waitForIdleSync();assertTrue(fixture.delete()||!fixture.exists());}
  }

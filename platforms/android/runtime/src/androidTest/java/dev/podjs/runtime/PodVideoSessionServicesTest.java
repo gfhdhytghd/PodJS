@@ -33,8 +33,12 @@ public final class PodVideoSessionServicesTest {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();
         File fixture = copyFixture(instrumentation.getContext(), target, "session-tiny.mp4");
+        // Distinct bindings force an actual decode, even after a cached first frame.
+        File nextFixture = copyFixture(instrumentation.getContext(), target, "session-next.mp4");
+        File thirdFixture = copyFixture(instrumentation.getContext(), target, "session-third.mp4");
         VideoTestActivity activity = (VideoTestActivity) instrumentation.startActivitySync(
                 new Intent(instrumentation.getContext(), VideoTestActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        int codecs = PodVideoCodecGate.PROCESS.live();
         PodVideoDecoderBudget budget = new PodVideoDecoderBudget(2);
         PodVideoSessionServices services = new PodVideoSessionServices(target, budget);
         JSONObject bounds = new JSONObject().put("x", 0).put("y", 0).put("width", 80).put("height", 80)
@@ -45,25 +49,27 @@ public final class PodVideoSessionServicesTest {
                     .put("sessionId", "current").put("url", fixture.getName()).put("bounds", bounds)
                     .put("autoplay", false).put("muted", true).put("loop", true));
             ok(current); assertEquals("current", current.value.getString("sessionId"));
+            TextureView currentTexture = textures(activity).get(0);
             Result capability = call(services, "video.session.capabilities", new JSONObject());
             ok(capability);
             int decoderLimit = capability.value.getInt("decoderLimit");
             assertTrue(decoderLimit >= 1 && decoderLimit <= 2);
             assertEquals("video/mp4v-es", capability.value.getString("decoderMime"));
-            assertEquals(PodVideoSessionServices.PREWARM_TIMEOUT_MS, capability.value.getLong("prewarmTimeoutMs"));
+            assertEquals(PodVideoSessionServices.PREWARM_MAX_LIFETIME_MS, capability.value.getLong("prewarmTimeoutMs"));
+            assertEquals(PodVideoSessionServices.PREWARM_TIMEOUT_MS, capability.value.getLong("prewarmIdleTimeoutMs"));
             long prewarmStarted = System.nanoTime();
             Result next = call(services, "video.session.prepare", new JSONObject()
-                    .put("sessionId", "next").put("url", fixture.getName()).put("bounds", bounds)
+                    .put("sessionId", "next").put("url", nextFixture.getName()).put("bounds", bounds)
                     .put("prewarm", true).put("autoplay", false).put("muted", false).put("loop", true));
             long prewarmElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - prewarmStarted);
             if (decoderLimit < 2) {
-                assertEquals("resource_exhausted", next.error);
-                assertEquals("video_decoder_limit", next.message);
+                assertEquals("decoder_admission_deferred", next.error);
+                assertEquals("Video prewarm admission deferred", next.message);
                 assertTrue("single-decoder rejection must be fast: " + prewarmElapsedMs, prewarmElapsedMs < 1_000);
                 assertEquals(1, budget.inUse());
                 assertEquals(1, textures(activity).size());
                 ok(call(services, "video.session.release", new JSONObject().put("sessionId", "current")));
-                await("decoder release", 3000, () -> budget.inUse() == 0);
+                await("decoder and codec release", 3000, () -> budget.inUse() == 0 && PodVideoCodecGate.PROCESS.live() == codecs);
                 return;
             }
             if (next.error != null) {
@@ -86,13 +92,13 @@ public final class PodVideoSessionServicesTest {
                         .put("sessionId", "retry").put("url", fixture.getName()).put("bounds", bounds)
                         .put("prewarm", true));
                 long rejectedElapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - rejectedStarted);
-                assertEquals("resource_exhausted", rejected.error);
-                assertEquals("video_decoder_limit", rejected.message);
+                assertEquals("decoder_admission_deferred", rejected.error);
+                assertEquals("Video prewarm admission deferred", rejected.message);
                 assertTrue("cached runtime downgrade must reject immediately: " + rejectedElapsedMs,
                         rejectedElapsedMs < 1_000);
                 assertEquals(1, textures(activity).size());
                 ok(call(services, "video.session.release", new JSONObject().put("sessionId", "current")));
-                await("decoder release", 3000, () -> budget.inUse() == 0);
+                await("decoder and codec release", 3000, () -> budget.inUse() == 0 && PodVideoCodecGate.PROCESS.live() == codecs);
                 return;
             }
             ok(next); assertEquals("prewarmed", next.value.getString("state"));
@@ -107,20 +113,19 @@ public final class PodVideoSessionServicesTest {
 
             List<TextureView> textures = textures(activity);
             assertEquals(2, textures.size());
-            TextureView currentTexture = textures.get(0), nextTexture = textures.get(1);
+            // Standbys latch at full alpha below the opaque foreground. Surface
+            // identity must survive the z-order changes during drag and promotion.
+            TextureView nextTexture = textures.get(0);
+            assertSame(currentTexture, textures.get(1));
             assertEquals(1f, currentTexture.getAlpha(), .001f);
-            assertEquals(.01f, nextTexture.getAlpha(), .001f);
-
-            Result limit = call(services, "video.session.prepare", new JSONObject()
-                    .put("sessionId", "third").put("url", fixture.getName()).put("bounds", bounds).put("prewarm", true));
-            assertEquals("resource_exhausted", limit.error);
-            assertEquals("video_session_limit", limit.message);
+            assertEquals(1f, nextTexture.getAlpha(), .001f);
+            assertFalse(nextTexture.getKeepScreenOn());
 
             Result transition = call(services, "video.session.transition", new JSONObject()
                     .put("fromSessionId", "current").put("toSessionId", "next")
                     .put("progress", .25).put("direction", "up").put("bounds", bounds));
             ok(transition); assertTrue(transition.value.getBoolean("composited"));
-            float heightPx = Math.round(80 * target.getResources().getDisplayMetrics().density);
+            float heightPx = Math.round(80 * PodDisplay.density(target.getResources()));
             assertEquals(-heightPx * .25f, currentTexture.getTranslationY(), 1f);
             assertEquals(heightPx * .75f, nextTexture.getTranslationY(), 1f);
 
@@ -132,17 +137,35 @@ public final class PodVideoSessionServicesTest {
             assertTrue(promoted.value.getBoolean("presented"));
             assertSame(retainedNext, textures(activity).get(1));
             assertEquals(1f, retainedNext.getAlpha(), .001f);
-            assertEquals(.01f, currentTexture.getAlpha(), .001f);
+            assertSame(currentTexture, textures(activity).get(0));
+            assertEquals(1f, currentTexture.getAlpha(), .001f);
+            assertFalse(currentTexture.getKeepScreenOn());
+
+            // A third slot borrows the retired decoder. A fourth hits the
+            // session cap. Neither request may reclaim the promoted surface.
+            Result third = call(services, "video.session.prepare", new JSONObject()
+                    .put("sessionId", "third").put("url", thirdFixture.getName()).put("bounds", bounds).put("prewarm", true));
+            ok(third);
+            assertTrue(third.value.getBoolean("hasRenderedFirstFrame"));
+            assertEquals(2, budget.inUse());
+            Result limit = call(services, "video.session.prepare", new JSONObject()
+                    .put("sessionId", "fourth").put("url", fixture.getName()).put("bounds", bounds).put("prewarm", true));
+            assertEquals("resource_exhausted", limit.error);
+            assertEquals("video_session_limit", limit.message);
+            assertTrue(textures(activity).contains(retainedNext));
+            ok(call(services, "video.session.release", new JSONObject().put("sessionId", "third")));
 
             ok(call(services, "video.session.release", new JSONObject().put("sessionId", "current")));
             ok(call(services, "video.session.release", new JSONObject().put("sessionId", "next")));
-            await("decoder release", 3000, () -> budget.inUse() == 0);
+            await("decoder and codec release", 3000, () -> budget.inUse() == 0 && PodVideoCodecGate.PROCESS.live() == codecs);
         } finally {
             services.close();
             await("surface removal", 3000, () -> activity.videoHost().getChildCount() == 0);
             instrumentation.runOnMainSync(activity::finish);
             instrumentation.waitForIdleSync();
             assertTrue(fixture.delete() || !fixture.exists());
+            assertTrue(nextFixture.delete() || !nextFixture.exists());
+            assertTrue(thirdFixture.delete() || !thirdFixture.exists());
         }
     }
 

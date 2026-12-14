@@ -506,9 +506,13 @@ public final class PodVideoServices implements AutoCloseable {
         ExoPlayer previous=player;player=null;audioPolicy=null;audioStop=null;
         if(previous!=null){
             if(playerListener!=null)previous.removeListener(playerListener);
+            // Stop feeding the codec before detaching its output. Some watch
+            // decoders fail the surface switch mid-stream, then fail stop()
+            // during Media3 release. A background handoff must keep playing.
+            if(!keepPlaying)previous.stop();
             previous.clearVideoSurface();
             if(!keepPlaying){
-                previous.stop();previous.clearMediaItems();
+                previous.clearMediaItems();
                 if(playbackService!=null)playbackService.observeVideo(null);
                 else if(analytics!=null){analytics.retireDecoder();previous.removeAnalyticsListener(analytics);previous.removeAnalyticsListener(analytics.playbackStats);}
             }

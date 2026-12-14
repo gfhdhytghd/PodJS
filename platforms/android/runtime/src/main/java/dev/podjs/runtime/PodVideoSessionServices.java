@@ -1490,8 +1490,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             cancelFrameCompletion();
             if(audioPolicy!=null){audioPolicy.close();audioPolicy=null;}
             ExoPlayer previous=player;player=null;
-            try{previous.clearVideoTextureView(videoView);}catch(RuntimeException ignored){}
             try{previous.stop();}catch(RuntimeException ignored){}
+            try{previous.clearVideoTextureView(videoView);}catch(RuntimeException ignored){}
             previous.release();
             PodMediaMemoryAccounting.close(bufferCharge);bufferCharge=null;
             if(decoderLease){decoderLease=false;decoderBudget.release();}
@@ -1515,8 +1515,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             if (audioPolicy != null) { audioPolicy.close(); audioPolicy = null; }
             ExoPlayer previous = player; player = null; audioStop=null;
             if (previous != null) {
-                try { previous.clearVideoTextureView(videoView); } catch (RuntimeException ignored) { }
                 try { previous.stop(); } catch (RuntimeException ignored) { }
+                try { previous.clearVideoTextureView(videoView); } catch (RuntimeException ignored) { }
                 previous.release();
                 if(analytics!=null)analytics.retireDecoder();
             }
