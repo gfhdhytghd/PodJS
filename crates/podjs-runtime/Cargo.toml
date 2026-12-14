@@ -30,3 +30,8 @@ pocket-net = { path = "../../vendor/pocketjs/engine/crates/pocket-net" }
 # Android targets are not among rquickjs-sys' pre-generated binding set.
 # Enabling bindgen here unifies the feature for PocketJS' rquickjs instance.
 rquickjs = { version = "0.12", features = ["bindgen"] }
+
+# Android transfers the booted QuickJS runtime to the UI thread. Refresh the
+# stack limit on context entry after that handoff.
+[target.'cfg(target_os = "android")'.dependencies]
+rquickjs = { version = "0.12", features = ["parallel"] }
