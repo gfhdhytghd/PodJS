@@ -102,6 +102,13 @@ accessors; it supports frozen source objects and fields added by native layout.
 `createWindowRows` and `createLiveWindowRows` expose the selection/reconciliation
 primitives for alternate rendering integrations.
 
+A numeric `minRows` sets a fixed lower bound on the selected row count. A
+callback receives the first index intersecting the overscanned range, before
+padding and retention. It can include remaining header rows in the minimum
+when those rows cannot recycle into the body. The callback runs on every
+selection, including updates at an unchanged scroll offset. The viewport
+always takes priority over a smaller minimum.
+
 The text scheduler and window consumer are complementary: preparation happens in
 host turns, then publication updates only the current window and retained rows.
 This does not make native shaping/raster calls, GPU presentation or an initial

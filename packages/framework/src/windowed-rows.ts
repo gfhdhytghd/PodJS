@@ -38,7 +38,7 @@ function boundary<T extends WindowRow>(rows:readonly T[]|WindowRowList<T>,point:
  * recycleBufferRows lets a shrinking window keep contiguous mounted rows
  * for the next recycle. It never fetches unseen rows or crosses a revision.
  */
-export function createWindowRows<T extends WindowRow>(extraRows=0,minRows:number|(()=>number)=0,recycleBufferRows=0,reuseMinimum=false) {
+export function createWindowRows<T extends WindowRow>(extraRows=0,minRows:number|((first:number)=>number)=0,recycleBufferRows=0,reuseMinimum=false) {
  const limit=Number.isFinite(extraRows)?Math.max(0,Math.floor(extraRows)):0;
  const normalized=(value:number)=>Number.isSafeInteger(value)?Math.max(0,value):0;
  let minimum=typeof minRows==='number'?normalized(minRows):0;
@@ -51,19 +51,19 @@ export function createWindowRows<T extends WindowRow>(extraRows=0,minRows:number
  return (rows:readonly T[]|WindowRowList<T>,lower:number,upper:number):T[]=>{
   // A reader can fill its spare rows after first paint. Changing the
   // minimum invalidates the range even without a scroll or layout change.
-  const previousMinimum=minimum;
-  if(typeof minRows==='function')minimum=normalized(minRows());
-  const same=source===rows;
-  if(same&&previousMinimum===minimum&&startCut&&endCut&&lower>startCut.before&&lower<=startCut.after&&
-     upper>=endCut.before&&upper<endCut.after)return result;
-  startCut=boundary(rows,lower,true,same?startCut:undefined);
+  const previousMinimum=minimum,same=source===rows;
+  const start:Boundary=same&&startCut&&lower>startCut.before&&lower<=startCut.after
+   ?startCut:boundary(rows,lower,true,same?startCut:undefined);
+  if(typeof minRows==='function')minimum=normalized(minRows(start.index));
+  if(start===startCut&&previousMinimum===minimum&&endCut&&upper>=endCut.before&&upper<endCut.after)return result;
+  startCut=start;
   endCut=boundary(rows,upper,false,same?endCut:undefined);
   let nextEnd=Math.min(rows.length,Math.max(endCut.index,startCut.index+minimum));
   let nextFirst=Math.max(0,Math.min(startCut.index,nextEnd-minimum));
-  if(reuseMinimum&&minimum&&same&&nextEnd-nextFirst===minimum&&endCut.index-startCut.index<minimum){
+  if(reuseMinimum&&minimum&&same&&previousMinimum===minimum&&nextEnd-nextFirst===minimum&&endCut.index-startCut.index<minimum){
    // The minimum adds rows beyond overscan. Only shift this padding when
    // needed to cover an edge, especially after a small direction reversal.
-   // New layouts and jumps still use the normal leading-edge alignment.
+   // New layouts, jumps and a changed reserve use leading-edge alignment.
    const earliest=Math.max(0,endCut.index-minimum);
    if(first<endCut.index&&end>startCut.index){
     nextFirst=Math.min(nextFirst,Math.max(first,earliest));

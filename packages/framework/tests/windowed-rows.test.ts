@@ -175,3 +175,26 @@ test("floating minimum covers actual overscan at both ties, jumps, and direction
   }
  }
 });
+
+test('a row-dependent minimum can reserve body rows independently of shorter header rows',()=>{
+ const rows=fixture(),calls:number[]=[];
+ const choose=createWindowRows<typeof rows[number]>(0,(first:number)=>{
+  calls.push(first);
+  return 12+Math.max(0,5-first);
+ },2,true);
+ const top=choose(rows,-80,190);
+ expect(top).toEqual(rows.slice(0,17));
+ expect(choose(rows,0,211)).toBe(top);
+ expect(choose(rows,20,215)).toBe(top);
+ expect(calls).toEqual([0,0,0]);
+ for(const y of [21,40,41,62,81,101,121,105,81,21,0]){
+  const next=choose(rows,y,y+198);
+  const visibleRows=visible(rows,y,y+198);
+  expect(visibleRows.every(r=>next.includes(r))).toBe(true);
+  expect(next.length).toBeLessThanOrEqual(19);
+  expect(next.filter(r=>r.top>=100).length).toBeGreaterThanOrEqual(12);
+ }
+ const changed=rows.slice(0,4);
+ expect(choose(changed,20,35)).toEqual(changed);
+ expect(choose([],0,10)).toEqual([]);
+});

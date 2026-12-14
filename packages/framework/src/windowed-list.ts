@@ -33,7 +33,7 @@ function sameFields<T extends object>(a:T,b:T):boolean {
  * Unkeyed arrays keep source replacement invalidation and object identity.
  * The immutable source and its index must agree and keys must be unique.
  */
-export function createWindowedList<T extends WindowRow>(options:{source:Accessor<readonly T[]|WindowRowList<T>>;lower:Accessor<number>;upper:Accessor<number>;retainRows?:number;minRows?:number|(()=>number);recycleBufferRows?:number; /** Treat minimum-only rows as movable padding. */ reuseMinimum?:boolean;recycleKey?:(row:T)=>unknown;equals?:(a:T,b:T)=>boolean}):Accessor<WindowItem<T>[]> {
+export function createWindowedList<T extends WindowRow>(options:{source:Accessor<readonly T[]|WindowRowList<T>>;lower:Accessor<number>;upper:Accessor<number>;retainRows?:number;/** Count from the first row in the overscanned range, before retention. */ minRows?:number|((first:number)=>number);recycleBufferRows?:number; /** Treat minimum-only rows as movable padding. */ reuseMinimum?:boolean;recycleKey?:(row:T)=>unknown;equals?:(a:T,b:T)=>boolean}):Accessor<WindowItem<T>[]> {
  const select=createWindowRows<T>(options.retainRows,options.minRows,options.recycleKey?options.recycleBufferRows:0,options.reuseMinimum);
  const mount=createLiveWindowRows<T,WindowItem<T>>(read=>options.recycleKey?({get key(){return read().key??read();},value:read}):({key:read().key??read(),value:read}),options.equals??sameFields,options.recycleKey);
  // Bounds change with every scroll tick. Only reconcile owners when the
