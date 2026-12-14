@@ -32,8 +32,31 @@ public final class HostWorkPriorityTest {
         // Thread interruption and request cancellation leave later work runnable.
         HostWorkPriority.Ticket after=lane.reserve(true);after.enter();after.close();
         System.out.println("HostWorkPriority: foreground priority, FIFO, background progress, cancellation PASS");
+        pressureGate();
         mediaGate();
         benchmark();
+    }
+    private static void pressureGate() throws Exception {
+        HostWorkPriority lane = new HostWorkPriority();
+        HostWorkPriority.Ticket queued = lane.reserve(true);
+        PodProcessMemoryBudget.pressure = true;
+        try (HostWorkPriority.Ticket refused = lane.reserve(true);
+             HostWorkPriority.Ticket ui = lane.reserve(false)) {
+            if (queued.tryEnter() || refused.tryEnter())
+                throw new AssertionError("restore admitted under memory pressure");
+            if (!ui.tryEnter()) throw new AssertionError("foreground work blocked by pressure");
+            try {
+                lane.awaitBackground();
+                throw new AssertionError("waiter ignored memory pressure");
+            } catch (InterruptedException expected) {}
+            lane.cancelQueuedBackground();
+        } finally {
+            PodProcessMemoryBudget.pressure = false;
+        }
+        if (queued.tryEnter()) throw new AssertionError("cancelled restore resurrected");
+        try (HostWorkPriority.Ticket retry = lane.reserve(true)) {
+            if (!retry.tryEnter()) throw new AssertionError("restore admission did not recover");
+        }
     }
     private static void mediaGate() throws Exception {
         HostWorkPriority lane=new HostWorkPriority();Object a=new Object(),b=new Object();
