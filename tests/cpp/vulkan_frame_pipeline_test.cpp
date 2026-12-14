@@ -27,7 +27,7 @@ static std::condition_variable pinWake;
 namespace mock {
 uint64_t counter = 1;
 uint64_t imageAllocations = 0;
-static bool allowGrayAlpha = true, graySource = false;
+static bool allowGrayAlpha = true, graySource = false, colorCell = false;
 static uint64_t grayViews = 0;
 template <class T> T make() { return reinterpret_cast<T>(++counter); }
 template <class T> uint64_t id(T handle) {
@@ -771,6 +771,11 @@ extern "C" int32_t pod_runtime_glyph(PodRuntime *runtime, uint32_t slot,
   PodFontView font{};
   if (pod_runtime_font(runtime, slot, &font) || glyph >= font.glyph_count)
     return 1;
+  if (colorCell && glyph == 1) {
+    static const uint8_t rgba[] = {68,16,123,192, 12,34,56,255, 3,4,5,10, 255,255,255,255};
+    *out = {rgba, sizeof(rgba)};
+    return 0;
+  }
   *out = {font.bitmap + glyph * 4, 4};
   return 0;
 }
@@ -1257,6 +1262,34 @@ static void indexedGrayUsesOnlySupportedFormats() {
     ++textureRevision;
     assert(draw(renderer,image,905));
     assert(renderer.lastSubmitPerf().uploadBytes == 8);
+    verifyPending();
+    const auto beforeGlyphs=grayViews;
+    assert(draw(renderer,glyph(0),906));
+    assert(renderer.lastSubmitPerf().uploadBytes==(supported?512u:1024u));
+    assert(grayViews==beforeGlyphs+(supported?1u:0u));
+    verifyPending();
+    assert(draw(renderer,glyph(0),907));
+    assert(renderer.lastSubmitPerf().uploadBytes==0);
+    verifyPending();
+    renderer.trimMemory();
+    const auto afterTrim=grayViews;
+    assert(draw(renderer,glyph(0),908));
+    assert(grayViews==afterTrim+(supported?1u:0u));
+    verifyPending();
+    // The preceding slot is still sampling this page. Promote the next
+    // revision without replacing the sampled image or its descriptors.
+    colorCell=true;
+    assert(draw(renderer,glyph(1),909));
+    colorCell=false;
+    assert(renderer.lastSubmitPerf().uploadBytes==1024);
+    assert(grayViews==afterTrim+(supported?1u:0u));
+    const auto duringPromotion=renderer.memoryStats();
+    assert(duringPromotion.retiredTextures==1);
+    assert(duringPromotion.retiredTextureBytes==(supported?512u:1024u));
+    verifyPending();
+    assert(draw(renderer,glyph(0),910));
+    assert(renderer.lastSubmitPerf().uploadBytes==0);
+    assert(renderer.memoryStats().retiredTextures==0);
     verifyPending();
   }
 }

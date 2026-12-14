@@ -214,6 +214,7 @@ void GpuDecodeCache::finishFrame(GpuFrame *frame) {
       // Paged glyphs are recorded once, on their first use during decoding.
       for(const auto& page:pages_) if(image.stableKey==page.image.stableKey) {
         image.texels=page.image.texels;
+        image.grayAlpha=page.image.grayAlpha;
         image.revision=page.image.revision;
         break;
       }
@@ -331,7 +332,9 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
     if(!page) {
       const size_t bytes=size_t(width+2)*4*(height+2)*4*4;
       const size_t budget=podjs_memory::process.limit()>0?2000000:16*1024*1024;
-      auto used=[&](){size_t n=0;for(const auto &p:pages_) n+=p.image.texels->size();return n;};
+      // Count every page at its full size for eviction. Adding a color glyph
+      // must not invalidate another cell's UVs or change the cache capacity.
+      auto used=[&](){size_t n=0;for(const auto &p:pages_) n+=size_t(p.image.width)*p.image.height*4;return n;};
       while(used()+bytes>budget) {
         auto victim = pages_.end();
         for (auto it = pages_.begin(); it != pages_.end(); ++it)
@@ -344,17 +347,28 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
       Page fresh{};fresh.epoch=epoch;
       fresh.image.slot=slot;fresh.image.width=(width+2)*4;fresh.image.height=(height+2)*4;
       fresh.image.rasterDensity=density;fresh.image.coverage=true;fresh.image.stableKey=(1ull<<62)|nextPage_++;
-      fresh.image.texels=pixelsWithBudget(bytes);
+      fresh.image.grayAlpha=supportsGrayAlpha && !colorGlyph;
+      fresh.image.texels=pixelsWithBudget(fresh.image.pixelBytes());
       if(!fresh.image.texels)return bad(nullptr,error,"memory_budget_deferred");
       pages_.push_back(std::move(fresh));page=&pages_.back();
     }
     // Copy-on-write keeps the previous submitted frame immutable. Replicated
     // edge texels preserve single-cell clamp/bilinear sampling at UV 0 and 1.
-    auto pixels=page->image.texels.use_count()==1
-        ? std::const_pointer_cast<std::vector<uint8_t>>(page->image.texels)
-        : pixelsWithBudget(page->image.texels->size());
+    const auto& previous=page->image.texels;
+    const bool promote=colorGlyph && page->image.grayAlpha;
+    auto pixels=!promote && previous.use_count()==1
+        ? std::const_pointer_cast<std::vector<uint8_t>>(previous)
+        : pixelsWithBudget(previous->size()*(promote?2:1));
     if(!pixels)return bad(nullptr,error,"memory_budget_deferred");
-    if(pixels.get()!=page->image.texels.get())std::copy(page->image.texels->begin(),page->image.texels->end(),pixels->begin());
+    if(promote) {
+      // Expand unused texels too. Older snapshots keep their original format.
+      for(size_t i=0;i<previous->size();i+=2) {
+        (*pixels)[2*i]=(*pixels)[2*i+1]=(*pixels)[2*i+2]=(*previous)[i];
+        (*pixels)[2*i+3]=(*previous)[i+1];
+      }
+    } else if(pixels.get()!=previous.get()) {
+      std::copy(previous->begin(),previous->end(),pixels->begin());
+    }
     if (shelfIndex==page->shelves.size()) {
       const uint32_t top=page->shelves.empty()?0:
           page->shelves.back().y+page->shelves.back().height;
@@ -362,17 +376,28 @@ bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
     }
     auto& shelf=page->shelves[shelfIndex];
     const size_t index=page->cells.size();
+    const bool compact=page->image.grayAlpha && !promote;
     const uint32_t x=shelf.used, y=shelf.y;
     for(uint32_t row=0;row<height+2;++row) for(uint32_t col=0;col<width+2;++col) {
       const uint32_t sx=std::min(width-1,col?col-1:0),sy=std::min(height-1,row?row-1:0);
-      const size_t at=(size_t(y+row)*page->image.width+x+col)*4;
-      if(colorGlyph)std::memcpy(pixels->data()+at,cell.coverage+(size_t(sy)*width+sx)*4,4);
-      else {(*pixels)[at]=(*pixels)[at+1]=(*pixels)[at+2]=255;(*pixels)[at+3]=cell.coverage[size_t(sy)*width+sx];}
+      const size_t offset=size_t(y+row)*page->image.width+x+col;
+      const size_t src=size_t(sy)*width+sx;
+      if(compact) {
+        (*pixels)[offset*2]=255;
+        (*pixels)[offset*2+1]=cell.coverage[src];
+      } else if(colorGlyph) {
+        std::memcpy(pixels->data()+offset*4,cell.coverage+src*4,4);
+      } else {
+        const size_t at=offset*4;
+        (*pixels)[at]=(*pixels)[at+1]=(*pixels)[at+2]=255;
+        (*pixels)[at+3]=cell.coverage[src];
+      }
     }
     shelf.used+=width+2;
-    page->image.texels=pixels;
-    ++page->image.revision;
     page->cells.push_back({uint16_t(glyph),colorGlyph,(x+1)|((y+1)<<16),width|(height<<16)});
+    page->image.texels=pixels;
+    page->image.grayAlpha=compact;
+    ++page->image.revision;
     output(*page,index);
     return true;
   }

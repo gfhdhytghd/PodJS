@@ -1,5 +1,6 @@
 #include "unused_snapshot_stubs.h"
 #include "gpu_draw_list.h"
+#include "process_memory_budget.h"
 #include "vulkan_gpu.h"
 #include <algorithm>
 #include <bit>
@@ -316,6 +317,42 @@ int main() {
                            &releaseFrame, &releaseCache, &error));
   assert(releasedPixels.expired());
   runtimeFont=true;
+  // Compare all RGBA channels, including padding and the unused background.
+  // A color cell may join a gray page within a frame or in a later frame.
+  {
+    GpuDecodeCache reference, compact;
+    compact.supportsGrayAlpha=true;
+    mockColorGlyph=true;mockGlyphCount=4;
+    auto pair=[&](std::vector<uint32_t> words,bool gray) {
+      GpuFrame a,b;
+      PodDrawList list{words.data(),words.size(),0,0,0};
+      assert(decodeGpuDrawList(runtime,list,1,&a,&reference,&error));
+      assert(decodeGpuDrawList(runtime,list,1,&b,&compact,&error));
+      assert(a.images.size()==1 && b.images.size()==1);
+      const auto& x=a.images[0];const auto& y=b.images[0];
+      assert(!x.grayAlpha && y.grayAlpha==gray);
+      assert(x.stableKey==y.stableKey && x.revision==y.revision);
+      assert(y.pixelBytes()==y.texels->size());
+      assert(x.pixelBytes()==y.pixelBytes()*(gray?2:1));
+      for(size_t i=0;i<x.pixelBytes();++i) {
+        const size_t at=gray?i/4*2+(i%4==3):i;
+        assert(x.texels->at(i)==y.texels->at(at));
+      }
+      return y.texels;
+    };
+    const auto saved=pair({3,(1u<<16)|2,0xffffffff,xy(0,0),0},true);
+    const auto first=*saved;
+    const auto changed=pair({3,(2u<<16)|2,0xffffffff,xy(0,0),0,xy(1,0),1},true);
+    const auto second=*changed;
+    pair({3,(2u<<16)|2,0xffffffff,xy(0,0),0,xy(1,0),3},false);
+    pair({3,(1u<<16)|2,0xffffffff,xy(0,0),2},false);
+    assert(*saved==first && *changed==second);
+    ++mockEpoch;
+    pair({3,(2u<<16)|2,0xffffffff,xy(0,0),1,xy(1,0),3},false);
+    ++mockEpoch;
+    pair({3,(2u<<16)|2,0xffffffff,xy(0,0),3,xy(1,0),0},false);
+    mockEpoch-=2;mockColorGlyph=false;mockGlyphCount=2;
+  }
   assert(decode({3,(2u<<16)|2,0xffffffff,xy(0,0),0,xy(1,0),1}));
   assert(frame.images.size()==1&&frame.images[0].width==16&&frame.images[0].height==16);
   assert(frame.primitives[0].textureKey==frame.primitives[1].textureKey);
@@ -458,4 +495,24 @@ int main() {
   assert(!flightCache.inFlight(pinnedA) && flightCache.glyphPageCount() == 0);
   assert(flightDecode(0, 1, &pressure));
   assert(pressure.images[0].stableKey != pinnedA);
+
+  // A refused color expansion must leave the old glyphs and their revision usable.
+  mockCellW=mockCellH=1;mockColorGlyph=true;mockGlyphCount=4;
+  auto& budget=podjs_memory::process;
+  budget.configure(2048000000);
+  GpuDecodeCache compactCache;
+  compactCache.supportsGrayAlpha=true;
+  const auto decodeOne=[&](uint32_t gid,GpuFrame& out) {
+    const auto words=glyphRun(gid,1);
+    return decodeGpuDrawList(runtime,{words.data(),words.size(),0,0,0},1,&out,&compactCache,&error);
+  };
+  GpuFrame gray, retry;
+  assert(decodeOne(0,gray)&&gray.images[0].grayAlpha);
+  budget.sample(budget.limit(),budget.sampleStart());
+  assert(!decodeOne(3,retry)&&error=="memory_budget_deferred");
+  assert(decodeOne(0,retry)&&retry.images[0].grayAlpha);
+  assert(retry.images[0].texels==gray.images[0].texels&&retry.images[0].revision==gray.images[0].revision);
+  budget.sample(45000000,budget.sampleStart());
+  assert(decodeOne(3,retry)&&!retry.images[0].grayAlpha);
+  assert(retry.images[0].revision==gray.images[0].revision+1);
 }

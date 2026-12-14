@@ -42,13 +42,20 @@ by immutable font epoch and virtual gid. This separates slot/size/weight and
 preserves old frame references when an LRU entry is evicted. Metadata, compressed
 seeds, mapped TTF pages and externally pinned cells are additional memory.
 
-Android packs cells into 4x4 RGBA pages, separated by one-pixel replicated edges.
-The converted-page LRU retains at most 16 MiB; pages referenced in the current
-frame are pinned. A frame that exceeds this budget declines GPU decoding so the
-existing software fallback remains available. One finalized page snapshot per
-frame avoids a whole-page copy per new glyph; previously returned immutable
-snapshots trigger copy-on-write. Older snapshots retained outside the LRU are
-additional transient memory. Font epochs prevent stale pages after a font change.
+Android sizes a new page for four rows and four columns of its first padded
+cell. A shelf can also hold smaller glyphs. A one-pixel border replicates the
+edge of each cell. A Vulkan device with the required RG8 format support stores
+monochrome pages as two channels, gray and alpha. The image view repeats gray
+into RGB before filtering. Adding a color glyph expands the page to RGBA and
+preserves the UVs, padding and unused texels. Other devices use RGBA throughout.
+
+Eviction counts the full RGBA size even for a compact page. The limit is
+2,000,000 bytes with a process budget and 16 MiB otherwise. Pages used by the
+current or in-flight frames are pinned. The process ledger charges the actual
+buffers, including older immutable snapshots kept alive during copy-on-write.
+A failed expansion leaves the existing page valid. Frames that exceed the GPU
+cache budget can use the software fallback when memory permits. Font epochs
+prevent stale pages after a font change.
 
 The shader keeps glyph-local UVs and the original fixed-point coverage sampling,
 clamps to the original cell and only then adds the page origin. This avoids page
@@ -59,7 +66,7 @@ additional memory. CPU/page/GPU limits are retention limits, not a process RSS c
 
 `PodJSPerf glyphCache` reports decoded CPU bytes/cells, source/seed bytes,
 hits/misses, materialization time (inflate + source verification + raw raster),
-and RGBA page bytes/count. `frameWindow` retains existing upload/fence/GPU timing.
+and the actual page bytes/count. `frameWindow` retains existing upload/fence/GPU timing.
 
 ## Validation and reproduction
 

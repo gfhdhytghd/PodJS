@@ -1796,7 +1796,10 @@ void VulkanRenderer::trimMemory(){
   if(!drain())return;
   for(auto& entry:textureCache_)destroyTexture(&entry.second);
   textureCache_.clear();collectRetiredTextures();
+  // This format capability belongs to the physical device, not a cache entry.
+  const bool supportsGrayAlpha=decodeCache_.supportsGrayAlpha;
   decodeCache_=GpuDecodeCache{};
+  decodeCache_.supportsGrayAlpha=supportsGrayAlpha;
   for (auto& slot : frames_) {
     destroyStaging(slot);
     slot.images.clear();
