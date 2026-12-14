@@ -82,12 +82,20 @@ final class PodVideoDirectOutput {
         return right > left && bottom > top ? new Rect(left, top, right, bottom) : null;
     }
 
+    // A separate SurfaceView overlay is not guaranteed to inherit the same
+    // parent transform as the guest on every compositor. Use the texture then.
+    static boolean supportsViewport(View view) {
+        return view.getParent() instanceof FrameLayout
+                && ((View)view.getParent()).getScaleX() == 1
+                && ((View)view.getParent()).getScaleY() == 1;
+    }
+
     /** Called by the existing progress clock; it never installs a frame callback. */
     void update(ExoPlayer owner, TextureView view, Matrix matrix, boolean steady, long generation) {
         boolean eligible = steady && owner != null && view != null && view.isHardwareAccelerated()
                 && view.isAttachedToWindow() && view.isShown() && view.getWindowVisibility() == View.VISIBLE && view.isAvailable()
                 && view.getAlpha() == 1 && view.getTranslationX() == 0 && view.getTranslationY() == 0
-                && view.getParent() instanceof FrameLayout
+                && supportsViewport(view)
                 && contentRect(matrix, view.getWidth(), view.getHeight(), coefficients, nextContent);
         if (!eligible || layer != null && (owner != player || view != texture || !nextContent.equals(content))) {
             interactive(eligible ? "output_changed" : "ineligible");

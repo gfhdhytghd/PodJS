@@ -22,6 +22,16 @@ final class PodMediaStartupPreview {
     PodMediaStartupPreview(Context context,Handler main,PodMediaPrefixCache cache){this.context=context;this.main=main;this.cache=cache;}
     private float viewportDensity = Float.NaN;
     void setViewportDensity(float density) { viewportDensity = density; }
+    private float viewportScaleX = 1, viewportScaleY = 1;
+    void setViewportScale(float x, float y) {
+        viewportScaleX = x;
+        viewportScaleY = y;
+        if (image == null) return;
+        image.setPivotX(-image.getLeft());
+        image.setPivotY(-image.getTop());
+        image.setScaleX(x);
+        image.setScaleY(y);
+    }
     void attach(ViewGroup parent){this.parent=parent;}
     static void mark(String stage){android.util.Log.i("PodJSPerf","startup stage="+stage+" atMs="+android.os.SystemClock.elapsedRealtime()+" epochMs="+System.currentTimeMillis());}
     // Called on the stream worker. Only a verified complete-store path is accepted.
@@ -46,7 +56,9 @@ final class PodMediaStartupPreview {
             // Overlay bounds are native pixels. No guest commit or parent measure
             // is needed, and later JS/video children cannot cover the preview.
             int left=Math.round((float)bounds.optDouble("x")*density),top=Math.round((float)bounds.optDouble("y")*density);
-            image.layout(left,top,left+width,top+height);parent.getOverlay().add(image);
+            image.layout(left,top,left+width,top+height);
+            setViewportScale(viewportScaleX, viewportScaleY);
+            parent.getOverlay().add(image);
             android.graphics.Matrix transform=PodVideoServices.videoTransform(width,height,pixels.getWidth(),pixels.getHeight(),0,"standard",0,0);
             transform.preScale(width/(float)image.getDrawable().getIntrinsicWidth(),height/(float)image.getDrawable().getIntrinsicHeight());image.setImageMatrix(transform);
             PodSplash splash=PodSplash.of(context);if(splash!=null)splash.previewPresented();

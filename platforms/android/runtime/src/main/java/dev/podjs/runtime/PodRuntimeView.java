@@ -714,7 +714,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             screenCheckpointRegistered = true;
         }
         if (getParent() instanceof ViewGroup) {
-            services.attachVideo((ViewGroup) getParent());
+            services.attachVideo((ViewGroup) getParent(), this);
             services.attachMediaSurfaces((ViewGroup)getParent(),new PodMediaSurfaceServices.TextureSink(){
                 public int write(int handle,int[] pixels,int width,int height,boolean linear){int result=host==0?-1:nativeMediaTexture(host,handle,pixels,width,height,linear);requestFrame();return result;}
                 public void free(int handle){if(host!=0)nativeFreeMediaTexture(host,handle);}
@@ -750,7 +750,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         final boolean round = getResources().getConfiguration().isScreenRound();
         final float systemDensity = getResources().getDisplayMetrics().density;
         final float density = PodDisplay.density(round, width, systemDensity);
-        services.setViewportDensity(density);
+        services.setViewportDensity(density, width, height, round);
         Context inputContext = getContext();
         if (density != systemDensity) {
             Configuration override = new Configuration();

@@ -318,7 +318,10 @@ final class PodServices implements Closeable {
     void videoPagerInput(android.view.MotionEvent event) { videoSessions.pagerInput(event); }
     private float viewportDensity = Float.NaN;
 
-    void setViewportDensity(float density) {
+    private PodVideoViewport videoViewport;
+
+    void setViewportDensity(float density, int width, int height, boolean round) {
+        if (videoViewport != null) videoViewport.boot(width, height, density, round);
         viewportDensity = density;
         video.setViewportDensity(density);
         videoSessions.setViewportDensity(density);
@@ -326,11 +329,19 @@ final class PodServices implements Closeable {
         if (mediaPrefixCache.startupPreview != null) mediaPrefixCache.startupPreview.setViewportDensity(density);
     }
 
-    void attachVideo(android.view.ViewGroup parent) {
-        video.attachToParent(parent);
-        videoSessions.attachToParent(parent);
+    void attachVideo(android.view.ViewGroup parent, android.view.View guest) {
         PodMediaStartupPreview preview = new PodMediaStartupPreview(context, main, mediaPrefixCache);
         preview.attach(parent);
+        PodVideoViewport layer = new PodVideoViewport(parent, guest, preview, () -> main.post(() -> {
+            if (closed) return;
+            video.onViewportScaled();
+            videoSessions.onViewportScaled();
+        }));
+        videoViewport = layer;
+        // Do not mutate the parent while it is dispatching onAttachedToWindow.
+        main.post(() -> { if (!closed && layer == videoViewport) layer.install(); });
+        video.attachToParent(layer);
+        videoSessions.attachToParent(layer);
         if (Float.isFinite(viewportDensity)) preview.setViewportDensity(viewportDensity);
         mediaPrefixCache.startupPreview = preview;
     }
@@ -1331,6 +1342,7 @@ final class PodServices implements Closeable {
         if(request.dialog != null) request.dialog.dismiss();
     }
     @Override public void close() {
+        if (videoViewport != null) main.post(videoViewport::dispose);
         unsubscribeMemory.run();
         closed=true;unsubscribeData.run();
         if(debugExternalSink!=null)try {Class.forName("dev.podjs.debug.PodDebugExternal").getMethod("close",java.util.function.Consumer.class).invoke(null,debugExternalSink);}catch(Exception ignored){} finally{debugExternalSink=null;}

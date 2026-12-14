@@ -120,6 +120,8 @@ public final class PodVideoServices implements AutoCloseable {
         density = PodDisplay.density(this.context.getResources());
     }
 
+    void onViewportScaled() { direct.interactive(); }
+
     void setViewportDensity(float density) { this.density = density; }
 
     /** Installs a non-interactive video texture below the transparent PodJS controls. */
@@ -405,7 +407,7 @@ public final class PodVideoServices implements AutoCloseable {
             shot=Bitmap.createBitmap(1,1,Bitmap.Config.ARGB_8888);
             shot.eraseColor(android.graphics.Color.BLACK);
         } else {
-            PodRuntimeView pod=null;
+            PodRuntimeView pod=parent instanceof PodVideoViewport ? ((PodVideoViewport)parent).runtime() : null;
             for(int i=0;i<parent.getChildCount();i++)if(parent.getChildAt(i) instanceof PodRuntimeView){pod=(PodRuntimeView)parent.getChildAt(i);break;}
             if(pod==null)throw new IllegalStateException("pod_surface_unavailable");
             shot=pod.getBitmap();if(shot==null)throw new IllegalStateException("backdrop_unavailable");

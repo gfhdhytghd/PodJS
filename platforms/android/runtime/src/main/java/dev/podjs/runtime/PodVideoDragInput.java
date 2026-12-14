@@ -9,19 +9,21 @@ final class PodVideoDragInput {
     private float downX, downY, currentX, currentY;
     private boolean down, armed;
 
-    boolean accept(MotionEvent event) {
+    boolean accept(MotionEvent event) { return accept(event, 1, 1); }
+
+    boolean accept(MotionEvent event, float scaleX, float scaleY) {
         switch (event.getActionMasked()) {
             case MotionEvent.ACTION_DOWN:
                 pointerId = event.getPointerId(0);
-                downX = currentX = event.getX(0);
-                downY = currentY = event.getY(0);
+                downX = currentX = event.getX(0) / scaleX;
+                downY = currentY = event.getY(0) / scaleY;
                 down = true; armed = false;
                 return false;
             case MotionEvent.ACTION_MOVE:
                 int index = event.findPointerIndex(pointerId);
                 if (!down || event.getPointerCount() != 1 || index < 0) { disarm(); return false; }
-                currentX = event.getX(index);
-                currentY = event.getY(index);
+                currentX = event.getX(index) / scaleX;
+                currentY = event.getY(index) / scaleY;
                 return armed;
             case MotionEvent.ACTION_POINTER_DOWN:
             case MotionEvent.ACTION_UP:

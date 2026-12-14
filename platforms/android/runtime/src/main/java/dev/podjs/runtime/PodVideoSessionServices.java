@@ -167,6 +167,8 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         }
     }
 
+    void onViewportScaled() { for (Session session : sessions.values()) session.direct.interactive(); }
+
     void setViewportDensity(float density) { this.density = density; }
 
     void attachToParent(ViewGroup host) {
@@ -1010,7 +1012,11 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                     decoded?(target.hasCachedFrame()?"cached":"live"):"none");
             }
         }
-        if (dragInput.accept(event) && dragFrom != null && dragTo != null && dragBounds != null)
+        // The runtime receives window pixels. Pager distances and offsets are
+        // measured in the retained video layer's unscaled pixel coordinates.
+        PodVideoViewport layer = parent instanceof PodVideoViewport ? (PodVideoViewport)parent : null;
+        if (dragInput.accept(event, layer == null ? 1 : layer.getScaleX(), layer == null ? 1 : layer.getScaleY())
+                && dragFrom != null && dragTo != null && dragBounds != null)
             drawDrag();
     }
 
