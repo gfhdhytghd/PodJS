@@ -51,10 +51,36 @@ const normalized=(sql:string)=>sql.replace(/^CREATE TRIGGER IF NOT EXISTS /i,'CR
  * differs. Compare exact text conservatively; never collapse quoted content. */
 export async function stableSqlTriggers(db:ProjectionSql,definitions:readonly string[],prefix:Statement[]=[]){
  const statements:Statement[]=[...prefix];let unchanged=0;
- for(const sql of definitions){const name=/^CREATE TRIGGER(?: IF NOT EXISTS)? ([a-zA-Z_][a-zA-Z0-9_]*)\b/i.exec(sql)?.[1];if(!name)throw Error('invalid_trigger_definition');
-  const old=(await db.query("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",[name]))[0];
-  if(typeof old?.sql==='string'&&normalized(String(old.sql))===normalized(sql)){unchanged++;continue;}
-  if(typeof old?.sql==='string')statements.push({sql:`DROP TRIGGER ${identifier(name)}`});statements.push({sql});
+ for(let start=0;start<definitions.length;start+=16){
+  const batch=definitions.slice(start,start+16).map(sql=>{
+   const name=/^CREATE TRIGGER(?: IF NOT EXISTS)? ([a-zA-Z_][a-zA-Z0-9_]*)\b/i.exec(sql)?.[1];
+   if(!name)throw Error('invalid_trigger_definition');
+   return {name,sql};
+  });
+  const stored=new Map<string,string>();
+  if(batch.length>1){
+   // Bound the combined reply. A missing name may also mean a partial
+   // host reply, so only positive, complete definitions can skip a read.
+   try{
+    const rows=await db.query(
+     `SELECT name,CASE WHEN length(CAST(sql AS BLOB))<=8192 THEN sql END AS sql
+      FROM sqlite_master WHERE type='trigger' AND name IN (${batch.map(()=>'?').join(',')})`,
+     batch.map(item=>item.name));
+    for(const row of rows){
+     if(typeof row.name==='string'&&typeof row.sql==='string')stored.set(row.name,row.sql);
+    }
+   }catch(error){
+    if(!/query result too large/i.test(String(error)))throw error;
+   }
+  }
+  for(const {sql,name} of batch){
+   const old=stored.get(name)??(await db.query("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",[name]))[0]?.sql;
+   if(typeof old==='string'){
+    if(normalized(old)===normalized(sql)){unchanged++;continue;}
+    statements.push({sql:`DROP TRIGGER ${identifier(name)}`});
+   }
+   statements.push({sql});
+  }
  }
  if(statements.length)await db.transaction(statements);return {ddl:statements.length-prefix.length,unchanged};
 }
