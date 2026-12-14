@@ -49,9 +49,13 @@ public class PodVideoDirectOutputTest {
         Surface playingSurface;
         boolean playing = true;
         int textureBinds;
+        final java.util.List<String> teardown = new java.util.ArrayList<>();
         final ExoPlayer player = (ExoPlayer) Proxy.newProxyInstance(ExoPlayer.class.getClassLoader(),
                 new Class<?>[]{ExoPlayer.class}, (proxy, method, args) -> {
                     switch (method.getName()) {
+                        case "stop": case "clearVideoSurface": case "clearMediaItems":
+                            assertTrue("output removed before " + method.getName(), output.hasLayer());
+                            teardown.add(method.getName()); return null;
                         case "isPlaying": return playing;
                         case "getVideoSize": return new androidx.media3.common.VideoSize(1920,1080);
                         case "addAnalyticsListener": frames=(AnalyticsListener)args[0]; return null;
@@ -90,6 +94,25 @@ public class PodVideoDirectOutputTest {
             callback.surfaceCreated(wrapped);
             assertSame(actual,playingSurface);
             return layer;
+        }
+    }
+
+    @Test public void replacementAndHandoffDetachTheDecoderBeforeDestroyingTheSurface() {
+        for(boolean handoff : new boolean[]{false,true}){
+            Fixture f=new Fixture();
+            FrameLayout directLayer=f.prepare();
+            PodVideoServices service=new PodVideoServices(f.context,new PodVideoDecoderBudget(2));
+            ReflectionHelpers.setField(service,"player",f.player);
+            ReflectionHelpers.setField(service,"direct",f.output);
+            ReflectionHelpers.callInstanceMethod(service,"detachPlayer",
+                ReflectionHelpers.ClassParameter.from(boolean.class,handoff));
+            assertEquals(handoff?java.util.List.of("clearVideoSurface"):
+                java.util.List.of("stop","clearVideoSurface","clearMediaItems"),f.teardown);
+            assertNull(directLayer.getParent());
+            assertNull(f.frames);
+            assertFalse(f.output.hasLayer());
+            service.close();
+            Fixture.advance(30);
         }
     }
 

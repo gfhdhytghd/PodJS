@@ -491,7 +491,6 @@ public final class PodVideoServices implements AutoCloseable {
             +" decoderRendered="+(counters==null?-1:counters.renderedOutputBufferCount)+" decoderDropped="+(counters==null?-1:counters.droppedBufferCount)+" decoderSkipped="+(counters==null?-1:counters.skippedOutputBufferCount));
     }
     private void detachPlayer(boolean keepPlaying){
-        direct.discard(false);
         appliedVideoMatrix = null;
         if(admissionRetry!=null)admissionRetry.detachObserver();
         if(!keepPlaying){
@@ -517,6 +516,9 @@ public final class PodVideoServices implements AutoCloseable {
                 else if(analytics!=null){analytics.retireDecoder();previous.removeAnalyticsListener(analytics);previous.removeAnalyticsListener(analytics.playbackStats);}
             }
         }
+        // Removing a direct SurfaceView destroys its BufferQueue. Wait until
+        // clearVideoSurface has detached the renderer, including on handoff.
+        direct.discard(false);
         // The service keeps the observer attached across a background handoff.
         analytics=null;playbackService=null;
         playerListener=null;

@@ -2,14 +2,7 @@ package dev.podjs.runtime;
 
 import android.content.Context;
 import android.media.AudioTrack;
-import android.os.Build;
-import android.os.Handler;
 import android.os.SystemClock;
-import androidx.media3.exoplayer.Renderer;
-import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
-import androidx.media3.exoplayer.video.MediaCodecVideoRenderer;
-import androidx.media3.exoplayer.video.VideoRendererEventListener;
-import java.util.ArrayList;
 import androidx.media3.exoplayer.DefaultRenderersFactory;
 import androidx.media3.exoplayer.audio.AudioSink;
 import androidx.media3.exoplayer.audio.DefaultAudioSink;
@@ -57,32 +50,8 @@ final class PodVideoAudioStop {
         return renderers(context,owner,identity,generation,priority,null);
     }
     DefaultRenderersFactory renderers(Context context,String owner,Object identity,java.util.function.LongSupplier generation,java.util.function.IntSupplier priority,PodVideoAnalytics analytics) {
-        final boolean watchR = Build.VERSION.SDK_INT == Build.VERSION_CODES.R
-            && context.getPackageManager().hasSystemFeature(android.content.pm.PackageManager.FEATURE_WATCH);
         return new DefaultRenderersFactory(context){
-            @Override protected androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Factory getCodecAdapterFactory(){return new PodVideoCodecAdapters(super.getCodecAdapterFactory(),owner,identity,generation,priority,analytics,watchR);}
-            @Override protected void buildVideoRenderers(Context context,int extensionMode,
-                    MediaCodecSelector selector,boolean fallback,Handler handler,
-                    VideoRendererEventListener listener,long joiningMs,ArrayList<Renderer> out) {
-                if (!watchR || extensionMode != EXTENSION_RENDERER_MODE_OFF) {
-                    super.buildVideoRenderers(context,extensionMode,selector,fallback,handler,listener,joiningMs,out);
-                    return;
-                }
-                // On Android 11 watch decoders a flush while disabling a track
-                // can poison the subsequent stop. Release through Media3 on the
-                // playback thread instead. Seeks and loops still use its normal
-                // enabled-renderer logic and the adapter owns the real permit.
-                out.add(new MediaCodecVideoRenderer(context,getCodecAdapterFactory(),selector,joiningMs,
-                        fallback,handler,listener,MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY) {
-                    @Override protected boolean flushOrReleaseCodec() {
-                        if (getState() != Renderer.STATE_DISABLED || getCodec() == null) {
-                            return super.flushOrReleaseCodec();
-                        }
-                        releaseCodec();
-                        return true;
-                    }
-                });
-            }
+            @Override protected androidx.media3.exoplayer.mediacodec.MediaCodecAdapter.Factory getCodecAdapterFactory(){return new PodVideoCodecAdapters(super.getCodecAdapterFactory(),owner,identity,generation,priority,analytics);}
             @Override protected AudioSink buildAudioSink(Context c,boolean floating,boolean playbackParams) {
                 AudioSink delegate=new DefaultAudioSink.Builder(c).setEnableFloatOutput(floating)
                     .setEnableAudioTrackPlaybackParams(playbackParams)

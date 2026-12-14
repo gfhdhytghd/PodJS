@@ -1499,7 +1499,6 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         }
 
         void resetPlayer() {
-            direct.discard(false);
             PodSessionPlaybackService.detach(context,this);
             cancelAdmissionRetry();
             PodVideoCodecGate.PROCESS.unregister(this);
@@ -1516,10 +1515,13 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             ExoPlayer previous = player; player = null; audioStop=null;
             if (previous != null) {
                 try { previous.stop(); } catch (RuntimeException ignored) { }
-                try { previous.clearVideoTextureView(videoView); } catch (RuntimeException ignored) { }
+                // The active output can be a direct Surface, not the retained
+                // texture. Detach it before removing its SurfaceView.
+                try { previous.clearVideoSurface(); } catch (RuntimeException ignored) { }
+                direct.discard(false);
                 previous.release();
                 if(analytics!=null)analytics.retireDecoder();
-            }
+            } else direct.discard(false);
             PodMediaMemoryAccounting.close(bufferCharge);bufferCharge=null;
             if (decoderLease) { decoderLease = false; decoderBudget.release(); }
             hasRenderedFirstFrame = false;hasUpdatedFrame=false;resetGeometryWait();
