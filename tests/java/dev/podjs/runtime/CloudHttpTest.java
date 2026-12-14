@@ -49,6 +49,12 @@ public final class CloudHttpTest {
             http.execute("http.download",new JSONObject().put("url",base+"/foreign-redirect").put("path","foreign").put("headers",new JSONObject().put("Authorization","fixture-secret")));
             if(forwarded.get()!=null)throw new AssertionError("cross-origin authorization leaked");
             expectFailure(http,new JSONObject().put("url",base+"/foreign-redirect").put("path","post-redirect").put("method","POST"),"cross_origin_post_redirect");
+            JSONObject inline=http.execute("http.download",new JSONObject().put("url",base+"/large").put("path","inline").put("inlineMaxBytes",2048));
+            if(inline.getInt("size")!=2048||!Arrays.equals(java.util.Base64.getDecoder().decode(inline.getString("inlineBase64")),new byte[2048])
+               ||new File(root,"inline").exists())throw new AssertionError("short response was not returned inline");
+            JSONObject file=http.execute("http.download",new JSONObject().put("url",base+"/large").put("path","spill").put("inlineMaxBytes",2047));
+            if(file.has("inlineBase64")||!Arrays.equals(Files.readAllBytes(new File(root,"spill").toPath()),new byte[2048]))
+                throw new AssertionError("response over the requested limit was not stored intact");
             JSONObject accepted=http.execute("http.download",new JSONObject().put("url",base+"/error").put("path","accepted").put("acceptHttpErrors",true));
             if(accepted.getInt("status")!=500||!Files.readString(new File(root,"accepted").toPath()).equals("error"))throw new AssertionError("accepted HTTP error body changed");
             long start=System.nanoTime();expectFailure(http,new JSONObject().put("url",base+"/stall").put("path","stall").put("callTimeoutMs",80),null);

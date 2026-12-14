@@ -34,7 +34,15 @@ cat > "$task_tmp/android/content/Context.java" <<'JAVA'
 package android.content; public class Context {}
 JAVA
 cat > "$task_tmp/android/util/Base64.java" <<'JAVA'
-package android.util; public class Base64 { public static final int DEFAULT=0; public static byte[] decode(String value,int flags){return java.util.Base64.getMimeDecoder().decode(value);} }
+package android.util;
+public class Base64 {
+  public static final int DEFAULT=0, NO_WRAP=2;
+  public static byte[] decode(String value,int flags){return java.util.Base64.getMimeDecoder().decode(value);}
+  public static String encodeToString(byte[] input,int offset,int length,int flags){
+    if(flags!=NO_WRAP)throw new AssertionError("unexpected Base64 options");
+    return java.util.Base64.getEncoder().encodeToString(java.util.Arrays.copyOfRange(input,offset,offset+length));
+  }
+}
 JAVA
 cat > "$task_tmp/dev/podjs/runtime/PodTakeover.java" <<'JAVA'
 package dev.podjs.runtime; public class PodTakeover {static java.io.File root; static java.io.File filesRoot(android.content.Context context){return root;} }
