@@ -858,6 +858,7 @@ bool VulkanRenderer::prepareImageUploads(
     const GpuImage* source{};
     uint64_t key{};
     VkDeviceSize offset{};
+    uint64_t reuseKey{kWhiteTextureKey};
   };
   std::vector<Pending> pending;
   std::unordered_set<uint64_t> pendingKeys;
@@ -909,18 +910,28 @@ bool VulkanRenderer::prepareImageUploads(
   collectRetiredTextures();
   if (const uint64_t limit = podjs_memory::process.limit()) {
     // A row just outside the clip can re-enter on the next drag. Retain only
-    // textures still owned by this snapshot, never their decoded CPU pixels.
+    // images owned by this snapshot or glyph pages owned by the decoder.
+    // No additional CPU pixels are pinned by this history.
     // These remain ordinary eviction candidates, charged to the same budget.
     constexpr uint64_t handleBit = uint64_t{1} << 63;
     constexpr uint64_t historyCap = 1536 * 1024;
     const bool allowHistory = !warming && pendingTextureBytes <= 512 * 1024 &&
-        std::any_of(frameImages.begin(), frameImages.end(), [](const auto& image) {
-          return (image.stableKey & handleBit) != 0;
-        }) &&
+        !frameImages.empty() &&
         podjs_memory::process.available(podjs_memory::Graphics) >= 8 * 1024 * 1024 &&
         limit > 16000000 && podjs_memory::process.upper() <= limit - 16000000;
-    size_t kept = 0;
+    size_t keptHandles = 0, keptPages = 0;
     uint64_t keptBytes = 0;
+    auto stillOwned = [&](const TextureResource& texture) {
+      if (texture.coverage) {
+        return keptPages < 12 && decodeCache_.hasGlyphPage(texture.key, texture.revision);
+      }
+      if (keptHandles >= 12 || !(texture.key & handleBit)) return false;
+      const int32_t handle = static_cast<int32_t>(static_cast<uint32_t>(texture.key));
+      PodTextureView view{};
+      return resources.texture(handle, &view) == 0 && view.handle == handle &&
+             texture.revision == view.revision && texture.width == view.width &&
+             texture.height == view.height && texture.linear == (view.linear != 0);
+    };
     for (auto it = textureCache_.begin(); it != textureCache_.end();) {
       auto& texture = it->second;
       if (warming || warmKeys_.count(it->first) || requestedKeys.count(it->first) ||
@@ -928,16 +939,26 @@ bool VulkanRenderer::prepareImageUploads(
         ++it;
         continue;
       }
-      if (allowHistory && kept < 12 && texture.budgetBytes <= historyCap - keptBytes &&
-          (it->first & handleBit) && texture.ready && !texture.speculative &&
-          frameSerial_ - texture.lastUsedFrame <= 48) {
-        const int32_t handle = static_cast<int32_t>(static_cast<uint32_t>(it->first));
-        PodTextureView view{};
-        if (resources.texture(handle, &view) == 0 && view.handle == handle &&
-            texture.revision == view.revision && texture.width == view.width &&
-            texture.height == view.height && texture.linear == (view.linear != 0)) {
-          ++kept;
-          keptBytes += texture.budgetBytes;
+      if (allowHistory && texture.budgetBytes <= historyCap - keptBytes &&
+          texture.ready && !texture.speculative && frameSerial_ - texture.lastUsedFrame <= 48 &&
+          stillOwned(texture)) {
+        if (texture.coverage) ++keptPages;
+        else ++keptHandles;
+        keptBytes += texture.budgetBytes;
+        ++it;
+        continue;
+      }
+      // Match only resources about to be evicted and no longer referenced
+      // by a submitted slot. Large batches keep the linear eviction path.
+      if (allowHistory && texture.ready && !texture.speculative && !texture.coverage &&
+          !pending.empty() && pending.size() <= 8) {
+        auto upload = std::find_if(pending.begin(), pending.end(), [&](const Pending& next) {
+          return next.reuseKey == kWhiteTextureKey && !next.source->coverage &&
+                 texture.width == next.source->width && texture.height == next.source->height &&
+                 texture.linear == next.source->linear;
+        });
+        if (upload != pending.end()) {
+          upload->reuseKey = it->first;
           ++it;
           continue;
         }
@@ -1001,9 +1022,10 @@ bool VulkanRenderer::prepareImageUploads(
   for (const Pending& upload : pending) {
     std::memcpy(static_cast<uint8_t *>(frame().stagingMapped) + upload.offset,
                 upload.source->rgba->data(), upload.source->rgba->size());
-    // Only reuse an evicted speculative image after all submission slots
-    // referencing it have completed. Its view, sampler and budget stay valid.
-    auto reusable = textureCache_.end();
+    // Budget eviction above may already have freed the proposed image.
+    // Reuse its allocation and descriptors only, never its old pixels.
+    auto reusable = upload.reuseKey == kWhiteTextureKey
+        ? textureCache_.end() : textureCache_.find(upload.reuseKey);
     if (warming) {
       reusable = std::find_if(textureCache_.begin(), textureCache_.end(), [&](const auto& entry) {
         const auto& texture = entry.second;

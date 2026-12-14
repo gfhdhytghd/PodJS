@@ -107,13 +107,16 @@ resource or waiting every preceding frame. Descriptor use is two sets per
 version (pool capacity remains 4096).
 
 On budgeted Android hosts, short reverse drags can reuse up to 12 recently
-clipped images (at most 1.5 MiB of actual Vulkan allocation). A draw must
-still reference an image and its resource snapshot must still own each
-retained handle with matching revision, dimensions and filtering. History
+clipped images and 12 glyph pages (at most 1.5 MiB of Vulkan allocation in
+total). A draw must still reference images or glyphs. Its resource snapshot
+must still own each retained handle with matching revision, dimensions and
+filtering. Glyph pages must match the decoder's current page revision. History
 expires after 48 draw-list submissions. Large uploads, low graphics or
 process headroom, and explicit trimming release this history as fences allow.
 These entries share the cache and process quotas above and remain eligible
-for ordinary eviction. The unbudgeted path is unchanged.
+for ordinary eviction. A retired allocation can serve a new row of matching
+dimensions and filtering after all referencing fences complete. This always
+records a new upload. The unbudgeted path is unchanged.
 
 The decode cache's 16 MiB page LRU pins the current decode **and all submitted
 slots**. A font epoch change does not prune an in-flight page. Slot retirement

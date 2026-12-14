@@ -190,10 +190,23 @@ void GpuDecodeCache::pruneStale(GpuResourceSource runtime) {
 // Pages grow during decoding. All draw commands must refer to the final
 // immutable snapshot, including glyphs emitted before a later cell was added.
 void GpuDecodeCache::finishFrame(GpuFrame *frame) {
-  for(auto &image:frame->images) for(const auto &p:pages_) if(image.stableKey==p.image.stableKey) {image.rgba=p.image.rgba;image.revision=p.image.revision;break;}
-  std::vector<GpuImage> unique;
-  for(const auto &image:frame->images) if(std::none_of(unique.begin(),unique.end(),[&](const GpuImage &known){return known.stableKey==image.stableKey;})) unique.push_back(image);
-  frame->images=std::move(unique);
+  auto& images=frame->images;
+  size_t count=0;
+  for(auto& image:images) {
+    if(image.glyphSize) {
+      // Paged glyphs are recorded once, on their first use during decoding.
+      for(const auto& page:pages_) if(image.stableKey==page.image.stableKey) {
+        image.rgba=page.image.rgba;
+        image.revision=page.image.revision;
+        break;
+      }
+    } else if(std::any_of(images.begin(),images.begin()+count,[&](const auto& prior) {
+      return prior.stableKey==image.stableKey;
+    }))continue;
+    if(&images[count]!=&image)images[count]=std::move(image);
+    ++count;
+  }
+  images.resize(count);
 }
 
 bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
@@ -236,22 +249,31 @@ bool GpuDecodeCache::get(GpuResourceSource runtime, uint32_t slot, GpuImage *out
   return true;
 }
 bool GpuDecodeCache::getGlyph(GpuResourceSource runtime, uint32_t slot,
-                              uint32_t glyph, GpuImage *out,
-                              std::string *error) {
-  PodFontView f{};
-  if (runtime.font( slot, &f) != 0 || !f.bitmap ||
-      glyph >= f.glyph_count)
+                              uint32_t glyph, const PodFontView& f, uint64_t epoch,
+                              GpuImage *out, bool& firstOnPage, std::string *error) {
+  firstOnPage=true;
+  if (!f.bitmap || glyph >= f.glyph_count)
     return bad(nullptr, error, "glyph unavailable");
   uint32_t density = std::max(1u, f.raster_density),
            width = f.cell_width * density, height = f.cell_height * density;
-  const uint64_t epoch=runtime.epoch(slot);
   if(epoch) {
+    auto& hint=glyphHints_[(glyph+slot*131u)%glyphHints_.size()];
     auto output=[&](Page &p,size_t cell) {
+      hint={static_cast<uint16_t>(&p-pages_.data()),static_cast<uint16_t>(cell)};
+      firstOnPage=p.pinned!=frame_;
       p.last=++clock_;p.pinned=frame_;*out=p.image;
       const uint32_t x=uint32_t(cell%4)*(p.cellW+2)+1,y=uint32_t(cell/4)*(p.cellH+2)+1;
       out->glyphOrigin=x|(y<<16);out->glyphSize=p.cellW|(p.cellH<<16);
       out->colorGlyph=p.colors[cell];
     };
+    if(hint.page<pages_.size()) {
+      auto& known=pages_[hint.page];
+      if(known.image.slot==slot && known.epoch==epoch && hint.cell<known.glyphs.size() &&
+          known.glyphs[hint.cell]==glyph) {
+        output(known,hint.cell);
+        return true;
+      }
+    }
     Page *page=nullptr;
     for(auto &p:pages_) if(p.image.slot==slot&&p.epoch==epoch) {
       auto known=std::find(p.glyphs.begin(),p.glyphs.end(),uint16_t(glyph));
@@ -513,10 +535,12 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
       if (i + stride * n > list.word_count)
         return bad(out, error, "truncated GLYPH_RUN_XFORM glyphs");
       PodFontView font{};if(runtime.font(slot,&font)!=0)return bad(out,error,"font unavailable");
+      const uint64_t epoch = n ? runtime.epoch(slot) : 0;
       for (uint32_t g = 0; g < n; g++) {
         const uint32_t gid = w[i + g * stride + stride - 1] & 65535;
         GpuImage image{};
-        if (!cache->getGlyph(runtime, slot, gid, &image, error))
+        bool firstOnPage;
+        if (!cache->getGlyph(runtime, slot, gid, font, epoch, &image, firstOnPage, error))
           return false;
         const uint32_t glyphColor=image.colorGlyph?(color|0xffffffu):color;
         const FloatVertex anchor = readVertex(i + g * stride, glyphColor);
@@ -567,7 +591,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
           }
           return appendPrimitive(std::move(tri));
         };
-        appendImage(std::move(image));
+        if (firstOnPage) appendImage(std::move(image));
         if (precise ? !appendGlyphTriangle(0, 1, 3)
                     : (!appendGlyphTriangle(0, 1, 2) || !appendGlyphTriangle(0, 2, 3)))
           return bad(out, error, "rounded clip table capacity exceeded");
@@ -583,10 +607,12 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
         return bad(out, error, "font unavailable");
       if (i + 2 * n > list.word_count)
         return bad(out, error, "truncated GLYPH_RUN glyphs");
+      const uint64_t epoch = n ? runtime.epoch(slot) : 0;
       for (uint32_t g = 0; g < n; g++) {
         uint32_t gid = w[i + g * 2 + 1] & 65535;
         GpuImage image{};
-        if (!cache->getGlyph(runtime, slot, gid, &image, error))
+        bool firstOnPage;
+        if (!cache->getGlyph(runtime, slot, gid, font, epoch, &image, firstOnPage, error))
           return false;
         GpuPrimitive q{};
         q.type = image.colorGlyph?GpuPrimitiveType::TexQuad:GpuPrimitiveType::GlyphRun;
@@ -604,7 +630,7 @@ bool decodeGpuDrawList(GpuResourceSource runtime, const PodDrawList &list,
         q.vertex[0].v = 0;
         q.vertex[1].u = 1;
         q.vertex[1].v = 1;
-        appendImage(std::move(image));
+        if (firstOnPage) appendImage(std::move(image));
         if (!appendPrimitive(std::move(q)))
           return bad(out, error, "rounded clip table capacity exceeded");
       }

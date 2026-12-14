@@ -15,6 +15,7 @@ static const PodTextureView *textureOverride = nullptr;
 static bool runtimeFont=false;
 static uint32_t mockCellW=1,mockCellH=1,mockGlyphCount=2;
 static uint64_t mockEpoch=77;
+static size_t fontReads=0;
 static bool mockColorGlyph=false;
 extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
                                                   PodTextureView *out) {
@@ -29,6 +30,7 @@ extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
 }
 extern "C" int32_t pod_runtime_font(PodRuntime *, uint32_t slot,
                                     PodFontView *out) {
+  ++fontReads;
   // Two logical 1x1 cells, each a 2x2 coverage bitmap.
   static const uint8_t bits[] = {64, 128, 255, 32, 10, 20, 30, 40};
   if (slot != 2)
@@ -288,6 +290,18 @@ int main() {
   const auto pagePush=podjs_gpu::makePrimitivePush(frame.primitives[0],466,466,false);
   assert(pagePush.texInfo[3]==2&&std::bit_cast<uint32_t>(pagePush.screen[2])==(1u|(1u<<16))&&std::bit_cast<uint32_t>(pagePush.screen[3])==(2u|(2u<<16)));
   const auto snapshot=frame.images[0].rgba;
+  // One font view per run, one final page per frame, every glyph drawn.
+  std::vector<uint32_t> repeated{3, (256u << 16) | 2, 0xffffffff};
+  for (uint32_t i=0; i<256; ++i) repeated.insert(repeated.end(),{xy(i%16,i/16),i%2});
+  fontReads=0;
+  assert(decode(repeated));
+  assert(fontReads==1);
+  assert(frame.images.size()==1 && frame.images[0].rgba==snapshot);
+  assert(frame.primitives.size()==256);
+  for (uint32_t i=0; i<256; ++i) {
+    assert(frame.primitives[i].glyphOrigin==((i%2?5u:1u)|(1u<<16)));
+    assert(frame.primitives[i].textureKey==frame.images[0].stableKey);
+  }
   assert(decode({13,(1u<<16)|2,0xffffffff,f32(1),f32(0),f32(0),f32(1),f32(0),f32(0),1}));
   assert(frame.images[0].rgba==snapshot&&frame.primitives[0].vertex[0].u==0&&frame.primitives[0].glyphOrigin==(5u|(1u<<16)));
   mockGlyphCount=3;

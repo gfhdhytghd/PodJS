@@ -98,15 +98,25 @@ public:
   size_t textureSlots() const { return entries_.size(); }
   size_t glyphPageBytes() const {size_t bytes=0;for(const auto &p:pages_) bytes+=p.image.rgba->size();return bytes;}
   size_t glyphPageCount() const {return pages_.size();}
+  bool hasGlyphPage(uint64_t key, uint64_t revision) const {
+    for (const auto& page : pages_) {
+      if (page.image.stableKey == key) return page.image.revision == revision;
+    }
+    return false;
+  }
   bool get(GpuResourceSource runtime, uint32_t slot, GpuImage *out,
            std::string *error);
   bool getGlyph(GpuResourceSource runtime, uint32_t slot, uint32_t glyph,
-                GpuImage *out, std::string *error);
+                const PodFontView& font, uint64_t epoch, GpuImage *out,
+                bool& firstOnPage, std::string *error);
 
 private:
   struct Page {GpuImage image; uint64_t epoch{},last{},pinned{}; uint32_t cellW{},cellH{};std::vector<uint16_t> glyphs;std::vector<bool> colors;};
   std::array<std::unordered_set<uint64_t>, kFramesInFlight> inFlightPages_;
   std::vector<Page> pages_;
+  // Hints only. Page compaction and epoch changes can invalidate either index.
+  struct GlyphHint { uint16_t page{}, cell{}; };
+  std::array<GlyphHint, 512> glyphHints_{};
   uint64_t frame_{},clock_{},nextPage_{1};
   std::vector<GpuImage> entries_;
 };

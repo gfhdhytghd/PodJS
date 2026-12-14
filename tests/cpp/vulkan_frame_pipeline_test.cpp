@@ -26,6 +26,7 @@ static std::mutex pinMutex;
 static std::condition_variable pinWake;
 namespace mock {
 uint64_t counter = 1;
+uint64_t imageAllocations = 0;
 template <class T> T make() { return reinterpret_cast<T>(++counter); }
 template <class T> uint64_t id(T handle) {
   return reinterpret_cast<uint64_t>(handle);
@@ -296,6 +297,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
               const VkAllocationCallbacks *pAllocator, VkImage *pImage) {
+  ++imageAllocations;
   *pImage = make<VkImage>();
   sizes[id(*pImage)] =
       uint64_t(pCreateInfo->extent.width) * pCreateInfo->extent.height * 4;
@@ -715,6 +717,7 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence *pFences,
 
 static uint64_t textureRevision = 1;
 static int32_t droppedTexture = -1;
+static uint64_t liveFontEpoch = 77;
 extern "C" int32_t pod_runtime_texture_for_handle(PodRuntime *, int32_t handle,
                                                   PodTextureView *out) {
   assert(std::this_thread::get_id()==hostLane);
@@ -738,7 +741,7 @@ extern "C" int32_t pod_runtime_font(PodRuntime *, uint32_t slot,
 }
 extern "C" uint64_t pod_runtime_font_epoch(PodRuntime *, uint32_t slot) {
   assert(std::this_thread::get_id()==hostLane);
-  return slot == 2 ? 77 : 0;
+  return slot == 2 ? liveFontEpoch : 0;
 }
 extern "C" int32_t pod_runtime_glyph(PodRuntime *runtime, uint32_t slot,
                                      uint32_t glyph, PodGlyphView *out) {
@@ -1193,16 +1196,34 @@ static void boundedScrollingReusesOnlyLiveTextureRevisions() {
   assert(draw(renderer, next, 913));
   assert(renderer.memoryStats().liveTextures == 2);
   droppedTexture = -1;
+  const auto allocationsBeforeScroll = imageAllocations;
   for (unsigned i = 0; i < 80; ++i) {
     next[1] = 0x10010 + i;
     assert(draw(renderer, next, 914+i));
+    assert(renderer.lastSubmitPerf().uploadBytes == 8);
     assert(renderer.memoryStats().liveTextures <= 1+2+12);
     verifyPending();
   }
+  // Two submitted rows and at most twelve idle handles. New rows of the
+  // same size reuse fenced allocations, but must upload the new pixels.
+  assert(imageAllocations - allocationsBeforeScroll <= 14);
   for (unsigned i = 0; i < 64; ++i) assert(draw(renderer, next, 1000+i));
   assert(renderer.memoryStats().liveTextures == 2);
   renderer.trimMemory();
   assert(renderer.memoryStats().liveTextures == 0);
+  assert(draw(renderer, glyph(0), 1101));
+  assert(draw(renderer, next, 1102));
+  assert(draw(renderer, next, 1103));
+  assert(draw(renderer, glyph(0), 1104));
+  assert(renderer.lastSubmitPerf().uploadBytes == 0);
+  // A font change may retire the page while its previous slot is pending.
+  ++liveFontEpoch;
+  assert(draw(renderer, next, 1105));
+  assert(draw(renderer, next, 1106));
+  assert(renderer.memoryStats().liveTextures == 2);
+  assert(draw(renderer, glyph(0), 1107));
+  assert(renderer.lastSubmitPerf().uploadBytes > 0);
+  verifyPending();
 }
 
 static void activeInputDefersWarmTransfers() {
