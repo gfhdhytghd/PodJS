@@ -24,3 +24,30 @@ test('same keys and scope update row accessors without notifying the array consu
  const mounted=read();replace({...first,text:'after'});
  expect(read()).toBe(mounted);expect((read()[0]!.value() as any).text).toBe('after');expect(runs).toBe(1);dispose();
 });
+
+test('growing a live minimum pads a stationary window without replacing the visible owners',()=>{
+ const rows=Array.from({length:48},(_,key)=>({key,top:key*20,height:20}));
+ createRoot(dispose=>{
+  const [lower,setLower]=createSignal(0),[minimum,setMinimum]=createSignal(0);
+  const read=createWindowedList({source:()=>rows,lower,upper:()=>lower()+59,minRows:minimum,reuseMinimum:true});
+  const initial=read();
+  expect(initial.length).toBe(3);
+  setMinimum(5);
+  expect(read().length).toBe(5);
+  expect(read()[0]).toBe(initial[0]);
+  expect(read()[2]).toBe(initial[2]);
+  setMinimum(7);
+  expect(read().length).toBe(7);
+  setLower(1);
+  expect(read().length).toBe(7);
+  setMinimum(0);
+  expect(read().length).toBe(4); // include the row exactly touching the edge
+  setMinimum(9);
+  setLower(900);
+  expect(read().length).toBe(9);
+  expect(read().at(-1)!.value().key).toBe(47);
+  setMinimum(NaN);
+  expect(read().map(item=>item.value().key)).toEqual([44,45,46,47]);
+  dispose();
+ });
+});
