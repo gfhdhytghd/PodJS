@@ -26,6 +26,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public final class PodHttpServices implements AutoCloseable {
     private static final int MAX_REDIRECTS = 5;
     private static final int BUFFER_SIZE = 32 * 1024;
+    // Strictly smaller than the existing read buffer, even when the caller
+    // asks for more. Leave space for at least one byte to detect overflow.
+    private static final int INLINE_LIMIT = 24 * 1024;
     private static final long DEFAULT_MAX_BYTES = 16L * 1024 * 1024;
     private static final long MAX_BYTES = 256L * 1024 * 1024;
     private static final int DEFAULT_TIMEOUT_MS = 30_000;
@@ -114,6 +117,7 @@ public final class PodHttpServices implements AutoCloseable {
     }
 
     void discard(JSONObject result) {
+        if(result.has("inlineBase64"))return;
         synchronized (cancellationLock) {
             try { File file=safeFile(result.getString("path")); if(!releaseManaged(file)&&temporaryFiles.remove(file))file.delete(); }
             catch(Exception ignored) { }
@@ -124,6 +128,18 @@ public final class PodHttpServices implements AutoCloseable {
         if(activeManaged.contains(file))return false;
         PodHttpTempFiles.Lease lease=managedFiles.remove(file);if(lease==null)return false;
         temporaryFiles.remove(file);lease.close();return true;
+    }
+
+    private static int inlineLimit(JSONObject args, String method, Response response, URL current, File target) {
+        int requested=args.optInt("inlineMaxBytes",0);
+        if(requested<=0 || !("GET".equals(method)||"POST".equals(method))
+            || args.optBoolean("managedTemp") || args.optBoolean("temporary") || args.optBoolean("background")
+            || response.body()==null)return -1;
+        int limit=Math.min(requested,INLINE_LIMIT);
+        if(response.body().contentLength()>limit)return -1;
+        // Keep even fully escaped metadata plus base64 within the event budget.
+        if(response.headers().byteCount()+current.toString().length()+target.getPath().length()>128*1024)return -1;
+        return limit;
     }
 
     private JSONObject download(JSONObject args, AtomicBoolean cancelled) throws Exception {
@@ -189,12 +205,30 @@ public final class PodHttpServices implements AutoCloseable {
                         try (java.io.InputStream in = responseStream == null ? new java.io.ByteArrayInputStream(new byte[0]) : responseStream) {
                             if(args.optBoolean("text",false)) length=copyText(in,out,response.header("Content-Type"),maxBytes,cancelled);
                             else {
-                            byte[] buffer = new byte[BUFFER_SIZE]; int n;
-                            while ((n = in.read(buffer)) != -1) {
-                                if (closed || cancelled.get()) throw new IOException("download_cancelled");
-                                length += n; if (length > maxBytes) throw new IOException("download_too_large");
-                                out.write(buffer, 0, n);
-                            }
+                                int limit=inlineLimit(args,method,response,current,target);
+                                byte[] buffer=new byte[BUFFER_SIZE];
+                                int buffered=0,n;
+                                // Keep short/chunked responses in the normal read buffer. Once
+                                // the limit is crossed, flush that prefix into this same download.
+                                while ((n=in.read(buffer,buffered,buffer.length-buffered))!=-1) {
+                                    if (closed || cancelled.get()) throw new IOException("download_cancelled");
+                                    length+=n;
+                                    if (length>maxBytes) throw new IOException("download_too_large");
+                                    buffered+=n;
+                                    if (length<=limit) continue;
+                                    out.write(buffer,0,buffered);
+                                    buffered=0;
+                                }
+                                if (length<=limit) {
+                                    // Encoding must not hold the lock used for lifecycle cancellation.
+                                    JSONObject inline=result(status,response,current,target,length).put("inlineBase64",
+                                        android.util.Base64.encodeToString(buffer,0,buffered,android.util.Base64.NO_WRAP));
+                                    synchronized (cancellationLock) {
+                                        if (closed || cancelled.get()) throw new IOException("download_cancelled");
+                                        if (!target.exists()) return inline;
+                                    }
+                                    out.write(buffer,0,buffered);
+                                }
                             }
                         }
                     }

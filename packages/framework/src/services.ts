@@ -591,7 +591,13 @@ export const videoSessions = {
   transition(options:VideoSessionTransition):Promise<VideoSessionTransitionState> { return hostOperation<VideoSessionTransitionState>("video.session.transition",options as unknown as Record<string,unknown>).result; },
 };
 
-export interface DownloadResult { status:number; headers:Record<string,string>; url:string; path:string; size:number }
+export interface DownloadResult {
+  status:number; headers:Record<string,string>; url:string; path:string; size:number;
+  /** Optional http.download reply for callers requesting inlineMaxBytes.
+   * If present (including an empty string), no file was published at path.
+   * Older hosts ignore the hint and return the normal file result. */
+  inlineBase64?:string;
+}
 export const http = {
   download(url:string,path:string,maxBytes=16*1024*1024): HostOperation<DownloadResult> { return hostOperation("http.download",{url,path,maxBytes}); },
 };
