@@ -19,12 +19,26 @@ export interface PositionedScrollEntry extends ScrollEntry {top:number}
 export type IndexedScrollEntries=IndexedWindowEntries<PositionedScrollEntry,unknown>;
 export interface VariableListHandle {scroller:Scroller;/** Additional layout whitespace, for caller-owned hit tests and overlays. */ roundInsets:()=>{start:number;end:number};/** Round-list touch rectangle in display coordinates at the current offset; independent of visible bounds. */ interactionBounds:(index:number)=>QrRect|undefined}
 /** Variable-height, windowed column; the clipping viewport never translates. */
-export function VariableList(props: { height: number; round?:RoundListOptions|null; /** Origin in logical display coordinates for hit slop when it differs from the round viewport origin. */ hitSlopOrigin?:{x:number;y:number}; entries: ScrollEntry[]; indexedEntries?:IndexedWindowInput<PositionedScrollEntry>; footerEntries?:ScrollEntry[]; gap?: number; padding?: number; verticalPadding?: number; retainRows?:number; minRows?:number|(()=>number); recycleBufferRows?:number; /** Treat minimum-only rows as movable padding. */ reuseMinimum?:boolean; recycleKey?:(row:PositionedScrollEntry)=>unknown; /** Equality for immutable keyed row revisions; the original keyed renderer remains mounted. */ entryEquals?:(a:PositionedScrollEntry,b:PositionedScrollEntry)=>boolean; fixed?: boolean; controller?: Scroller; inputActive?: () => boolean; accessibilityLabel?:string; onRefresh?: () => void; onManualScroll?:()=>void; onTap?:(contact:GestureContact)=>boolean|void; onLongPress?: (contact: GestureContact) => void; onScrollStateChange?:(scrolling:boolean)=>void; onOffsetChange?:(previous:number,current:number)=>void; onSettledRange?:(first:number,last:number)=>void; settleKey?:unknown; restorationOwner?:()=>ListRestorationOwner|undefined; overscan?:number;refreshDistance?:number; ref?: (handle: VariableListHandle) => void }) {
+export function VariableList(props: { height: number; round?:RoundListOptions|null; /** Origin in logical display coordinates for hit slop when it differs from the round viewport origin. */ hitSlopOrigin?:{x:number;y:number}; entries: ScrollEntry[]; /** Keep owners across array revisions for unique immutable unkeyed entries. Replace the entry object when its renderer or captured values change. */ reuseEntries?:boolean; indexedEntries?:IndexedWindowInput<PositionedScrollEntry>; footerEntries?:ScrollEntry[]; gap?: number; padding?: number; verticalPadding?: number; retainRows?:number; minRows?:number|(()=>number); recycleBufferRows?:number; /** Treat minimum-only rows as movable padding. */ reuseMinimum?:boolean; recycleKey?:(row:PositionedScrollEntry)=>unknown; /** Equality for immutable keyed row revisions; the original keyed renderer remains mounted. */ entryEquals?:(a:PositionedScrollEntry,b:PositionedScrollEntry)=>boolean; fixed?: boolean; controller?: Scroller; inputActive?: () => boolean; accessibilityLabel?:string; onRefresh?: () => void; onManualScroll?:()=>void; onTap?:(contact:GestureContact)=>boolean|void; onLongPress?: (contact: GestureContact) => void; onScrollStateChange?:(scrolling:boolean)=>void; onOffsetChange?:(previous:number,current:number)=>void; onSettledRange?:(first:number,last:number)=>void; settleKey?:unknown; restorationOwner?:()=>ListRestorationOwner|undefined; overscan?:number;refreshDistance?:number; ref?: (handle: VariableListHandle) => void }) {
   let viewport: NodeMirror | undefined;
+  const entryScope={};
   const rawRows = createMemo(() => {
     if(props.indexedEntries)return createIndexedWindowSource(props.indexedEntries,props.entries,props.footerEntries??[],{padding:props.verticalPadding??props.padding??0,gap:props.gap??0});
     let top = props.verticalPadding ?? props.padding ?? 0;
-    return props.entries.map(entry => { const row = { ...entry, top }; top += entry.height + (props.gap ?? 0); return row; });
+    const entries=props.entries,gap=props.gap??0;
+    const rows=entries.map(entry=>{const row={...entry,top};top+=entry.height+gap;return row;});
+    if(!props.reuseEntries)return rows;
+    // Reconcile only the same immutable object. A key with a replacement
+    // renderer, or a repeated object, must never inherit another row's owner.
+    const indices=new Map<unknown,number>();
+    for(let i=0;i<entries.length;i++){
+      const entry=entries[i]!;
+      if(rows[i]!.key!=null||indices.has(entry))return rows;
+      indices.set(entry,i);
+    }
+    for(let i=0;i<rows.length;i++)rows[i]!.key=entries[i];
+    return {length:rows.length,scope:entryScope,at:(index:number)=>rows.at(index),
+      indexOfKey:(key:unknown)=>indices.get(key)};
   });
   // Inline canvas style is reevaluated on every offset change. Keep its height
   // lookup tied to the source geometry so scroll ticks do not read the index.

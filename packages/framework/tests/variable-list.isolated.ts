@@ -48,6 +48,27 @@ test('round list restores exact offset/anchor, touch/refresh and settled range r
  mount();frame();expect(scroller.offset()).toBe(140);expect(memory.saved['scroll:0']).toEqual(saved);expect(ranges.at(-1)![0]).toBe(1);
  scroller.scrollTo(0,{immediate:true});const g=gestures[0];g.onDown();g.onPanStart();g.onPanMove({fdy:48});g.onPanEnd({vy:0});expect(refresh).toBe(1);dispose();expect(frames.size).toBe(0);
 });
+test('opted-in immutable entries preserve owners across loading, insertion and round padding changes',()=>{
+ let dispose!:()=>void;
+ const mounts:string[]=[],releases:string[]=[];
+ const card=(name:string)=>({height:45,render:()=>{mounts.push(name);onCleanup(()=>releases.push(name));return null;}});
+ const one=card('one'),two=card('two'),header=card('header'),spinner=card('spinner');
+ const [rows,setRows]=createSignal([one,two]);
+ const tree=createRoot(stop=>{dispose=stop;return VariableList({height:233,round:{width:233,height:233},reuseEntries:true,
+  get entries(){return rows();},padding:18,gap:2});});
+ const firstTop=children(tree)[2].props.style.insetT;
+ setRows([one,two,spinner]);setRows([header,one,two]);
+ expect(mounts).toEqual(['one','two','spinner','header']);
+ expect(releases).toEqual(['spinner']);
+ expect(children(tree)[3].props.style.insetT).toBeGreaterThan(firstTop);
+ setRows([header,card('one-new'),two]);
+ expect(mounts.at(-1)).toBe('one-new');
+ expect(releases).toEqual(['spinner','one']);
+ setRows([two,two]); // ambiguous entry identity, retain neither owner
+ expect(mounts.slice(-2)).toEqual(['two','two']);
+ dispose();expect(releases.length).toBe(mounts.length);
+});
+
 test('indexed round padding preserves keyed owners through layout revisions',()=>{
  let dispose!:()=>void,mounts=0,releases=0;const key={},scope={},render=()=>{mounts++;onCleanup(()=>releases++);return null;},[body,setBody]=createSignal([{key,top:0,height:48,render}]);
  const tree=createRoot(d=>{dispose=d;return VariableList({height:233,round:{width:233,height:233},entries:[],get indexedEntries(){return {entries:body(),indices:new Map([[key,0]]),scope};},padding:18,gap:0});});
