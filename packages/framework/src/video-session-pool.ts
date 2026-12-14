@@ -133,9 +133,9 @@ export class VideoSessionPool<Source extends {key:string}> {
       const result=initial.operation.result.then(async()=>{
         if(!current())throw Error('stale initial video preparation');
         if(Object.keys(this.transform).length)await this.port.setTransform(this.activeId,this.transform);
-        await this.port.setBounds(this.activeId,options.bounds);
+        const visible=await this.port.setBounds(this.activeId,options.bounds);
         if(!current())throw Error('stale initial video preparation');
-        let value=await this.syncLoop(this.activeId);
+        let value=visible?.loop===this.loop?visible:await this.syncLoop(this.activeId);
         if(!current())throw Error('stale initial video preparation');
         if(options.autoplay===true)value=await this.port.play(this.activeId,{backgroundPlayback:this.backgroundPlayback});
         if(!current())throw Error('stale initial video preparation');
@@ -171,7 +171,9 @@ export class VideoSessionPool<Source extends {key:string}> {
       if(!current())throw new Error('stale video session preparation');
       // Reveal a cached native frame before releasing unrelated codec leases.
       if(this.keyframeCache)for(const {slot,revision} of retired)if(slot.revision===revision)void this.evict(slot,'stale');
-      return this.syncLoop(this.activeId).then(state);
+      // Prepare is authoritative only when the host reports the requested
+      // repeat mode and it still matches the user's latest selection.
+      return state(value?.loop===this.loop?value:await this.syncLoop(this.activeId));
     })();
     return {result,cancel:()=>{cancelled=true;(wait??operation).cancel();}};
   }
@@ -390,7 +392,7 @@ export class VideoSessionPool<Source extends {key:string}> {
     slot.prepareSeq=this.activePrepareSeq;this.activePrepareSeq=prepareSeq;
     slot.recentlyActive=true;slot.id=this.activeId;slot.direction=direction==='up'?'prev':'next';slot.source=this.activeSource;slot.identity=this.activeIdentity;slot.ready=!!this.activeSource&&(retired?.hasRenderedFirstFrame===true||promoted.replacedHasCachedFirstFrame===true)&&retired?.state!=='error';slot.revision++;
     this.activeId=id;this.activeKey=target.key;this.activeSource=target;this.activeIdentity=identity;this.selected=undefined;
-    for(const other of this.slots)if(other!==slot&&!retainKeys.includes(other.source?.key??''))this.evict(other,'stale');
+    for(const other of this.slots)if(other!==slot&&other.source&&!retainKeys.includes(other.source.key))this.evict(other,'stale');
     if(transform&&this.transform===previousTransform){
       this.transform={...transform};
       const sameTransform=(Object.keys({...previousTransform,...transform}) as (keyof VideoTransform)[])
@@ -433,5 +435,17 @@ export class VideoSessionPool<Source extends {key:string}> {
   }
   setMuted(muted:boolean):Promise<VideoState>{if(!this.port.setMuted)return Promise.reject(new Error("unsupported"));return this.port.setMuted(this.activeId,muted).then(state);}
   setVolume(volume:number,crownDirection?:-1|1):Promise<VideoState>{return this.port.setVolume(this.activeId,volume,crownDirection).then(state);}
-  async releaseAll():Promise<void>{this.endDrag();this.cancelNeighbourhood();this.initialPreparation?.operation.cancel();this.initialPreparation=undefined;this.generation++;this.latestTransition=undefined;this.activeKey=undefined;this.activeSource=undefined;this.activeIdentity=undefined;const retiredId=this.activeId;this.activeId=`vp${this.poolId}r${this.generation}a`;await Promise.allSettled([this.port.release(retiredId),...this.slots.map(s=>this.evict(s,'release'))]);}
+  async releaseAll():Promise<void>{
+    this.endDrag();this.cancelNeighbourhood();
+    this.initialPreparation?.operation.cancel();this.initialPreparation=undefined;
+    this.generation++;this.latestTransition=undefined;
+    this.activeKey=undefined;this.activeSource=undefined;this.activeIdentity=undefined;
+    const retiredId=this.activeId;this.activeId=`vp${this.poolId}r${this.generation}a`;
+    // A zero revision is an id that has never been reserved. Retry cleanup
+    // for all used slots, including failed or cancelled preparations.
+    await Promise.allSettled([
+      this.port.release(retiredId),
+      ...this.slots.filter(s=>s.revision!==0).map(s=>this.evict(s,'release')),
+    ]);
+  }
 }

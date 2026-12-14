@@ -40,6 +40,47 @@ class Model {
 }
 const source=(n:number)=>({key:String(n)}),options=(n:number)=>({url:'https://fixture.invalid/'+n,bounds:{x:0,y:0,width:233,height:233}});
 
+test('foreground and hidden adoption skip only acknowledged loop settings',async()=>{
+ for(const [reported,want,calls] of [[true,true,0],[false,false,0],[undefined,false,1],[false,true,1]] as const){
+  const m=new Model(),pool=new VideoSessionPool(m.port),writes:boolean[]=[];
+  const value=m.value.bind(m);
+  m.value=(id,prewarm)=>({...value(id,prewarm),loop:reported});
+  m.port.setLoop=async(id,loop)=>{writes.push(loop);return {...m.states.get(id)!,loop};};
+  const opts={...options(1),loop:want};
+  const prepared=pool.prime(source(1),opts);
+  await m.advance(400);expect((await prepared.result).loop).toBe(want);
+  expect(writes).toHaveLength(calls);
+  expect((await pool.prepare(source(1),opts).result).loop).toBe(want);
+  expect(writes).toEqual(Array(calls*2).fill(want));
+  await pool.releaseAll();
+ }
+});
+
+test('a loop change while the foreground request is pending wins over its receipt',async()=>{
+ const m=new Model(),pool=new VideoSessionPool(m.port),writes:boolean[]=[];
+ const value=m.value.bind(m);
+ m.value=(id,prewarm)=>({...value(id,prewarm),loop:false});
+ m.port.setLoop=async(id,loop)=>{writes.push(loop);return {...value(id),loop};};
+ const pending=pool.prepare(source(1),{...options(1),loop:false});
+ await pool.setLoop(true);
+ await m.advance(400);
+ expect((await pending.result).loop).toBe(true);
+ expect(writes).toEqual([true,true]);
+ await pool.releaseAll();
+});
+
+test('promotion and exit never release unallocated standby ids',async()=>{
+ const m=new Model(),pool=new VideoSessionPool(m.port),released:string[]=[];
+ const release=m.port.release;m.port.release=async id=>{released.push(id);return release(id);};
+ const first=pool.prepare(source(1),options(1));await m.advance(400);await first.result;
+ const standby=pool.prewarm(source(2),options(2));await m.advance(400);await standby;
+ const owned=Array.from(m.states.keys()).sort();
+ const promotion=pool.promote('up',options(2).bounds);await m.advance(50);await promotion;
+ expect(released).toEqual([]);
+ await pool.releaseAll();
+ expect(released.sort()).toEqual(owned);expect(m.states.size).toBe(0);
+});
+
 test('one cold foreground prepare waits for memory sampling before retrying the same source',async()=>{
  const model=new Model(),prepare=model.port.prepare;
  const requests:unknown[]=[];
