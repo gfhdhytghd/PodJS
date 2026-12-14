@@ -972,6 +972,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private int tracedInputs, tracedMoves;
     private int inputReceipt, inputMoves, inputLogs, inputFrameLogs, inputFrameReceipt;
     private final PodTouchReleasePolicy touchReleasePolicy=new PodTouchReleasePolicy();
+    // View callbacks run serially on the UI thread. JNI copies only the live
+    // prefix synchronously, including the final position before an UP.
+    private static final int MAX_TOUCHES = 8; // PODJS_MAX_TOUCHES
+    private final int[] touchIds = new int[MAX_TOUCHES];
+    private final float[] touchXY = new float[MAX_TOUCHES * 2];
     @Override public boolean onTouchEvent(MotionEvent event) {
         if(android.util.Log.isLoggable("PodInput",android.util.Log.DEBUG)){
             int action=event.getActionMasked();if(action==MotionEvent.ACTION_DOWN)inputMoves=0;else if(action==MotionEvent.ACTION_MOVE)inputMoves=Math.min(1000000,inputMoves+1);
@@ -1002,10 +1007,11 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if (event.getActionMasked() == MotionEvent.ACTION_CANCEL) {
             nativePostEvent(host, "{\"t\":\"touchCancel\"}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
         }
-        int count = Math.min(event.getPointerCount(), 8);
+        int count = Math.min(event.getPointerCount(), MAX_TOUCHES);
         boolean terminalMove=touchReleasePolicy.observe(event.getActionMasked(),event.getPointerCount(),count>0?event.getPointerId(0):-1,
                 count>0?event.getX(0):0,count>0?event.getY(0):0,android.view.ViewConfiguration.get(getContext()).getScaledTouchSlop());
-        int[] ids = new int[count]; float[] xy = new float[count * 2];
+        int[] ids = touchIds;
+        float[] xy = touchXY;
         if (terminalMove || event.getActionMasked() != MotionEvent.ACTION_UP && event.getActionMasked() != MotionEvent.ACTION_CANCEL) {
             for (int i = 0; i < count; i++) {
                 ids[i] = event.getPointerId(i);
@@ -1154,7 +1160,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         rotaryRemainder -= whole;
         if (whole != 0 && host != 0) {
             PodProcessMemoryBudget.noteInteraction();
-            nativeInput(host, new int[0], new float[0], 0, whole);
+            nativeInput(host, touchIds, touchXY, 0, whole);
             requestFrame();
         }
     }
