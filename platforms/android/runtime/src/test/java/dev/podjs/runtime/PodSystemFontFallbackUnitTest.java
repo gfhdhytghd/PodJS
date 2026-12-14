@@ -18,6 +18,20 @@ import org.robolectric.annotation.GraphicsMode;
 @Config(sdk=30)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 public class PodSystemFontFallbackUnitTest {
+    @Test public void glyphKeysRetainExistingCacheAcrossEveryPrefixChange() {
+        PodSystemFontFallback.GlyphKeys keys=new PodSystemFontFallback.GlyphKeys();
+        for(int change=0;change<8;change++)for(int shift:new int[]{0,1,0}) {
+            String id=change==1&&shift==1?"another":"identity";
+            float px=change==2&&shift==1?17.5f:17;
+            int bold=change==3?shift:0,w=38+(change==4?shift:0),h=38+(change==5?shift:0);
+            int base=16+(change==6?shift:0),density=1+(change==7?shift:0);
+            for(String text:new String[]{"A","字","𠮷","👨‍👩‍👧‍👦",":","A"}) {
+                String key=id+":"+Float.floatToIntBits(px)+":"+bold+":"+w+":"+h+":"+base+":"+density+":"+text;
+                assertEquals(PodSystemFonts.hash(key.getBytes(java.nio.charset.StandardCharsets.UTF_8)),
+                    keys.key(id,text,px,bold,w,h,base,density));
+            }
+        }
+    }
     @Test public void bulkArgbMatchesIndependentCanvasForRareAndEmojiClusters() {
         for(int bold=0;bold<=1;bold++)for(int density=1;density<=2;density++)for(String text:new String[]{"A","龘","𠮷","❤️","👍🏽","👨‍👩‍👧‍👦"}) {
             Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.SUBPIXEL_TEXT_FLAG|Paint.FILTER_BITMAP_FLAG);

@@ -8,6 +8,8 @@ import android.graphics.Rect;
 import android.graphics.Typeface;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.HashSet;
@@ -55,7 +57,7 @@ final class PodSystemFontFallback {
                         if(warmRun.get()!=token)return;
                         int cp=chars.codePointAt(pos);pos+=Character.charCount(cp);
                         String text=new String(Character.toChars(cp));PodGlyphDiskCache cache=PodSystemFonts.disk();
-                        if(cache!=null&&cache.contains(cacheKey(text,px,bold,m[0],m[1],m[2],density)))skipped++;
+                        if(cache!=null&&cache.contains(raster.keys.key(PodSystemFonts.identity(),text,px,bold,m[0],m[1],m[2],density)))skipped++;
                         else raster.rasterArgb(text,px,bold,m[0],m[1],m[2],density);
                         cells++;
                         if(cells%8==0)Thread.sleep(1);
@@ -68,7 +70,25 @@ final class PodSystemFontFallback {
     }
     static void cancelWarm(){warmRun.set(null);}
     static String stats(){PodGlyphDiskCache cache=PodSystemFonts.disk();return "metricHits="+metricHits+" metricBuilds="+metricBuilds+" rasterCount="+rasterCount+" rasterMs="+rasterNanos.get()/1e6+(cache==null?"":" diskHits="+cache.hits+" nativeDiskHits="+cache.nativeDiskHits+" diskMisses="+cache.misses+" diskReadMs="+cache.readNanos/1e6+" diskWriteMs="+cache.writeNanos/1e6+" diskBytes="+cache.bytes()+" inventoryReady="+cache.inventoryReady()+" cacheEntries="+cache.directoryEntries+" cacheInitializeMs="+cache.directoryInitializeNanos/1e6);}
-    private static String cacheKey(String text,float px,int bold,int w,int h,int baseline,int density){return PodSystemFonts.hash((PodSystemFonts.identity()+":"+Float.floatToIntBits(px)+":"+bold+":"+w+":"+h+":"+baseline+":"+density+":"+text).getBytes(java.nio.charset.StandardCharsets.UTF_8));}
+    // One writer per RasterState. Preserve the on-disk UTF-8 key, including
+    // Java's float bit representation. Never retain the text of a cluster.
+    static final class GlyphKeys {
+        private MessageDigest digest;
+        private byte[] prefix;
+        private String identity;
+        private int bits,bold,width,height,baseline,density;
+        String key(String font,String text,float px,int weight,int w,int h,int base,int scale) {
+            int size=Float.floatToIntBits(px);
+            if(prefix==null||bits!=size||bold!=weight||width!=w||height!=h||
+                    baseline!=base||density!=scale||!font.equals(identity)) {
+                prefix=(font+":"+size+":"+weight+":"+w+":"+h+":"+base+":"+scale+":").getBytes(StandardCharsets.UTF_8);
+                identity=font;bits=size;bold=weight;width=w;height=h;baseline=base;density=scale;
+            }
+            if(digest==null)digest=PodSystemFonts.newDigest();
+            digest.update(prefix);
+            return PodSystemFonts.hex(digest.digest(text.getBytes(StandardCharsets.UTF_8)));
+        }
+    }
     // Differential reference/legacy byte contract. Production JNI uses the
     // bulk int array below, with unpremultiplied Android ARGB values.
     static byte[] raster(String text,float px,int bold,int w,int h,int baseline,int density) {
@@ -84,6 +104,7 @@ final class PodSystemFontFallback {
         return foreground.rasterArgb(text,px,bold,w,h,baseline,density);
     }
     static final class RasterState {
+        private final GlyphKeys keys=new GlyphKeys();
         private Bitmap scratch;
         private Canvas canvas;
         private final LinkedHashMap<String,Paint> paints=new LinkedHashMap<String,Paint>(32,.75f,true) {
@@ -122,7 +143,7 @@ final class PodSystemFontFallback {
             if(!validText(text)||!Float.isFinite(px)||px<1||px>255
                     ||w<1||h<1||w>255||h>255||density<1||density>4||baseline<0||baseline>h)return null;
             PodGlyphDiskCache cache=PodSystemFonts.disk();
-            String cacheKey=cache==null?null:cacheKey(text,px,bold,w,h,baseline,density);
+            String cacheKey=cache==null?null:keys.key(PodSystemFonts.identity(),text,px,bold,w,h,baseline,density);
             int length=12+w*h*density*density*4;
             if(cache!=null){int[] found=cache.getArgb(cacheKey,length);if(found!=null)return found;}
             Paint paint=paint(px,bold,density);
