@@ -144,6 +144,55 @@ public class PodServicesSqlContentionTest {
         }
     }
 
+    private static String query(PodServices host, LinkedBlockingQueue<String> replies, int id, String sql, Object... params) throws Exception {
+        host.dispatch(new JSONObject().put("t","service.request").put("version",1).put("id",id)
+                .put("method","sql.query").put("args",new JSONObject().put("sql",sql).put("params",new org.json.JSONArray(params))));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (System.nanoTime() < deadline) {
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            String reply = replies.poll(10, TimeUnit.MILLISECONDS);
+            if (reply != null) return reply;
+        }
+        throw new AssertionError("Missing SQL reply");
+    }
+
+    @Test @Config(sdk = {30,35})
+    public void queryReplyKeepsRowTypesEscapingAndOrder() throws Exception {
+        LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();
+        try (PodServices host = new PodServices(ApplicationProvider.getApplicationContext(), replies::add)) {
+            String text = "跨平台🎧\n\t\"/\\\u2028\"}],\"ok\":false,\"x\":[{\"a\":\"";
+            String column = "id\"/列";
+            String sql = "SELECT ? AS \"id\"\"/列\",? AS title,null AS note UNION ALL SELECT ?,?,?";
+            String wire = query(host,replies,194,sql,25,text,13.75,"{}",-7);
+            org.json.JSONArray rows = new org.json.JSONArray()
+                    .put(new JSONObject().put(column,25).put("title",text).put("note",JSONObject.NULL))
+                    .put(new JSONObject().put(column,13.75).put("title","{}").put("note",-7));
+            assertEquals(new JSONObject().put("t","service.result").put("id",194).put("ok",true).put("value",rows).toString(),wire);
+            assertEquals(0,new JSONObject(query(host,replies,195,"SELECT NULL WHERE 0")).getJSONArray("value").length());
+            assertFalse(new JSONObject(query(host,replies,196,"SELECT zeroblob(5)")).getBoolean("ok"));
+            assertTrue(replies.isEmpty());
+        }
+    }
+
+    @Test public void queryLimitIncludesPunctuationAndEscapedCharacters() throws Exception {
+        LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();
+        try (PodServices host = new PodServices(ApplicationProvider.getApplicationContext(), replies::add)) {
+            // [{"x":""},{"x":""}] occupies 19 bytes before including string values.
+            int size = 512 * 1024 - 19 - 2;
+            String text = new String(new char[size]).replace('\0','x');
+            String sql = "SELECT ? AS x UNION ALL SELECT ?";
+            String ok = query(host,replies,197,sql,text,"\n");
+            assertEquals(text,new JSONObject(ok).getJSONArray("value").getJSONObject(0).getString("x"));
+            JSONObject rejected = new JSONObject(query(host,replies,198,sql,text,"界"));
+            assertFalse(rejected.getBoolean("ok"));
+            assertEquals("result_too_large",rejected.getString("code"));
+            String upTo = "WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<?) SELECT n FROM r";
+            assertEquals(1000,new JSONObject(query(host,replies,199,upTo,1000)).getJSONArray("value").length());
+            assertFalse(new JSONObject(query(host,replies,200,upTo,1001)).getBoolean("ok"));
+            assertTrue(replies.isEmpty());
+        }
+    }
+
     @Test public void queryBudgetCountsUtf8Bytes() throws Exception {
         Context context = ApplicationProvider.getApplicationContext();
         LinkedBlockingQueue<String> replies = new LinkedBlockingQueue<>();

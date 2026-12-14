@@ -1004,6 +1004,29 @@ final class PodServices implements Closeable {
         }
     }
 
+    // Budget each row using the same wire bytes the guest will receive. Retain
+    // only the encoded text so the reply need not traverse the cursor data twice.
+    private static final class SqlRows {
+        private final StringBuilder data = new StringBuilder();
+        private int count;
+        private int bytes = 2; // Array brackets.
+
+        void add(JSONObject row) {
+            String encoded = row.toString();
+            bytes += utf8Length(encoded) + (count == 0 ? 0 : 1);
+            if (bytes > 512 * 1024) throw new SqlResultTooLarge();
+            if (count++ != 0) data.append(',');
+            data.append(encoded);
+        }
+
+        String reply(int id) {
+            // Only the numeric request ID and JSONObject output are interpolated.
+            return new StringBuilder(data.length() + 64)
+                    .append("{\"t\":\"service.result\",\"id\":").append(id)
+                    .append(",\"ok\":true,\"value\":[").append(data).append("]}").toString();
+        }
+    }
+
     private static final class SqlResultTooLarge extends IllegalArgumentException {
         SqlResultTooLarge() { super("Query result too large; use paging"); }
     }
@@ -1167,8 +1190,7 @@ final class PodServices implements Closeable {
         if (!"sql.query".equals(method)) throw new IllegalArgumentException("Unknown SQL method");
         String sql = args.getString("sql");
         JSONArray params = args.optJSONArray("params");
-        JSONArray rows = new JSONArray();
-        int total = 2; // Array brackets.
+        SqlRows rows = new SqlRows();
         // rawQuery(String[]) coerces numeric parameters to TEXT. Aggregate
         // comparisons such as HAVING MIN(seq)>? then have different semantics
         // from typed writes. Bind the original JSON scalar types to the query.
@@ -1184,7 +1206,7 @@ final class PodServices implements Closeable {
         }, sql, null, null, cancellation)) {
             while(cursor.moveToNext()) {
                 cancellation.throwIfCanceled();
-                if(rows.length() >= 1000) throw new IllegalArgumentException("Query exceeds 1000 rows; use LIMIT and pagination");
+                if(rows.count >= 1000) throw new IllegalArgumentException("Query exceeds 1000 rows; use LIMIT and pagination");
                 JSONObject row = new JSONObject();
                 for(int c=0;c<cursor.getColumnCount();c++) {
                     Object value;
@@ -1197,9 +1219,7 @@ final class PodServices implements Closeable {
                     }
                     row.put(cursor.getColumnName(c), value);
                 }
-                total += utf8Length(row.toString()) + (rows.length() == 0 ? 0 : 1);
-                if(total > 512*1024) throw new SqlResultTooLarge();
-                rows.put(row);
+                rows.add(row);
             }
         }
         return rows;
@@ -1276,18 +1296,23 @@ final class PodServices implements Closeable {
     }
     private void reply(int id,boolean ok,Object value,String code,String message,int mirrorIndex,boolean nativeTransportFailure) {
         try {
-            JSONObject event = new JSONObject().put("t","service.result").put("id",id).put("ok",ok);
-            if(ok) event.put("value",value == null ? JSONObject.NULL : value);
-            else{
-                event.put("code",code).put("message",message);
-                // Carry the exception type without changing the public service error code.
-                if(nativeTransportFailure)event.put("nativeTransportFailure",true);
-                if(PodVideoShortEdge.ERROR.equals(code)&&(mirrorIndex==0||mirrorIndex==1))event.put("mirrorIndex",mirrorIndex);
-            }
             // Serialize on the calling (worker) thread; the main thread only hands the
             // finished string to the guest so large replies cannot stall frames.
             final byte[] payload=value instanceof JSONObject&&((JSONObject)value).opt("_podBytes") instanceof byte[]?(byte[])((JSONObject)value).remove("_podBytes"):null;
-            final String json = event.toString();
+            final String json;
+            if (ok && value instanceof SqlRows) {
+                json = ((SqlRows)value).reply(id);
+            } else {
+                JSONObject event = new JSONObject().put("t","service.result").put("id",id).put("ok",ok);
+                if(ok) event.put("value",value == null ? JSONObject.NULL : value);
+                else{
+                    event.put("code",code).put("message",message);
+                    // Carry the exception type without changing the public service error code.
+                    if(nativeTransportFailure)event.put("nativeTransportFailure",true);
+                    if(PodVideoShortEdge.ERROR.equals(code)&&(mirrorIndex==0||mirrorIndex==1))event.put("mirrorIndex",mirrorIndex);
+                }
+                json = event.toString();
+            }
             if(replyTooLarge(json)){
                 main.post(() -> { if(!closed) sink.complete(oversizedReply(id)); });
                 return;
