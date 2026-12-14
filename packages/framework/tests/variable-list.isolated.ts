@@ -8,11 +8,13 @@ import {rectInsideCircle} from '../src/safe-qr-layout.ts';
 const require=createRequire(new URL('../../../vendor/pocketjs/package.json',import.meta.url)),{transformSync}=require('@babel/core');
 plugin({name:'variable-list-solid',setup(b){b.onLoad({filter:/\/variable-list\.tsx$/},async a=>({contents:transformSync(await Bun.file(a.path).text(),{filename:a.path,babelrc:false,configFile:false,presets:[[require('babel-preset-solid'),{generate:'universal',moduleName:'@pocketjs/framework/renderer'}],[require('@babel/preset-typescript'),{isTSX:true,allExtensions:true}]]}).code,loader:'js'}));}});
 let gestures:any[]=[],frames=new Set<()=>void>();
+const demand=new Map<()=>void,()=>boolean>();
+const wantsFrame=()=>[...demand.values()].some(test=>test());
 const element=(props:any)=>{const p=Object.create(props);Object.defineProperty(p,'children',{value:props.children,enumerable:true});const n={props:p};props.ref?.(n);return n;};
 const hitNode=mock((_x:number,_y:number)=>null as import('@pocketjs/framework/components').NodeMirror|null);
 const pressNode=mock((_node:import('@pocketjs/framework/components').NodeMirror)=>{});
 const base=import.meta.dir+'/../src';mock.module(Bun.resolveSync('solid-js',Bun.resolveSync('@pocketjs/framework/kinetics',base)),()=>solid);
-for(const [name,impl] of Object.entries({renderer:{createComponent,mergeProps,memo:createMemo,effect:createRenderEffect},components:{View:element},gesture:{createGesture:(g:any)=>{gestures.push(g);onCleanup(()=>gestures=gestures.filter(x=>x!==g));}},lifecycle:{onFrame:(f:any)=>{frames.add(f);onCleanup(()=>frames.delete(f));}},kinetics:{createScroller:(o:any)=>createScrollerWith(createSignal,o),bindDpadScroll:()=>{}},input:{pressNode,hitNode}}))mock.module(Bun.resolveSync('@pocketjs/framework/'+name,base),()=>impl);
+for(const [name,impl] of Object.entries({renderer:{createComponent,mergeProps,memo:createMemo,effect:createRenderEffect},components:{View:element},gesture:{createGesture:(g:any)=>{gestures.push(g);onCleanup(()=>gestures=gestures.filter(x=>x!==g));}},lifecycle:{onFrame:(f:any,needs=()=>true)=>{frames.add(f);demand.set(f,needs);onCleanup(()=>{frames.delete(f);demand.delete(f);});}},kinetics:{createScroller:(o:any)=>createScrollerWith(createSignal,o),bindDpadScroll:()=>{}},input:{pressNode,hitNode}}))mock.module(Bun.resolveSync('@pocketjs/framework/'+name,base),()=>impl);
 const {createListHitSlop}=await import("../src/list-hit-slop.ts");
 const {VariableList}=await import('../src/variable-list.tsx');
 const {RouteStateProvider,restoredSignal,finiteState}=await import('../src/navigation.ts');
@@ -219,4 +221,31 @@ test('unrelated idle frames reuse a settled range until the viewport, key or rev
   active=false;frame();active=true;frame();
   expect(settled.mock.calls).toEqual([[0,3],[0,3],[0,4],[0,5],[0,5],[0,5]]);
  }finally{dispose();}
+});
+
+test('a layout published after the frame hook schedules one settled range before sleeping',()=>{
+ const row={height:24,render:()=>null};
+ const [entries,setEntries]=createSignal([row]);
+ const [height,setHeight]=createSignal(64);
+ const settled=mock((first:number,last:number)=>[first,last]);
+ let active=true,dispose!:()=>void;
+ createRoot(stop=>{
+  dispose=stop;
+  return VariableList({get height(){return height();},get entries(){return entries();},
+   inputActive:()=>active,onSettledRange:settled});
+ });
+ try{
+  frame();expect(wantsFrame()).toBe(false);
+  // A service reply can change the layout in the microtask drain after onFrame.
+  setEntries([row,{...row}]);expect(wantsFrame()).toBe(true);
+  frame();expect(wantsFrame()).toBe(false);
+  expect(settled.mock.calls).toEqual([[0,0],[0,1]]);
+  setEntries([]);expect(wantsFrame()).toBe(true);frame();expect(wantsFrame()).toBe(false);
+  setHeight(0);setEntries([row]);frame();expect(wantsFrame()).toBe(false);
+  setHeight(64);expect(wantsFrame()).toBe(true);frame();expect(wantsFrame()).toBe(false);
+  active=false;setEntries([row,{...row}]);expect(wantsFrame()).toBe(false);
+  frame();active=true;expect(wantsFrame()).toBe(true);frame();expect(wantsFrame()).toBe(false);
+  expect(settled.mock.calls).toEqual([[0,0],[0,1],[0,0],[0,1]]);
+ }finally{dispose();}
+ expect(wantsFrame()).toBe(false);
 });

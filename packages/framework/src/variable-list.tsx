@@ -114,19 +114,26 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
     const currentOffset=scroller.offset();if(currentOffset!==lastOffset){props.onOffsetChange?.(lastOffset,currentOffset);lastOffset=currentOffset;}
     const scrolling=active()&&scroller.state()!=="idle";if(scrolling!==wasScrolling){wasScrolling=scrolling;props.onScrollStateChange?.(scrolling);if(!scrolling&&memory){checkpoint();activity!.changed();}}
     if(!active()||scroller.state()!=="idle") {settledRows=undefined;return;}
-    if(!props.onSettledRange)return;
+    if(!props.onSettledRange){settledRows=undefined;return;}
     // Other components (e.g. audio meters) can keep the frame loop alive
     // while this list is stationary. Its indexed layout is immutable.
     const list=rows(),offset=scroller.offset(),height=props.height,key=props.settleKey;
     const same=list===settledRows&&key===settledKey;
     if(same&&offset===settledOffset&&height===settledHeight)return;
     const range=visibleWindowRange(list,offset,height);
-    if(!range)return;
     settledOffset=offset;settledHeight=height;
+    if(!range){
+      // An empty list or a zero-size viewport has also been checked.
+      settledRows=list;settledKey=key;settledFirst=settledLast=-1;
+      return;
+    }
     if(same&&range.first===settledFirst&&range.last===settledLast)return;
     settledRows=list;settledKey=key;settledFirst=range.first;settledLast=range.last;
     props.onSettledRange(range.first,range.last);
-  }, () => scroller.state()!=="idle");
+  // A service reply can publish new rows in the job drain after onFrame.
+  // Give the new viewport one observation before the host goes idle.
+  }, () => scroller.state()!=="idle" || (!!props.onSettledRange && active()
+    && (rows()!==settledRows || !Object.is(props.height,settledHeight))));
   onCleanup(() => {scroller.stop();if(wasScrolling)props.onScrollStateChange?.(false);});
   props.ref?.({scroller,roundInsets:insets,interactionBounds(index){
     const row=rows().at(index);
