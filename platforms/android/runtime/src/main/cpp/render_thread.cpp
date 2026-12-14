@@ -11,14 +11,23 @@ double nowMs() { return std::chrono::duration<double,std::milli>(std::chrono::st
 uint64_t nowNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 }
 RenderThread::RenderThread(ANativeWindow* window, uint32_t w, uint32_t h, uint32_t rw, uint32_t rh)
+    : RenderThread(window, w, h, rw, rh, [](bool, size_t){}) {
+  waitUntilReady();
+}
+RenderThread::RenderThread(ANativeWindow* window, uint32_t w, uint32_t h, uint32_t rw, uint32_t rh, InitTrace trace)
     : rasterBytes_(size_t{rw}*rh*4), worker_([this]{ run(); }), observer_([this]{ observeStalls(); }) {
   ANativeWindow_acquire(window);
-  control([&, window] {
+  initialization_ = postControl([this, window, w, h, rw, rh, trace=std::move(trace)] {
     renderer_ = std::make_unique<VulkanRenderer>(window,w,h,rw,rh);
     ANativeWindow_release(window);
     valid_ = renderer_->valid();
     attached_ = window != nullptr;
-  });
+    trace(valid_.load(), rasterBytes_);
+  }, true);
+}
+bool RenderThread::waitUntilReady() {
+  if (initialization_.valid()) initialization_.get();
+  return valid();
 }
 bool RenderThread::ensureFallback() {
   if(fallback_)return true;
@@ -62,6 +71,12 @@ void RenderThread::observeStalls(){
   }
 }
 void RenderThread::control(std::function<void()> fn, bool cancelPending) {
+  // A cancelled boot can destroy the host before its first frame. Never
+  // overwrite a pending initialization or abandon its window reference.
+  waitUntilReady();
+  postControl(std::move(fn), cancelPending).get();
+}
+std::future<void> RenderThread::postControl(std::function<void()> fn, bool cancelPending) {
   auto ack=std::make_shared<std::promise<void>>();
   auto done=ack->get_future();
   std::unique_ptr<Frame> discarded;
@@ -82,7 +97,7 @@ void RenderThread::control(std::function<void()> fn, bool cancelPending) {
   }
   discarded.reset();
   wake_.notify_one();
-  done.get();
+  return done;
 }
 void RenderThread::replaceWindow(ANativeWindow* window,uint32_t w,uint32_t h) {
   if(window) ANativeWindow_acquire(window);

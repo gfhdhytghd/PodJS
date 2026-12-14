@@ -3,9 +3,15 @@
 The official Android and WearOS hosts run package admission on the takeover worker.
 An admitted process caches the resolved data paths. `PodRuntimeView` creates its
 service adapters, then waits for the actual TextureView surface and viewport.
-The boot worker creates the Rust runtime (QuickJS realm, UI, filesystem and KV),
-creates Vulkan resources, maps and validates the package, mounts the host, evaluates
-the guest, and prepares/presents frame zero. The main looper takes ownership,
+The boot worker creates the Rust runtime (QuickJS realm, UI, filesystem and KV)
+and dispatches Vulkan setup to the render thread. With no configured memory limit,
+or with at least a 128 MB limit and half the budget free, the boot worker can
+map and validate the package, mount the host, and read validated QuickJS bytecode
+while Vulkan initializes. Other configurations wait before loading assets.
+The boot worker waits for a valid renderer before executing bytecode or source.
+A failed renderer cannot execute the guest. A cancelled boot waits for setup to
+release its window reference before tearing down the renderer.
+The boot worker then prepares and presents frame zero. The main looper takes ownership,
 enqueues the installed background/sync approvals, applies theme/lifecycle, pumps
 results and registers the first Choreographer callback. Texture updates and main
 callbacks have separate first-frame timings.
@@ -60,8 +66,8 @@ All durations use monotonic clocks. Startup logs contain timing/state fields onl
 | `activityStartRuntime` | Android host view construction, state restore, intent capture and setContentView |
 | `libraryLoad`, `servicesCreate`, `viewCreate` | Library load and adapter/view constructor bodies; viewCreate excludes TextureView superclass/field initialization |
 | `surfaceReady viewToSurfaceMs` | View field timestamp through TextureView surface readiness |
-| `bootQueueWait`, `nativeCreate`, `nativeBootAssets`, `finishBootQueueWait` | Worker queue, native create, asset/eval/frame-zero work, and dispatch to main |
-| `create windowConfigMs/runtimeMs/scrollConfigMs/vulkanMs` | JNI input/window setup, complete Rust create (realm/UI/FS/KV together), scroll/geometry configuration, Vulkan construction; total ends after renderer construction |
+| `bootQueueWait`, `nativeCreate`, `nativeBootAssets`, `finishBootQueueWait` | Worker queue, native setup and render dispatch, asset/eval/frame-zero work, and dispatch to main. With `overlap=1`, Vulkan setup can extend into `nativeBootAssets`. |
+| `create windowConfigMs/runtimeMs/scrollConfigMs/vulkanMs` | JNI input/window setup, complete Rust create (realm/UI/FS/KV together), scroll/geometry configuration, Vulkan construction. Total ends at renderer creation on the render thread. It overlaps boot work when `overlap=1`. |
 | `create deferredRgbaBytes` | CPU fallback bytes whose allocation was deferred; not Vulkan allocation savings |
 | `vulkanCreate stage=instance/device/uploadResources/clipResources/graphicsResources/surfaceSwapchain` | Constructor phases, success/failure logged in original short-circuit order |
 | `finishBootResize resize=false/true` | Surface handoff decision and elapsed time, including readiness check |

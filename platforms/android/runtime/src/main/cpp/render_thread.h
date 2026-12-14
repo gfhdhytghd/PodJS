@@ -41,7 +41,12 @@ class RenderThread {
     std::vector<int32_t> preparedTextures;
     bool warmedChanged{};
   };
+  // Only the unpublished boot candidate may overlap initialization. Join
+  // before executing the guest, using the renderer or releasing the window.
   RenderThread(ANativeWindow*, uint32_t, uint32_t, uint32_t, uint32_t);
+  using InitTrace = std::function<void(bool, size_t)>;
+  RenderThread(ANativeWindow*, uint32_t, uint32_t, uint32_t, uint32_t, InitTrace);
+  bool waitUntilReady();
   ~RenderThread();
   RenderThread(const RenderThread&) = delete;
   RenderThread& operator=(const RenderThread&) = delete;
@@ -73,6 +78,7 @@ class RenderThread {
   // Callers are serialized by Android's main host lane; controls stop handoff,
   // discard pending pins, drain Vulkan via replaceWindow/destruction, then ack.
   void control(std::function<void()>, bool cancelPending=true);
+  std::future<void> postControl(std::function<void()>, bool cancelPending);
   bool ensureFallback();
   void releaseFallback();
   void run();
@@ -112,6 +118,7 @@ class RenderThread {
   std::unique_ptr<VulkanRenderer> renderer_; // worker only
   std::unique_ptr<uint8_t[]> fallback_; // worker only, allocated on demand
   uint64_t fallbackGeneration_{};
+  std::future<void> initialization_;
   std::thread worker_;
   std::thread observer_;
 };

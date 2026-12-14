@@ -56,6 +56,12 @@ struct MappedAsset {
   size_t length = 0;
   ~MappedAsset() { if(base != MAP_FAILED) munmap(base,mappedLength); }
 };
+// Android-only static runtime entry. The original portable ABI stays synchronous.
+extern "C" int32_t pod_android_eval_bytecode(PodRuntime*, const uint8_t*, size_t,
+                                              void*, bool (*)(void*));
+static bool waitForRenderer(void* opaque) {
+  return static_cast<RenderThread*>(opaque)->waitUntilReady();
+}
 struct Host {
   JavaVM* vm{};
   jclass fontFallback{};
@@ -493,16 +499,22 @@ const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"devi
   const uint32_t rasterWidth = host->logicalWidth * VulkanRenderer::kRasterScale;
   const uint32_t rasterHeight = host->logicalHeight * VulkanRenderer::kRasterScale;
   const double rendererBegan = monoMs();
-  host->renderer = std::make_unique<RenderThread>(window, width, height, rasterWidth, rasterHeight); ANativeWindow_release(window);
-  const double rendererCreated = monoMs();
-  // The normal GPU path never consumes the CPU RGBA fallback buffer.
-  __android_log_print(ANDROID_LOG_INFO,"PodJSPerf",
-      "create totalMs=%.3f windowConfigMs=%.3f runtimeMs=%.3f scrollConfigMs=%.3f vulkanMs=%.3f deferredRgbaBytes=%llu rendererReady=%d",
-      rendererCreated-began,runtimeBegan-began,runtimeCreated-runtimeBegan,
-      rendererBegan-runtimeCreated,rendererCreated-rendererBegan,
-      static_cast<unsigned long long>(host->renderer->rasterBytes()),host->renderer->valid());
+  const auto limit = podjs_memory::process.limit();
+  // Keep allocation order on tight budgets and when another view is resident.
+  // The foreground JS and graphics quotas together span 3/8 of the limit.
+  const bool overlap = !limit || (limit >= 128000000 && podjs_memory::process.upper() <= limit/2);
+  host->renderer = std::make_unique<RenderThread>(window, width, height, rasterWidth, rasterHeight,
+      [began,runtimeBegan,runtimeCreated,rendererBegan,overlap](bool valid, size_t fallbackBytes) {
+        const double rendererCreated = monoMs();
+        __android_log_print(ANDROID_LOG_INFO,"PodJSPerf",
+            "create totalMs=%.3f windowConfigMs=%.3f runtimeMs=%.3f scrollConfigMs=%.3f vulkanMs=%.3f deferredRgbaBytes=%llu rendererReady=%d overlap=%d",
+            rendererCreated-began,runtimeBegan-began,runtimeCreated-runtimeBegan,
+            rendererBegan-runtimeCreated,rendererCreated-rendererBegan,
+            static_cast<unsigned long long>(fallbackBytes),valid,overlap);
+      });
+  ANativeWindow_release(window);
   env->ReleaseStringUTFChars(target, t); env->ReleaseStringUTFChars(dataDir, d);
-  if (!host->renderer->valid()) {
+  if (!overlap && !host->renderer->waitUntilReady()) {
     pod_runtime_destroy(host->runtime); host->runtime=nullptr;
     fail(env, "PodJS Vulkan renderer initialization failed"); return 0;
   }
@@ -510,6 +522,7 @@ const char* capabilities = "[\"input.touch\",\"input.rotary\",\"data.kv\",\"devi
 }
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBoot(JNIEnv* env, jclass, jlong p, jbyteArray pak, jbyteArray js, jbyteArray manifest) {
   auto* h = reinterpret_cast<Host*>(p); if (!h) return;
+  if (!h->renderer->waitUntilReady()) { fail(env,"PodJS Vulkan renderer initialization failed"); return; }
   const double bootStart=monoMs();
   jsize pn=env->GetArrayLength(pak), jn=env->GetArrayLength(js), mn=env->GetArrayLength(manifest); std::vector<uint8_t> pb(pn), jb(jn), mb(mn+1);
   env->GetByteArrayRegion(pak,0,pn,reinterpret_cast<jbyte*>(pb.data())); env->GetByteArrayRegion(js,0,jn,reinterpret_cast<jbyte*>(jb.data()));
@@ -588,7 +601,8 @@ extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBo
     const auto* qb=static_cast<const uint8_t*>(AAsset_getBuffer(bytecode.get()));
     if(!qb){fail(env,"PodJS cannot map asset main.qbc");return;}
     bytecodeAssetMs=monoMs()-validated;
-    result=pod_runtime_eval_bundle_bytecode(h->runtime,qb,AAsset_getLength64(bytecode.get()));
+    result=pod_android_eval_bytecode(h->runtime,qb,AAsset_getLength64(bytecode.get()),
+                                     h->renderer.get(),waitForRenderer);
     if(!result)evalMode="bytecode";
     else if(result==-2){result=0;evaluateSource=true;}
   }
@@ -596,6 +610,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBo
   // Only pre-mount state rejection is safe to fall back from; guest failures
   // may already have installed surfaces or run side effects.
   if(evaluateSource) {
+    if (!h->renderer->waitUntilReady()) { fail(env,"PodJS Vulkan renderer initialization failed"); return; }
     Asset js=openAsset("main.js"); if(!js)return;
     const auto* jb=static_cast<const uint8_t*>(AAsset_getBuffer(js.get()));
     if(!jb){fail(env,"PodJS cannot map asset main.js");return;}

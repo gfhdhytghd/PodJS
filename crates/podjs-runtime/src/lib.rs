@@ -1408,6 +1408,29 @@ pub extern "C" fn pod_runtime_eval_bundle_bytecode(
     bytecode: *const u8,
     length: usize,
 ) -> i32 {
+    eval_bytecode_when_ready(runtime, bytecode, length, || true)
+}
+
+// The private Android bridge can overlap Vulkan setup with bytecode import.
+// Neither the callback nor its opaque pointer is retained past this call.
+#[cfg(any(target_os = "android", test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn pod_android_eval_bytecode(
+    runtime: *mut PodRuntime,
+    bytecode: *const u8,
+    length: usize,
+    renderer: *mut std::ffi::c_void,
+    wait_ready: extern "C" fn(*mut std::ffi::c_void) -> bool,
+) -> i32 {
+    eval_bytecode_when_ready(runtime, bytecode, length, || wait_ready(renderer))
+}
+
+fn eval_bytecode_when_ready(
+    runtime: *mut PodRuntime,
+    bytecode: *const u8,
+    length: usize,
+    ready: impl FnOnce() -> bool,
+) -> i32 {
     use pocket_mod::qjs::qjs as raw;
     let Ok(runtime) = runtime_mut(runtime) else { return ERR_ARGUMENT; };
     if runtime.mounted {
@@ -1447,6 +1470,12 @@ pub extern "C" fn pod_runtime_eval_bundle_bytecode(
         runtime.eval_stats.read_object_micros = elapsed_micros(began);
         if unsafe { raw::JS_IsException(compiled) } {
             return Err(format!("{:?}", ctx.catch()));
+        }
+        // JS_EvalFunction consumes this value even on failure. Release it
+        // ourselves only when the host vetoes execution before that call.
+        if !ready() {
+            unsafe { raw::JS_FreeValue(ctx.as_raw().as_ptr(), compiled); }
+            return Err("renderer initialization failed".to_owned());
         }
         let began = Instant::now();
         let result = unsafe { raw::JS_EvalFunction(ctx.as_raw().as_ptr(), compiled) };
@@ -3283,6 +3312,39 @@ mod tests {
             }
         });
         let manifest = CString::new(manifest_value.to_string()).unwrap();
+
+        // A failed Android renderer must not run a guest or trigger the
+        // pre-mount source fallback. Failure during import still tears down.
+        let runtime = pod_runtime_create(&valid_config(&target, &capabilities));
+        assert_eq!(pod_runtime_load_pak(runtime, pak.as_ptr(), pak.len()), OK);
+        assert_eq!(pod_runtime_validate_package(runtime, manifest.as_ptr()), OK);
+        extern "C" fn renderer_ready(state: *mut std::ffi::c_void) -> bool {
+            let calls = unsafe { &mut *state.cast::<usize>() };
+            *calls += 1;
+            *calls > 1
+        }
+        let mut calls = 0usize;
+        let opaque = std::ptr::from_mut(&mut calls).cast();
+        let load = |r, bytes: &[u8]| pod_android_eval_bytecode(
+            r, bytes.as_ptr(), bytes.len(), opaque, renderer_ready,
+        );
+        let mut invalid = bytecode.clone();
+        invalid[0] ^= 1;
+        assert_eq!(load(runtime, &invalid), ERR_STATE);
+        assert_eq!(calls, 0);
+        assert_eq!(load(runtime, &bytecode), ERR_GUEST);
+        assert_eq!(calls, 1);
+        assert!(!runtime_mut(runtime).unwrap().guest.has_frame());
+        assert_eq!(pod_runtime_eval_bundle(runtime, source.as_ptr(), source.len(), std::ptr::null()), ERR_STATE);
+        pod_runtime_destroy(runtime);
+
+        let runtime = pod_runtime_create(&valid_config(&target, &capabilities));
+        assert_eq!(pod_runtime_load_pak(runtime, pak.as_ptr(), pak.len()), OK);
+        assert_eq!(pod_runtime_validate_package(runtime, manifest.as_ptr()), OK);
+        assert_eq!(load(runtime, &bytecode), OK);
+        assert_eq!(calls, 2);
+        assert!(runtime_mut(runtime).unwrap().guest.has_frame());
+        pod_runtime_destroy(runtime);
 
         let runtime = pod_runtime_create(&valid_config(&target, &capabilities));
         assert_eq!(pod_runtime_load_pak(runtime, pak.as_ptr(), pak.len()), OK);

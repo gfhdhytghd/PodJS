@@ -70,6 +70,7 @@ std::vector<Submission> submissions;
 uint32_t nextImage{}, rebuilds{}, drains{}, capMax{};
 bool budgetedSwapchain{};
 bool failBegin{}, failEnd{}, failSubmit{}, failDrain{};
+std::function<VkResult()> onCreateInstance;
 VkResult acquireResult = VK_SUCCESS, presentResult = VK_SUCCESS;
 void assertUnused(uint64_t resource) {
   for (auto &[f, state] : fences)
@@ -325,6 +326,10 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo *pCreateInfo,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateInstance(
     const VkInstanceCreateInfo *pCreateInfo,
     const VkAllocationCallbacks *pAllocator, VkInstance *pInstance) {
+  if (onCreateInstance) {
+    const VkResult result = onCreateInstance();
+    if (result != VK_SUCCESS) return result;
+  }
   *pInstance = make<VkInstance>();
   return VK_SUCCESS;
 }
@@ -993,6 +998,45 @@ static void aFailedDrainDisablesTheRendererWithoutWaitingAnUnsubmittedFence() {
   failDrain = false;
 }
 
+static void overlappingRendererBootJoinsBeforeUseOrDestruction() {
+  using namespace std::chrono_literals;
+  for (int mode : {0, 1, 2}) {
+    ANativeWindow window;
+    std::promise<void> entered, proceed;
+    auto gate = proceed.get_future();
+    int completions = 0;
+    onCreateInstance = [&] {
+      entered.set_value();
+      gate.wait();
+      return mode == 1 ? VK_ERROR_INITIALIZATION_FAILED : VK_SUCCESS;
+    };
+    auto boot = std::async(std::launch::async, [&] {
+      return std::make_unique<RenderThread>(&window, 32, 32, 32, 32,
+          [&](bool valid, size_t bytes) {
+            assert(valid == (mode != 1) && bytes == 32 * 32 * 4);
+            ++completions;
+          });
+    });
+    assert(entered.get_future().wait_for(5s) == std::future_status::ready);
+    assert(boot.wait_for(5s) == std::future_status::ready);
+    auto renderer = boot.get();
+    assert(window.references > 1);
+    auto joined = std::async(std::launch::async, [&] {
+      if (mode != 2) {
+        assert(renderer->waitUntilReady() == (mode == 0));
+        assert(renderer->waitUntilReady() == (mode == 0));
+      }
+      renderer.reset(); // mode 2 cancels a boot with no guest or frames
+    });
+    assert(joined.wait_for(20ms) == std::future_status::timeout);
+    proceed.set_value();
+    assert(joined.wait_for(5s) == std::future_status::ready);
+    joined.get();
+    assert(window.references == 1 && completions == 1);
+    onCreateInstance = {};
+  }
+}
+
 static void boundedThreadHandoffAndLifecycle() {
   ANativeWindow window;
   {
@@ -1311,6 +1355,7 @@ int main() {
   errorsAfterAcquireConsumeSemaphoresBeforeFallback();
   textureBudgetIncludesAllInFlightVersions();
   aFailedDrainDisablesTheRendererWithoutWaitingAnUnsubmittedFence();
+  overlappingRendererBootJoinsBeforeUseOrDestruction();
   boundedThreadHandoffAndLifecycle();
   capMax = 2; // The surface is permitted to clamp minImageCount + 1.
   twoPendingFramesKeepBuffersAndTexturesAlive();
