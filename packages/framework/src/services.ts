@@ -471,6 +471,8 @@ export interface VideoFrame {available:true;kind:"actual_frame";path:string;widt
 export interface VideoFrameCapture {key:string;source:VideoFrameSource;sourceGeneration:number}
 export interface VideoPlaybackMetrics { bytesLoaded:number; droppedFrames:number; rebufferCount:number; rebufferMs:number; firstByteMs?:number; firstFrameMs?:number; throughputBps?:number; [key:string]:number|undefined }
 export interface VideoState {
+  /** The hidden foreground session can accept a generation-checked initial presentation. */
+  canPresentInitial?:boolean;
   /** Process-local readback order, shared by audio events and service results. */
   audioSequence?:number;
   /** Transient video admission; no terminal error or device-capacity downgrade. */decoderAdmissionDeferred?:boolean;playWhenReady?:boolean;nativePlaybackState?:number;playbackSuppressionReason?:number;loading?:boolean;frameHandoffPending?:boolean;/** Native buffering also covers preparation with autoplay disabled. */ isBuffering?:boolean; /** Playback speed; hosts without video.setSpeed omit it. */speed?:number; ringerMode?:"normal"|"vibrate"|"silent"|"unknown";silenced?:boolean; volumeIndex?:number; muted?:boolean; appliedVolume?:number; audioTrackSelected?:boolean; bufferedMs?:number; networkStalled?:boolean; presented?:boolean; metrics?:VideoPlaybackMetrics; sourceGeneration?:number; /** Completed native repeats since prepare; seeks do not increment it. */ completedLoops?:number; loop?:boolean; hasCachedFirstFrame?:boolean; hasRenderedFirstFrame?:boolean; errorCode?:string; mirrorIndex?:0|1; ok:boolean; state:string; positionMs:number; durationMs:number; width:number; height:number; volume:number; volumeMax:number }
@@ -520,7 +522,7 @@ export interface VideoSessionPrepare extends VideoPrepare {
   /** Bind cached pixels to a hidden paging session without reserving a player. */
   retainKeyframe?:boolean;
 }
-export interface VideoSessionState { isBuffering?:boolean;playWhenReady?:boolean;nativePlaybackState?:number;playbackSuppressionReason?:number;loading?:boolean;frameHandoffPending?:boolean;
+export interface VideoSessionState { canPresentInitial?:boolean;isBuffering?:boolean;playWhenReady?:boolean;nativePlaybackState?:number;playbackSuppressionReason?:number;loading?:boolean;frameHandoffPending?:boolean;
   /** Transient process admission; not a device limit or a terminal playback error. */
   decoderAdmissionDeferred?:boolean;
   speed?:number;

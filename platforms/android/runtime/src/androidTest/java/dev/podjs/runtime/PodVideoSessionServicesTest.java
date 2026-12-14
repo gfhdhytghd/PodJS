@@ -29,6 +29,58 @@ public final class PodVideoSessionServicesTest {
         assertArrayEquals(new float[]{-240f, 0f}, PodVideoSessionServices.transitionOffsets(240, 2f, "up"), .001f);
     }
 
+    @Test public void presentHiddenPlayerChecksGenerationAndAppliesPlaybackOnce() throws Exception {
+        Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
+        Context target = instrumentation.getTargetContext();
+        File fixture = copyFixture(instrumentation.getContext(), target, "hidden-session.mp4");
+        VideoTestActivity activity = (VideoTestActivity) instrumentation.startActivitySync(
+                new Intent(instrumentation.getContext(), VideoTestActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+        int codecs = PodVideoCodecGate.PROCESS.live();
+        PodVideoDecoderBudget budget = new PodVideoDecoderBudget(2);
+        PodVideoSessionServices services = new PodVideoSessionServices(target, budget);
+        try {
+            instrumentation.runOnMainSync(() -> services.attachToParent(activity.videoHost()));
+            for (boolean autoplay : new boolean[]{false, true}) {
+                JSONObject bounds = new JSONObject().put("x", 0).put("y", 0).put("width", 80).put("height", 80);
+                Result hidden = call(services, "video.session.prepare", new JSONObject()
+                        .put("sessionId", "initial").put("url", fixture.getName()).put("bounds", bounds.put("visible",false))
+                        .put("autoplay", false).put("loop", false));
+                ok(hidden);
+                assertFalse(hidden.value.getBoolean("presented"));
+                assertTrue(hidden.value.optBoolean("canPresentInitial"));
+                TextureView texture = textures(activity).get(0);
+                long generation = hidden.value.getLong("sourceGeneration");
+                JSONObject presentation = new JSONObject().put("sourceGeneration", generation + 1)
+                        .put("loop", true).put("autoplay", autoplay).put("backgroundPlayback", false)
+                        .put("transform",new JSONObject().put("rotationDeg",90).put("scaleMode","standard"));
+                JSONObject request = new JSONObject().put("sessionId", "initial").put("bounds", bounds.put("visible",true))
+                        .put("initialPresentation",presentation);
+                assertNotNull(call(services, "video.session.setBounds", request).error);
+                Result stillHidden = call(services, "video.session.state", new JSONObject().put("sessionId","initial"));
+                ok(stillHidden);
+                assertFalse(stillHidden.value.getBoolean("presented"));
+                assertFalse(stillHidden.value.getBoolean("loop"));
+                presentation.put("sourceGeneration", generation);
+                Result visible = call(services, "video.session.setBounds", request);
+                ok(visible);
+                assertEquals(generation, visible.value.getLong("sourceGeneration"));
+                assertTrue(visible.value.getBoolean("presented"));
+                assertTrue(visible.value.getBoolean("loop"));
+                assertEquals(autoplay, visible.value.getBoolean("playWhenReady"));
+                assertSame(texture, textures(activity).get(0));
+                assertNotNull(call(services, "video.session.setBounds", request).error);
+                ok(call(services,"video.session.release",new JSONObject().put("sessionId","initial")));
+                await("decoder and codec release", 3000, () -> budget.inUse() == 0 && PodVideoCodecGate.PROCESS.live() == codecs);
+            }
+        } finally {
+            services.close();
+            await("surface removal", 3000, () -> activity.videoHost().getChildCount() == 0);
+            instrumentation.runOnMainSync(activity::finish);
+            instrumentation.waitForIdleSync();
+            assertTrue(fixture.delete() || !fixture.exists());
+        }
+    }
+
     @Test public void twoSessionsPrewarmTransitionPromoteAndReleaseWithoutReplacingSurface() throws Exception {
         Instrumentation instrumentation = InstrumentationRegistry.getInstrumentation();
         Context target = instrumentation.getTargetContext();

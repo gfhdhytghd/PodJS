@@ -81,6 +81,38 @@ test('promotion and exit never release unallocated standby ids',async()=>{
  expect(released.sort()).toEqual(owned);expect(m.states.size).toBe(0);
 });
 
+test('a capable hidden foreground binds, transforms and plays in a single command',async()=>{
+ const m=new Model(),value=m.value.bind(m);
+ m.value=(id,prewarm)=>({...value(id,prewarm),sourceGeneration:105,loop:false,canPresentInitial:true});
+ const calls:any[]=[];
+ m.port.presentInitial=async(id,bounds,initial)=>{
+  calls.push({id,bounds,initial});
+  return {...value(id),sourceGeneration:105,loop:initial.loop};
+ };
+ m.port.setBounds=m.port.setTransform=m.port.play=async()=>{throw new Error('unexpected split command');};
+ const pool=new VideoSessionPool(m.port),op=pool.prime(source(1),options(1));
+ await m.advance(400);await op.result;
+ const transform={scaleMode:'standard' as const,rotationDeg:90};
+ const result=await pool.prepare(source(1),{...options(1),loop:true,autoplay:true,transform}).result;
+ expect(calls).toEqual([{id:Array.from(m.states.keys())[0],bounds:options(1).bounds,initial:{sourceGeneration:105,transform,loop:true,backgroundPlayback:false,autoplay:true}}]);
+ expect(result.loop).toBe(true);expect(m.prepareCount).toBe(1);
+ await pool.releaseAll();
+});
+
+test('hidden adoption requires host support and the matching native generation',async()=>{
+ for(const receipt of [{sourceGeneration:25},{canPresentInitial:true},{canPresentInitial:true,sourceGeneration:NaN}]){
+  const m=new Model(),value=m.value.bind(m),calls:string[]=[];
+  m.value=(id,prewarm)=>({...value(id,prewarm),loop:false,...receipt});
+  m.port.presentInitial=async()=>{throw new Error('missing host receipt');};
+  m.port.setBounds=async id=>{calls.push('bounds');return m.value(id);};
+  m.port.setTransform=async id=>{calls.push('transform');return m.value(id);};
+  const pool=new VideoSessionPool(m.port),op=pool.prime(source(1),options(1));
+  await m.advance(400);await op.result;
+  await pool.prepare(source(1),{...options(1),transform:{rotationDeg:90}}).result;
+  expect(calls).toEqual(['transform','bounds']);await pool.releaseAll();
+ }
+});
+
 test('one cold foreground prepare waits for memory sampling before retrying the same source',async()=>{
  const model=new Model(),prepare=model.port.prepare;
  const requests:unknown[]=[];

@@ -736,6 +736,10 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
     private void play(JSONObject args, Callback callback) throws Exception {
         Session session = require(args); session.requirePlayer();
         if(args.optBoolean("backgroundPlayback",session.backgroundPlayback))PodSessionPlaybackService.checkPermission(context);
+        playPrepared(session, args, callback);
+    }
+
+    private void playPrepared(Session session, JSONObject args, Callback callback) throws Exception {
         if(session.audioStop!=null)session.audioStop.cancel();
         session.prewarming = false;
         if(args.has("backgroundPlayback"))session.backgroundPlayback=args.optBoolean("backgroundPlayback");
@@ -808,6 +812,22 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
     private void setBounds(JSONObject args, Callback callback) throws Exception {
         Session session = require(args);
         Bounds bounds = Bounds.read(args.optJSONObject("bounds"), density, true);
+        JSONObject initial = args.optJSONObject("initialPresentation");
+        if (initial != null) {
+            // Only the hidden, fully prepared foreground player can be claimed.
+            // Check identity and permission before mutating the surface or audio.
+            if (!session.canPresentInitial || session.generation != initial.optLong("sourceGeneration", -1)
+                    || session.presented || session.prewarming || !bounds.visible)
+                throw new IllegalArgumentException("stale_initial_presentation");
+            session.requirePlayer();
+            if (!(initial.opt("loop") instanceof Boolean) || !(initial.opt("autoplay") instanceof Boolean)
+                    || !(initial.opt("backgroundPlayback") instanceof Boolean))
+                throw new IllegalArgumentException("invalid_initial_presentation");
+            if (initial.optBoolean("autoplay") && initial.optBoolean("backgroundPlayback"))
+                PodSessionPlaybackService.checkPermission(context);
+            applyTransform(session, initial.getJSONObject("transform"));
+        }
+        session.canPresentInitial = false;
         if(!session.prewarming || session == dragFrom || session == dragTo) endDrag();
         if(!session.prewarming && bounds.visible && bounds.pagerMoving) showPagerBackground(bounds);
         // Only the translated page and its selected neighbour contribute pixels.
@@ -823,11 +843,23 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
             long own=session.generation;
             PodBenchmark.present(session.videoView,action.event("snap_back"),()->session.generation==own&&session.presented&&session.geometryReady&&session.hasRenderedFirstFrame&&session.videoView.getTranslationX()==bounds.translateXPx&&session.videoView.getTranslationY()==bounds.translateYPx);
         }
+        if (initial != null) {
+            applyLoop(session, initial);
+            if (initial.getBoolean("autoplay")) {
+                playPrepared(session, initial, callback);
+                return;
+            }
+        }
         callback.complete(session.snapshot());
     }
 
     private void setTransform(JSONObject args, Callback callback) throws Exception {
         Session session = require(args);
+        applyTransform(session, args);
+        callback.complete(session.snapshot());
+    }
+
+    private void applyTransform(Session session, JSONObject args) throws Exception {
         if(session.readTransform(args)){
             if(session.frameSource!=null)session.frameSource.put("transform",args);
         }
@@ -839,16 +871,19 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
                 && previous != null && previous == session.appliedVideoMatrix) {
             session.videoView.invalidate();
         }
-        callback.complete(session.snapshot());
     }
 
     private void setLoop(JSONObject args, Callback callback) throws Exception {
         Session session = require(args);
+        applyLoop(session, args);
+        callback.complete(session.snapshot());
+    }
+
+    private void applyLoop(Session session, JSONObject args) throws Exception {
         Object loop=args.opt("loop");
         if(!(loop instanceof Boolean))throw new IllegalArgumentException("loop_must_be_boolean");
         if(session.frameSource!=null)session.frameSource.put("loop",loop);
         if(session.player!=null)session.player.setRepeatMode((Boolean)loop ? Player.REPEAT_MODE_ONE : Player.REPEAT_MODE_OFF);
-        callback.complete(session.snapshot());
     }
 
     private void setSpeed(JSONObject args, Callback callback) throws Exception {
@@ -1434,12 +1469,15 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         boolean matches(ExoPlayer candidate, long expectedGeneration) { return !disposed && player == candidate && generation == expectedGeneration; }
         void requirePlayer() { if (player == null) throw new IllegalStateException("video_not_ready"); }
         Callback takePrepareCallback() { Callback callback = prepareCallback; prepareCallback = null; return callback; }
+        private boolean canPresentInitial;
         void completePrepare() {
             cancelPrewarmTimeout();
             Callback callback = takePrepareCallback();
             if (callback == null) return;
             try {
                 JSONObject result=snapshot();
+                canPresentInitial = !prewarming && !autoplay && !presented && player != null && bounds != null && !bounds.visible;
+                if (canPresentInitial) result.put("canPresentInitial",true);
                 if(keyframeOnly){sessions.remove(id);close();}
                 callback.complete(result);
             }
@@ -1499,6 +1537,7 @@ final class PodVideoSessionServices implements AutoCloseable, ComponentCallbacks
         }
 
         void resetPlayer() {
+            canPresentInitial = false;
             PodSessionPlaybackService.detach(context,this);
             cancelAdmissionRetry();
             PodVideoCodecGate.PROCESS.unregister(this);

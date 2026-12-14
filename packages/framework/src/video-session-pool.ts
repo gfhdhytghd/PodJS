@@ -3,7 +3,10 @@ import {videoSessions,hostOperation,delay,type HostOperation,type VideoBounds,ty
 import type {VideoPagerDirection} from './video-paging.ts';
 type VideoDecoderProfile=Pick<VideoPrepare,'videoMime'|'videoWidth'|'videoHeight'>;
 
+type InitialPresentation={sourceGeneration:number;transform:VideoTransform;loop:boolean;autoplay:boolean;backgroundPlayback:boolean};
+
 export interface VideoSessionPort {
+  presentInitial?(sessionId:string,bounds:VideoBounds,initial:InitialPresentation):Promise<VideoSessionState>;
   captureFrame?(sessionId:string,options:VideoFrameCapture):Promise<VideoFrame>;
   capabilities(profile?:VideoDecoderProfile):Promise<VideoSessionCapabilities>;
   prepare(options:Parameters<typeof videoSessions.prepare>[0]):HostOperation<VideoSessionState>;
@@ -26,11 +29,14 @@ export interface VideoSessionPort {
 
 const defaultSessionPort:VideoSessionPort={
   ...videoSessions,
+  presentInitial:(sessionId,bounds,initialPresentation)=>hostOperation<VideoSessionState>(
+    "video.session.setBounds",{sessionId,bounds,initialPresentation}).result,
   capabilities:(profile={})=>hostOperation<VideoSessionCapabilities>("video.session.capabilities",profile).result,
 };
 
 let nextPoolId=1;
 const state=(value:VideoSessionState):VideoState=>({
+  ...(value.canPresentInitial===true?{canPresentInitial:true}:{}),
   decoderAdmissionDeferred:value.decoderAdmissionDeferred,
   isBuffering:value.isBuffering,playWhenReady:value.playWhenReady,nativePlaybackState:value.nativePlaybackState,playbackSuppressionReason:value.playbackSuppressionReason,loading:value.loading,frameHandoffPending:value.frameHandoffPending,appliedVolume:value.appliedVolume,audioTrackSelected:value.audioTrackSelected,bufferedMs:value.bufferedMs,networkStalled:value.networkStalled,presented:value.presented,metrics:value.metrics,ok:value.ok,state:value.state,positionMs:value.positionMs,durationMs:value.durationMs,completedLoops:value.completedLoops,loop:value.loop,
   audioSequence:value.audioSequence,ringerMode:value.ringerMode,silenced:value.silenced,
@@ -130,8 +136,20 @@ export class VideoSessionPool<Source extends {key:string}> {
       const own=this.generation;let cancelled=false,settled=false;
       this.loop=options.loop===true;
       const current=()=>!cancelled&&own===this.generation;
-      const result=initial.operation.result.then(async()=>{
+      const result=initial.operation.result.then(async prepared=>{
         if(!current())throw Error('stale initial video preparation');
+        const native=prepared.sourceGeneration;
+        if(prepared.canPresentInitial===true&&options.bounds.visible!==false&&this.port.presentInitial&&
+           native!==undefined&&Number.isSafeInteger(native)&&native>=0){
+          let visible=await this.port.presentInitial(this.activeId,options.bounds,{
+            sourceGeneration:native,transform:this.transform,loop:this.loop,autoplay:options.autoplay===true,
+            backgroundPlayback:this.backgroundPlayback,
+          });
+          if(!current())throw Error('stale initial video preparation');
+          if(visible.loop!==this.loop)visible=await this.syncLoop(this.activeId);
+          if(!current())throw Error('stale initial video preparation');
+          return state(visible);
+        }
         if(Object.keys(this.transform).length)await this.port.setTransform(this.activeId,this.transform);
         const visible=await this.port.setBounds(this.activeId,options.bounds);
         if(!current())throw Error('stale initial video preparation');
