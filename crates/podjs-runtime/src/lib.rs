@@ -28,6 +28,7 @@ mod byte_bridge;
 mod raw_json;
 mod register_merge;
 mod video_effects;
+mod service_json;
 mod cpu_trace;
 mod draw_texture_refs;
 pub mod html;
@@ -716,7 +717,9 @@ fn mount_pod(
         ns.set(
             "emit",
             Function::new(ctx.clone(), move |line: String| {
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if service_json::plain_data_request(&line) {
+                    b.borrow_mut().effects.push_back(line);
+                } else if let Ok(value) = serde_json::from_str::<Value>(&line) {
                     let acoustic = value.get("t").and_then(Value::as_str)==Some("service.request")
                         && value.get("method").and_then(Value::as_str).is_some_and(|m|m.starts_with("acoustic."));
                     let mut bridge=b.borrow_mut();
@@ -1639,8 +1642,7 @@ pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *cons
     if raw.len() > 1024 * 1024 {
         return ERR_ARGUMENT;
     }
-    let Ok(event) = serde_json::from_str::<Value>(raw) else { return ERR_ARGUMENT; };
-    if !event.is_object() { return ERR_ARGUMENT; }
+    let Some(event) = service_json::Event::parse(raw) else { return ERR_ARGUMENT; };
     let mut bridge = runtime.bridge.borrow_mut();
     if bridge.events.len() >= 256
         || bridge.events.iter().map(|event| event.raw.len()).sum::<usize>() + raw.len() > 4 * 1024 * 1024
@@ -1648,16 +1650,15 @@ pub extern "C" fn pod_runtime_post_event(runtime: *mut PodRuntime, object: *cons
         set_error("host event queue full; retain and retry after guest drain");
         return ERR_STATE;
     }
-    let service_result = matches!(
-        event.get("t").and_then(Value::as_str),
-        Some("service.result" | "browser.auth.status")
-    );
+    let service_result = matches!(event, service_json::Event::ServiceResult);
     bridge.events.push_back(HostEvent::new(raw.to_owned(), service_result));
     // Non-result host input must still wake a passive foreground guest.
     // Clear this one-shot demand when the frame has a chance to consume it.
     runtime.frame_input_pending |= runtime.job_budget.is_some() && !service_result;
     drop(bridge);
-    collect_memory_pressure(&runtime.guest, &event, memory_budget::limit() > 0);
+    if let service_json::Event::Other(value) = event {
+        collect_memory_pressure(&runtime.guest, &value, memory_budget::limit() > 0);
+    }
     OK
 }
 
