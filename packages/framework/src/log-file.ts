@@ -13,6 +13,7 @@ export function createHostLogFile(options:{path:string;temporaryDirectory:string
   for(let start=0;start<bytes.length;start+=chunkBytes){const part=bytes.subarray(start,start+chunkBytes);const result=await files.append(path,encodeBase64(part),offset+start);if(result.size!==offset+start+part.length)throw Error(options.messages?.write??'incomplete_log_write');}
  };
  return {
+  batchBytes:Math.min(16384,chunkBytes),
   async size(){const stat=await files.stat(options.path);return stat.exists?stat.size:0;},
   async read(){
    const stat=await files.stat(options.path);if(!stat.exists||!stat.size)return null;
