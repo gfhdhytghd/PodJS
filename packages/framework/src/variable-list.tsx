@@ -1,7 +1,7 @@
 import type {RouteStateMemory} from './route-state.ts';
 /** Caller selects whether this list owns restoration, independent of page names. */
 export interface ListRestorationOwner {memory:RouteStateMemory;checkpoints:Set<()=>void>;scrollSlots:Set<number>;changed:()=>void}
-import {createIndexedWindowSource,createWindowedList,visibleWindowRange,type IndexedWindowEntries,type IndexedWindowInput} from "./windowed-list.ts";
+import {consumeListInput,createIndexedWindowSource,createWindowedList,visibleWindowRange,type IndexedWindowEntries,type IndexedWindowInput} from "./windowed-list.ts";
 import {ScrollRestoration,validScrollSnapshot} from './scroll-restoration.ts';
 import {roundListInsets,roundRowInteractionBounds,type RoundListOptions} from './round-list.ts';
 import type {QrRect} from './safe-qr-layout.ts';
@@ -114,20 +114,24 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
     onCancel: () => { refreshEligible=false;pullDistance=0;if (scroller.state() === "tracking") scroller.endDrag(0); }
   });
   bindDpadScroll(scroller,{active:()=>active()&&!props.fixed});
-  let wasScrolling=false;
+  let wasScrolling=false,directFrames=0;
   let lastOffset=scroller.offset(),restoredOffset:number|undefined;
   let settledOffset=NaN,settledHeight=NaN;
   let settledRows:unknown,settledKey:unknown,settledFirst=-1,settledLast=-1;
   onFrame(() => {
+    // Keep nearby direct inputs in one gesture. Only the settle notification
+    // is delayed; the list translation was already updated in the input frame.
+    const direct=consumeListInput(scroller);
+    if(direct||directFrames)directFrames=!active()?0:direct?2:Math.max(0,directFrames-1);
     if(memory){
-      if(scroller.state()!=='idle'||restoredOffset!==undefined&&scroller.offset()!==restoredOffset){takeScroll();restoredOffset=undefined;}
+      if(direct||scroller.state()!=='idle'||restoredOffset!==undefined&&scroller.offset()!==restoredOffset){takeScroll();restoredOffset=undefined;}
       const target=restoration.target(Math.max(0,total()-props.height),rows());
       if(target!==undefined){scroller.scrollTo(target,{immediate:true});restoredOffset=target;checkpoint();}
     }
     scroller.step();
     const currentOffset=scroller.offset();if(currentOffset!==lastOffset){props.onOffsetChange?.(lastOffset,currentOffset);lastOffset=currentOffset;}
-    const scrolling=active()&&scroller.state()!=="idle";if(scrolling!==wasScrolling){wasScrolling=scrolling;props.onScrollStateChange?.(scrolling);if(!scrolling&&memory){checkpoint();activity!.changed();}}
-    if(!active()||scroller.state()!=="idle") {settledRows=undefined;return;}
+    const scrolling=directFrames>0||active()&&scroller.state()!=="idle";if(scrolling!==wasScrolling){wasScrolling=scrolling;props.onScrollStateChange?.(scrolling);if(!scrolling&&memory){checkpoint();activity!.changed();}}
+    if(!active()||scrolling) {settledRows=undefined;return;}
     if(!props.onSettledRange){settledRows=undefined;return;}
     // Other components (e.g. audio meters) can keep the frame loop alive
     // while this list is stationary. Its indexed layout is immutable.
@@ -146,9 +150,9 @@ export function VariableList(props: { height: number; round?:RoundListOptions|nu
     props.onSettledRange(range.first,range.last);
   // A service reply can publish new rows in the job drain after onFrame.
   // Give the new viewport one observation before the host goes idle.
-  }, () => scroller.state()!=="idle" || (!!props.onSettledRange && active()
+  }, () => directFrames>0 || scroller.state()!=="idle" || (!!props.onSettledRange && active()
     && (rows()!==settledRows || !Object.is(props.height,settledHeight))));
-  onCleanup(() => {scroller.stop();if(wasScrolling)props.onScrollStateChange?.(false);});
+  onCleanup(() => {consumeListInput(scroller);scroller.stop();if(wasScrolling)props.onScrollStateChange?.(false);});
   props.ref?.({scroller,roundInsets:insets,interactionBounds(index){
     const row=rows().at(index);
     return row&&props.round?roundRowInteractionBounds(row,row.top-scroller.offset(),props.round,props.height,props.padding??0):undefined;

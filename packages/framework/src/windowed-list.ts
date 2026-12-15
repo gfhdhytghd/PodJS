@@ -1,8 +1,22 @@
 import {createMemo,type Accessor} from 'solid-js';
+import type {Scroller} from '@pocketjs/framework/kinetics';
 import {createWindowRows,type WindowRow,type WindowRowList} from './windowed-rows.ts';
 import {createLiveWindowRows} from './live-window-rows.ts';
 export {createWindowRows,createLiveWindowRows};
 export type {WindowRow,WindowRowList};
+
+// Immediate input has no kinetic state. Only user-driven movement should
+// suspend list work, never restoration, reflow or a turn against a bound.
+const directInputs=new WeakSet<object>();
+const immediate={immediate:true} as const;
+export function scrollListByInput(scroller:Pick<Scroller,'offset'|'scrollBy'>,delta:number):void {
+ const before=scroller.offset();
+ scroller.scrollBy(delta,immediate);
+ if(scroller.offset()!==before)directInputs.add(scroller);
+}
+export function consumeListInput(scroller:Scroller):boolean {
+ return directInputs.delete(scroller);
+}
 
 export interface IndexedWindowInput<T extends WindowRow,Key=unknown> {
  /** Immutable random access, including negative indices as in Array.at(). */

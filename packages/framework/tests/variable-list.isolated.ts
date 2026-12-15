@@ -270,3 +270,32 @@ test('a layout published after the frame hook schedules one settled range before
  }finally{dispose();}
  expect(wantsFrame()).toBe(false);
 });
+
+test('immediate list input defers range work, checkpoints once and then lets the host sleep',async()=>{
+ const {scrollListByInput}=await import('../src/windowed-list.ts');
+ const memory:any={saved:{},retained:{}},changed=mock(()=>{});
+ const owner={memory,checkpoints:new Set<()=>void>(),scrollSlots:new Set<number>(),changed};
+ let stop!:()=>void,scroller!:import('@pocketjs/framework/kinetics').Scroller;
+ const moving:boolean[]=[],ranges:number[]=[];
+ createRoot(dispose=>{stop=dispose;return VariableList({height:80,restorationOwner:()=>owner,
+  entries:Array.from({length:12},(_,key)=>({key,height:20,render:()=>null})),
+  onScrollStateChange:active=>moving.push(active),onSettledRange:first=>ranges.push(first),
+  ref:value=>{scroller=value.scroller;}});});
+ try{
+  frame();ranges.length=0;
+  scrollListByInput(scroller,-48);frame();
+  expect(moving).toEqual([]);expect(wantsFrame()).toBe(false);
+  scrollListByInput(scroller,48);expect(scroller.offset()).toBe(48);
+  frame();frame();expect(wantsFrame()).toBe(true);
+  scrollListByInput(scroller,48);frame();
+  expect(moving).toEqual([true]);expect(ranges).toEqual([]);
+  frame();frame();
+  expect(moving).toEqual([true,false]);expect(ranges).toHaveLength(1);
+  expect(scroller.offset()).toBe(96);expect(wantsFrame()).toBe(false);
+  expect(changed).toHaveBeenCalledTimes(1);expect(memory.saved['scroll:0'].offset).toBe(96);
+  scroller.scrollTo(0,{immediate:true});frame();
+  expect(moving).toEqual([true,false]);
+  scrollListByInput(scroller,48);frame();
+ }finally{stop();}
+ expect(moving).toEqual([true,false,true,false]);expect(wantsFrame()).toBe(false);
+});
