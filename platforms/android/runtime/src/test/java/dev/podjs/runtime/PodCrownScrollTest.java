@@ -27,6 +27,26 @@ public class PodCrownScrollTest {
         }
     }
 
+    @Test public void onlyLeadingAxisOnlyTurnBypassesVsync() {
+        PodCrownScroll input = new PodCrownScroll();
+        assertFalse(input.beginTurn(0));
+        input.setAxisOnly(true);
+        assertTrue(input.beginTurn(200));
+        assertTrue(input.add(15));
+        assertEquals(15000, input.take());
+        for (int i = 1; i <= 30; ++i) {
+            assertFalse(input.beginTurn(200 + 33 * i));
+            input.add(i <= 20 ? 3 : -3);
+        }
+        assertEquals(30000, input.take());
+        assertFalse(input.beginTurn(1289));
+        assertTrue(input.beginTurn(1389));
+        input.clear();
+        assertTrue(input.beginTurn(1390));
+        input.reset();
+        assertFalse(input.beginTurn(2000));
+    }
+
     @Test public void inputOwnershipAndLifecycle() {
         PodCrownScroll input = new PodCrownScroll();
         assertFalse(input.axisOnly());

@@ -197,7 +197,10 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 // A normal Handler message runs after this Choreographer's
                 // traversal, including the TextureView/HWUI submission.
                 if(inputFree && nativeNeedsPreparation(host)){
-                    postPreparation(idleDeadline);
+                    // A leading crown turn has no display deadline. Leave idle
+                    // work to a real traversal rather than inventing a vsync.
+                    if (frameTime == 0) requestFrame();
+                    else postPreparation(idleDeadline);
                 }
                 if (oom) {
                     PodProcessMemoryBudget.recoverGuestMemory();
@@ -1101,7 +1104,9 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
             nativePostEvent(host, eventJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             requestFrame();
         }
-        addRotaryDegrees(degrees);
+        boolean leading = event.isFromSource(InputDevice.SOURCE_ROTARY_ENCODER)
+                && crownScroll.beginTurn(event.getEventTime());
+        addRotaryDegrees(degrees, leading);
         return true;
     }
 
@@ -1165,9 +1170,22 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
 
     /** Wear OS sends fractional scroll units; only integral millidegrees cross the ABI. */
     public void addRotaryDegrees(float degrees) {
+        addRotaryDegrees(degrees, false);
+    }
+
+    private void addRotaryDegrees(float degrees, boolean leading) {
         if (host != 0 && lifecycleState == 0 && crownScroll.add(degrees)) {
             PodProcessMemoryBudget.noteInteraction();
-            requestFrame();
+            // Input dispatch already owns the UI thread. Submit the first
+            // guest snapshot now so TextureView can latch it at the upcoming
+            // traversal. Never compete with a touch, pager or queued frame.
+            if (leading && active && !detached && !interactiveFrameWork()
+                    && !rasterPager.active() && canScheduleFrameWork()
+                    && Looper.myLooper() == Looper.getMainLooper()) {
+                frameCallback.doFrame(0L);
+            } else {
+                requestFrame();
+            }
         }
     }
 

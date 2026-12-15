@@ -5,6 +5,15 @@ package dev.podjs.runtime;
 final class PodCrownScroll {
     private boolean axisOnly;
     private double millidegrees;
+    private long lastTurnMs = -1;
+
+    /** Only the leading sample after a pause can bypass vsync. Track every
+     * sample, including turns coalesced into an already scheduled frame. */
+    boolean beginTurn(long uptimeMs) {
+        boolean first = lastTurnMs < 0 || uptimeMs - lastTurnMs >= 100;
+        lastTurnMs = uptimeMs;
+        return axisOnly && first;
+    }
 
     boolean axisOnly() { return axisOnly; }
     void setAxisOnly(boolean enabled) { axisOnly = enabled; }
@@ -24,6 +33,6 @@ final class PodCrownScroll {
         return delta;
     }
 
-    void clear() { millidegrees = 0; }
+    void clear() { millidegrees = 0; lastTurnMs = -1; }
     void reset() { clear(); axisOnly = false; }
 }
