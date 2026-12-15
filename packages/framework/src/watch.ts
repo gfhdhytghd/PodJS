@@ -67,16 +67,54 @@ export function watchResourceCounts() {
 export function __onHostEvent(handler: (event: Record<string, unknown>) => void): () => void {
   return subscribe(hostEventHandlers, handler);
 }
+let frameCrownBindings = 0;
+let rawScrollBindings = 0;
+let axisOnly = false;
+function updateCrownDelivery(): void {
+  const next = frameCrownBindings > 0 && rawScrollBindings === 0;
+  if (axisOnly === next) return;
+  const pod = host();
+  if (!pod) return;
+  pod.emit(JSON.stringify({ t: "input.frameCrown", axisOnly: next }));
+  axisOnly = next;
+}
+
+/** Opt in to frame-summed Android crown input without duplicate raw events.
+ * onRawScrollInput subscribers automatically restore physical events while mounted.
+ * Other hosts retain their usual axis delivery. */
+export function bindFrameCrownScroll(): () => void {
+  if (!host() || !hasCapability("input.rotary")) return () => {};
+  frameCrownBindings++;
+  updateCrownDelivery();
+  let bound = true;
+  return () => {
+    if (!bound) return;
+    bound = false;
+    frameCrownBindings--;
+    updateCrownDelivery();
+  };
+}
+
 export interface RawScrollInput { vertical:number; uptimeMs:number; source:number }
 /** Android scroll units before mouse scaling or axis-direction conversion. Positive is upward.
  * Delivered in addition to RelativeAxis. Consumers must avoid handling both for the same control.
  */
 export function onRawScrollInput(handler:(event:RawScrollInput)=>void):()=>void {
-  return __onHostEvent(event=>{
-    if (!hasCapability("input.rotary") || event.t !== "input.scroll" || typeof event.vertical !== "number" || !Number.isFinite(event.vertical) || event.vertical === 0
+  rawScrollBindings++;
+  updateCrownDelivery();
+  const remove = __onHostEvent(event=>{
+    if (event.t !== "input.scroll" || !hasCapability("input.rotary") || typeof event.vertical !== "number" || !Number.isFinite(event.vertical) || event.vertical === 0
       || typeof event.uptimeMs !== "number" || !Number.isFinite(event.uptimeMs) || event.uptimeMs < 0 || !Number.isInteger(event.source)) return;
     handler({vertical:event.vertical, uptimeMs:event.uptimeMs, source:event.source as number});
   });
+  let bound = true;
+  return () => {
+    if (!bound) return;
+    bound = false;
+    remove();
+    rawScrollBindings--;
+    updateCrownDelivery();
+  };
 }
 let lifecycleState: LifecycleState = "active";
 let themeState: SystemTheme = "dark";

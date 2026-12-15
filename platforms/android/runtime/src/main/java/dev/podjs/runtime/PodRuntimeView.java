@@ -79,7 +79,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         if (host != 0) nativeSetWarmInput(host, active);
     }
     private final String targetId;
-    private float rotaryRemainder;
+    private final PodCrownScroll crownScroll = new PodCrownScroll();
     private PodCrownVolume crownVolume;
     private void releaseCrownVolume() {
         if (crownVolume != null) crownVolume.close();
@@ -170,6 +170,8 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
         @Override public void doFrame(long frameTime) {
             if(rasterPager!=null&&rasterPager.active()){
+                // The retained page owns this drag. Never replay its rotation on the next page.
+                crownScroll.clear();
                 frameScheduled=false;
                 // Physical MOVE goes straight to the retained scene. Deferred
                 // JS preparation resumes on UP, when the next frame is requested.
@@ -190,7 +192,8 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                 boolean inputFree = (!rasterContact||rasterPager.coldDrag()) && activeTouchCount == 0;
                 long idleDeadline = inputFree ? frameTime + frameIntervalNanos() : 0;
                 if (activeTouchCount > 0) PodProcessMemoryBudget.noteInteraction();
-                boolean oom = nativeFrame(host, frameTime, trace);
+                int rotary = crownScroll.take();
+                boolean oom = nativeFrame(host, frameTime, trace, rotary);
                 // A normal Handler message runs after this Choreographer's
                 // traversal, including the TextureView/HWUI submission.
                 if(inputFree && nativeNeedsPreparation(host)){
@@ -301,9 +304,13 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
                         nativeWarmTextures(host,handles);
                     }
                 }
+                else if ("input.frameCrown".equals(command.optString("t"))) {
+                    crownScroll.setAxisOnly(command.getBoolean("axisOnly"));
+                }
                 else if ("video.crown".equals(command.optString("t"))) {
                     int owner = command.getInt("owner");
                     if (command.getBoolean("enabled")) {
+                        crownScroll.clear();
                         releaseCrownVolume();
                         if (lifecycleState == 0 && getParent() instanceof android.view.ViewGroup)
                             crownVolume = new PodCrownVolume((android.view.ViewGroup)getParent(), owner,
@@ -363,6 +370,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     private void setHost(long handle) {
+        crownScroll.reset();
         releaseCrownVolume();
         completionQueue.clear();
         effectPump.reset();
@@ -894,6 +902,7 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     }
 
     @Override public boolean onSurfaceTextureDestroyed(SurfaceTexture texture) {
+        crownScroll.clear();
         layerNeedsRefresh = false;
         bootGeneration++;
         if (host != 0) nativeDetachSurface(host);
@@ -1021,10 +1030,10 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         }
         // DOWN injection can block longer than an adb swipe's duration, leaving
         // only DOWN/UP. Keep the actual endpoint; the queue preserves both edges.
-        if(terminalMove)nativeInput(host,ids,xy,count,0);
+        if(terminalMove)nativeInput(host,ids,xy,count);
         if(event.getActionMasked()==MotionEvent.ACTION_UP||event.getActionMasked()==MotionEvent.ACTION_CANCEL)count=0;
         services.layerInput.touch(count!=0);
-        touchGeneration++;activeTouchCount=count;nativeInput(host, ids, xy, count, 0);requestFrame();
+        touchGeneration++;activeTouchCount=count;nativeInput(host, ids, xy, count);requestFrame();
         return true;
     }
 
@@ -1082,14 +1091,15 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
         }
         float degrees = scrollDegrees(event);
         if (Float.isNaN(degrees)) return false;
-        if (crownVolume != null && lifecycleState == 0 && hasWindowFocus()
-                && crownVolume.scroll(event, degrees)) return true;
-        // Retain unscaled Android motion for applications matching physical device policies.
-        // The existing normalized axis is still delivered for scrolling/navigation.
-        if (host != 0) {
+        if (host == 0 || lifecycleState != 0 || !hasWindowFocus()) return false;
+        if (crownVolume != null && crownVolume.scroll(event, degrees)) return true;
+        // Raw event timestamps and sources must remain intact for physical volume policies.
+        // Only skip serialization when the guest explicitly requests normalized input alone.
+        if (!crownScroll.axisOnly()) {
             String eventJson = "{\"t\":\"input.scroll\",\"vertical\":" + rawScrollDelta(event)
                     + ",\"uptimeMs\":" + event.getEventTime() + ",\"source\":" + event.getSource() + "}";
             nativePostEvent(host, eventJson.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            requestFrame();
         }
         addRotaryDegrees(degrees);
         return true;
@@ -1155,20 +1165,16 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
 
     /** Wear OS sends fractional scroll units; only integral millidegrees cross the ABI. */
     public void addRotaryDegrees(float degrees) {
-        rotaryRemainder += degrees * 1000f;
-        int whole = (int) rotaryRemainder;
-        rotaryRemainder -= whole;
-        if (whole != 0 && host != 0) {
+        if (host != 0 && lifecycleState == 0 && crownScroll.add(degrees)) {
             PodProcessMemoryBudget.noteInteraction();
-            nativeInput(host, touchIds, touchXY, 0, whole);
             requestFrame();
         }
     }
 
-    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(!focused&&rasterPager!=null){rasterPager.cancel();setWarmInput(false);}updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
+    @Override public void onWindowFocusChanged(boolean focused) {super.onWindowFocusChanged(focused);if(!focused && crownScroll != null)crownScroll.clear();if(!focused&&rasterPager!=null){rasterPager.cancel();setWarmInput(false);}updateDisplayPriority(focused&&active&&warmedDisplay);if(services!=null)services.acousticFocus(focused);}
 
     public void setLifecycle(int state) {
-        if(state!=0){touchReleasePolicy.reset();releaseCrownVolume();}
+        if(state!=0){touchReleasePolicy.reset();releaseCrownVolume();crownScroll.clear();}
         lifecycleState=state;
         hangPhase(MainThreadWatchdog.Phase.LIFECYCLE);
         try {
@@ -1259,14 +1265,14 @@ public final class PodRuntimeView extends TextureView implements TextureView.Sur
     private static native boolean nativeBeginSlide(long host);
     private static native void nativeMoveSlide(long host,int dx);
     private static native void nativeEndSlide(long host);
-    private static native void nativeInput(long host, int[] ids, float[] xy, int count, int rotaryMilliDegrees);
+    private static native void nativeInput(long host, int[] ids, float[] xy, int count);
     private static native int nativePumpServices(long host);
     private static native int nativePumpServiceSlice(long host, boolean resultsOnly, int micros);
     private static native int nativePumpJobSlice(long host, int micros);
     private static native boolean nativeHasPendingJobs(long host);
     private static native boolean nativeHasContent(long host);
     private static native void nativeRenderCheckpoint(long host,long sequence);
-    private static native boolean nativeFrame(long host, long frameTimeNanos, boolean trace);
+    private static native boolean nativeFrame(long host, long frameTimeNanos, boolean trace, int rotaryMilliDegrees);
     private static native boolean nativeNeedsPreparation(long host);
     private static native void nativePrepareFrame(long host,long deadlineNs);
     private static native boolean nativeNeedsFrame(long host);

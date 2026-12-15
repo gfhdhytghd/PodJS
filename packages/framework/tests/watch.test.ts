@@ -275,3 +275,36 @@ test("repeated capability checks read the live host and keep the public list iso
     expect(reads).toBe(6);
   } finally { host.capabilities = saved; }
 });
+
+test("frame crown opt-in follows raw consumers without disturbing normalized scroll", () => {
+  const host = (globalThis as any).pod, prior = host.capabilities;
+  api.bindFrameCrownScroll()();
+  expect(effects).toHaveLength(0);
+  host.capabilities = () => JSON.stringify(["input.rotary"]);
+  try {
+    const raw: number[] = [], axis: number[] = [];
+    const release = api.bindFrameCrownScroll();
+    const startup = api.bindFrameCrownScroll();
+    startup(); startup();
+    const removeAxis = api.onAxisDelta(api.RelativeAxis.Primary, n => axis.push(n));
+    const first = api.onRawScrollInput(event => raw.push(event.vertical));
+    const second = api.onRawScrollInput(() => {});
+    second(); second();
+    events.push({ t:"input.scroll", vertical:0.25, source:4194304, uptimeMs:1 },
+                { t:"axis", axis:0, delta:-3750 });
+    api.__pumpPodEvents();
+    first(); first();
+    events.push({ t:"axis", axis:0, delta:7500 });
+    api.__pumpPodEvents();
+    removeAxis(); release(); release();
+    expect(raw).toEqual([0.25]);
+    expect(axis).toEqual([-3750,7500]);
+    expect(effects.map(line => JSON.parse(line))).toEqual(
+      [true,false,true,false].map(axisOnly => ({ t:"input.frameCrown", axisOnly })));
+    effects.length = 0;
+    const speech = api.onRawScrollInput(() => {});
+    const bind = api.bindFrameCrownScroll();
+    bind(); speech();
+    expect(effects).toHaveLength(0);
+  } finally { host.capabilities = prior; }
+});

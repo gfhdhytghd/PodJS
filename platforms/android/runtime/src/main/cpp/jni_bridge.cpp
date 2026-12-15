@@ -82,7 +82,6 @@ struct Host {
   uint32_t height{};
   uint32_t logicalWidth{};
   uint32_t logicalHeight{};
-  int32_t rotary{};
   // Updated by the framework navigation bridge. Root back must be allowed to
   // reach Activity.onBackPressed so the app can return to the desktop.
   bool canGoBack = false;
@@ -247,7 +246,7 @@ extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeWa
   if(count)env->GetIntArrayRegion(ids,0,count,handles.data());
   host->renderer->warmTextures(RenderThread::Snapshot(pod_runtime_pin_snapshot(host->runtime)),std::move(handles));
 }
-static bool renderFrame(Host* h, int64_t frameTimeNanos = 0, bool trace = false);
+static bool renderFrame(Host* h, int64_t frameTimeNanos = 0, bool trace = false, int32_t rotary = 0);
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeProbeGlyphCache(JNIEnv* env,jclass,jlong p,jbyteArray input,jint slot) {
   auto* h=reinterpret_cast<Host*>(p);if(!h||!input||slot<0||slot>63)return nullptr;
   jsize n=env->GetArrayLength(input);if(n>1024)return nullptr;std::vector<uint8_t> text(n),result(65537);
@@ -643,7 +642,7 @@ extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nati
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeResize(JNIEnv* env,jclass,jlong p,jobject s,jint w,jint ht){auto*h=reinterpret_cast<Host*>(p);if(!h)return;h->width=static_cast<uint32_t>(w);h->height=static_cast<uint32_t>(ht);auto*n=ANativeWindow_fromSurface(env,s);h->renderer->replaceWindow(n,w,ht);prepareSlide(h);ANativeWindow_release(n);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeDetachSurface(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(h)h->renderer->replaceWindow(nullptr,0,0);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeInput(
-    JNIEnv* env, jclass, jlong p, jintArray ids, jfloatArray xy, jint count, jint rotary) {
+    JNIEnv* env, jclass, jlong p, jintArray ids, jfloatArray xy, jint count) {
   auto* h = reinterpret_cast<Host*>(p);
   if (!h || count < 0 || count > PODJS_MAX_TOUCHES) return;
   std::array<PodTouch, PODJS_MAX_TOUCHES> next;
@@ -661,7 +660,6 @@ extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeIn
     }
   }
   h->touches.submit({next.data(), static_cast<size_t>(count)});
-  h->rotary += rotary;
 }
 static jint checkPumpStatus(int status) {
   if(status<0&&status!=POD_RUNTIME_SERVICE_DEFERRED&&status!=POD_RUNTIME_GUEST_OOM)
@@ -735,7 +733,7 @@ extern "C" JNIEXPORT jlongArray JNICALL Java_dev_podjs_runtime_PodRuntimeView_na
   env->SetLongArrayRegion(result,0,static_cast<jsize>(length),values.get());
   return env->ExceptionCheck()?nullptr:result;
 }
-static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
+static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace, int32_t rotary) {
   if (!h) return false;
   if(frameTimeNanos>0)h->lastDisplayVsync=frameTimeNanos;
   const uint64_t sequence = ++h->diagnosticFrameSequence;
@@ -746,7 +744,7 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
     pod_runtime_record_warmed_textures(h->runtime,completions.preparedTextures.data(),completions.preparedTextures.size());
   const double pollMs = trace ? monoMs()-start : 0;
   const auto& touches = h->touches.nextFrame();
-  PodInputFrame in{sizeof(in),0,0,touches.data(),(uint32_t)touches.size(),h->rotary,0}; h->rotary=0;
+  PodInputFrame in{sizeof(in),0,0,touches.data(),(uint32_t)touches.size(),rotary,0};
 
   auto guestTiming = h->hostDiagnostics.scope(podjs_gpu::RendererTimingStage::Guest);
   const double guestStart = trace ? monoMs() : 0;
@@ -922,8 +920,8 @@ static bool renderFrame(Host* h, int64_t frameTimeNanos, bool trace) {
   return result==POD_RUNTIME_GUEST_OOM;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeHasContent(JNIEnv*,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);return h&&h->contentSubmitted?JNI_TRUE:JNI_FALSE;}
-extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos,jboolean trace) {
-  auto* h=reinterpret_cast<Host*>(p); return h&&renderFrame(h,frameTimeNanos,trace==JNI_TRUE)?JNI_TRUE:JNI_FALSE;
+extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFrame(JNIEnv*,jclass,jlong p,jlong frameTimeNanos,jboolean trace,jint rotary) {
+  auto* h=reinterpret_cast<Host*>(p); return h&&renderFrame(h,frameTimeNanos,trace==JNI_TRUE,rotary)?JNI_TRUE:JNI_FALSE;
 }
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeNeedsPreparation(JNIEnv*,jclass,jlong p) {
   auto* h=reinterpret_cast<Host*>(p);return h&&!h->touches.needsFrame()&&pod_runtime_needs_preparation(h->runtime)?JNI_TRUE:JNI_FALSE;
@@ -944,7 +942,7 @@ extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativ
 extern "C" JNIEXPORT jstring JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativePollNet(JNIEnv* env,jclass,jlong p){auto*h=reinterpret_cast<Host*>(p);if(!h)return nullptr;const char* line=pod_runtime_poll_net_command(h->runtime);return line?env->NewStringUTF(line):nullptr;}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeCompleteHttp(JNIEnv* env,jclass,jlong p,jint handle,jint status,jstring url,jstring headers,jbyteArray body){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*u=env->GetStringUTFChars(url,nullptr);const char*hs=env->GetStringUTFChars(headers,nullptr);jsize n=env->GetArrayLength(body);std::vector<uint8_t>b(n);env->GetByteArrayRegion(body,0,n,reinterpret_cast<jbyte*>(b.data()));pod_runtime_complete_http(h->runtime,handle,status,u,hs,b.data(),b.size());env->ReleaseStringUTFChars(url,u);env->ReleaseStringUTFChars(headers,hs);}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeFailHttp(JNIEnv* env,jclass,jlong p,jint handle,jstring code,jstring message){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*c=env->GetStringUTFChars(code,nullptr);const char*m=env->GetStringUTFChars(message,nullptr);pod_runtime_fail_http(h->runtime,handle,c,m);env->ReleaseStringUTFChars(code,c);env->ReleaseStringUTFChars(message,m);}
-extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s==0)prepareSlide(h);else h->renderCheckpointFrames=0;if(s==2){h->touches.clear();h->rotary=0;h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
+extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeLifecycle(JNIEnv*,jclass,jlong p,jint s){auto*h=reinterpret_cast<Host*>(p);if(h){h->renderer->setPaused(s!=0);if(s==0)prepareSlide(h);else h->renderCheckpointFrames=0;if(s==2){h->touches.clear();h->framePerf.resetCadence();}pod_runtime_set_lifecycle(h->runtime,s);}}
 extern "C" JNIEXPORT void JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeTheme(JNIEnv* env,jclass,jlong p,jstring theme){auto*h=reinterpret_cast<Host*>(p);if(!h)return;const char*t=env->GetStringUTFChars(theme,nullptr);pod_runtime_set_theme(h->runtime,t);env->ReleaseStringUTFChars(theme,t);}
 extern "C" JNIEXPORT jboolean JNICALL Java_dev_podjs_runtime_PodRuntimeView_nativeBack(JNIEnv*,jclass,jlong p){
   auto*h=reinterpret_cast<Host*>(p);
